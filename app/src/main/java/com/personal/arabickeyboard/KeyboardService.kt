@@ -2,10 +2,12 @@ package com.personal.arabickeyboard
 
 import android.inputmethodservice.InputMethodService
 import android.text.InputType
+import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
 import android.view.inputmethod.EditorInfo
-import android.widget.Button
 import android.widget.LinearLayout
+import android.widget.TextView
 
 class KeyboardService : InputMethodService() {
 
@@ -43,13 +45,18 @@ class KeyboardService : InputMethodService() {
         return root
     }
 
-    private fun key(label: String, onTap: () -> Unit): Button =
-        Button(this).apply {
+    private fun key(label: String, onTap: () -> Unit): TextView =
+        TextView(this).apply {
             text = label
+            gravity = Gravity.CENTER
+            textSize = 20f
             setTextColor(0xFFFFFFFF.toInt())
             setBackgroundColor(0xFF3A3A3A.toInt())
-            setAllCaps(false)
-            setOnClickListener { onTap() }
+            isClickable = true
+            setOnTouchListener { _, event ->
+                if (event.action == MotionEvent.ACTION_DOWN) onTap()
+                true
+            }
         }
 
     private fun weighted(weight: Float) =
@@ -90,4 +97,3 @@ class KeyboardService : InputMethodService() {
         }
     }
 }
-
