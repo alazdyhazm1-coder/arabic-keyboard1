@@ -5,9 +5,9 @@ object ArabicLayout {
         id = "ar",
         rtl = true,
         rows = listOf(
-            keysOf("ضصثقفغعهخحجد"),
-            keysOf("شسيبلاتنمكط"),
-            keysOf("ئءؤر") + Key("لا") + keysOf("ىةوزظذ"),
+            keysOf("جحخهعغفقثصض"),
+            keysOf("طكمنتالبيسش"),
+            keysOf("ىئرؤءذ") + Key("لا") + keysOf("ئءؤر""),
             bottomRow("EN", "مسافة", "،", ".")
         )
     )
