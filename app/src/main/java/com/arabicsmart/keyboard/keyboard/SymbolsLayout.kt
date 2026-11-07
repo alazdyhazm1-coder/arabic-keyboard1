@@ -1,0 +1,21 @@
+package com.arabicsmart.keyboard.keyboard
+
+object SymbolsLayout {
+    fun layout(returnLabel: String) = KeyboardLayout(
+        id = "symbols",
+        rtl = false,
+        rows = listOf(
+            keysOf("1234567890"),
+            keysOf("@#\$%&*-+()"),
+            keysOf("!\"':;/?") + keysOf("،؛؟"),
+            listOf(
+                Key(returnLabel, KeyAction.SHOW_LETTERS, weight = 1.5f),
+                Key(","),
+                Key("space", KeyAction.SPACE, weight = 4f),
+                Key("."),
+                Key("⌫", KeyAction.BACKSPACE, weight = 1.3f),
+                Key("↵", KeyAction.ENTER, weight = 1.3f)
+            )
+        )
+    )
+}
