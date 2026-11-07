@@ -1,0 +1,68 @@
+package com.arabicsmart.keyboard
+
+import com.arabicsmart.keyboard.keyboard.ArabicLayout
+import com.arabicsmart.keyboard.keyboard.EnglishLayout
+import com.arabicsmart.keyboard.keyboard.KeyAction
+import com.arabicsmart.keyboard.keyboard.KeyboardLayout
+import com.arabicsmart.keyboard.keyboard.SymbolsLayout
+import com.arabicsmart.keyboard.text.UnicodeUtils
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class LayoutTest {
+
+    private fun KeyboardLayout.row(i: Int) =
+        rows[i].filter { it.action == KeyAction.CHAR }.joinToString("") { it.output }
+
+    private val all = listOf(
+        ArabicLayout.layout,
+        EnglishLayout.lower,
+        EnglishLayout.upper,
+        SymbolsLayout.layout("ABC")
+    )
+
+    @Test
+    fun arabicRowsMatchSpecification() {
+        val l = ArabicLayout.layout
+        assertEquals("ضصثقفغعهخحجد", l.row(0))
+        assertEquals("شسيبلاتنمكط", l.row(1))
+        assertEquals("ئءؤرلاىةوزظذ", l.row(2))
+    }
+
+    @Test
+    fun englishUpperIsUppercaseOfLower() {
+        for (i in 0..2) {
+            assertEquals(EnglishLayout.lower.row(i).uppercase(), EnglishLayout.upper.row(i))
+        }
+    }
+
+    @Test
+    fun everyLayoutHasSpaceBackspaceAndEnter() {
+        for (l in all) {
+            val actions = l.rows.flatten().map { it.action }.toSet()
+            assertTrue(l.id, KeyAction.SPACE in actions)
+            assertTrue(l.id, KeyAction.BACKSPACE in actions)
+            assertTrue(l.id, KeyAction.ENTER in actions)
+        }
+    }
+
+    @Test
+    fun everyCharKeyHasOutput() {
+        for (l in all) {
+            for (k in l.rows.flatten()) {
+                if (k.action == KeyAction.CHAR) assertTrue(k.output.isNotEmpty())
+            }
+        }
+    }
+
+    @Test
+    fun deleteLengthHandlesUnicode() {
+        assertEquals(0, UnicodeUtils.lastDeleteLength(""))
+        assertEquals(1, UnicodeUtils.lastDeleteLength("ab"))
+        assertEquals(2, UnicodeUtils.lastDeleteLength("a\uD83D\uDE00"))
+        assertEquals(1, UnicodeUtils.lastDeleteLength("مَ"))
+        assertEquals(4, UnicodeUtils.lastDeleteLength("x\uD83D\uDC4D\uD83C\uDFFD"))
+        assertEquals(5, UnicodeUtils.lastDeleteLength("x\uD83D\uDC68\u200D\uD83D\uDC69"))
+    }
+}
