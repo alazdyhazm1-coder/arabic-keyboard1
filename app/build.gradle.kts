@@ -4,15 +4,15 @@ plugins {
 }
 
 android {
-    namespace = "com.personal.arabickeyboard"
+    namespace = "com.arabicsmart.keyboard"
     compileSdk = 35
 
     defaultConfig {
-        applicationId = "com.personal.arabickeyboard"
+        applicationId = "com.arabicsmart.keyboard"
         minSdk = 29
         targetSdk = 35
         versionCode = 1
-        versionName = "0.1"
+        versionName = "0.1.0"
     }
 
     compileOptions {
@@ -25,3 +25,6 @@ android {
     }
 }
 
+dependencies {
+    testImplementation("junit:junit:4.13.2")
+}
