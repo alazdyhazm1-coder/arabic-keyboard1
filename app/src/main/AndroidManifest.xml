@@ -2,11 +2,11 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
     <application
-        android:label="Arabic Keyboard"
+        android:label="Arabic Smart Keyboard"
         android:supportsRtl="true">
 
         <activity
-            android:name=".MainActivity"
+            android:name=".settings.SettingsActivity"
             android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
@@ -15,7 +15,8 @@
         </activity>
 
         <service
-            android:name=".KeyboardService"
+            android:name=".ime.ArabicImeService"
+            android:label="Arabic Smart Keyboard"
             android:permission="android.permission.BIND_INPUT_METHOD"
             android:exported="true">
             <intent-filter>
@@ -28,4 +29,3 @@
 
     </application>
 </manifest>
-
