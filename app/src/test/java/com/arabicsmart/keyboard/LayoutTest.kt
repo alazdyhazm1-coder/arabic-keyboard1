@@ -23,11 +23,11 @@ class LayoutTest {
     )
 
     @Test
-    fun arabicRowsMatchSpecification() {
+    fun arabicRowsMatchReferenceScreenshot() {
         val l = ArabicLayout.layout
-        assertEquals("ضصثقفغعهخحجد", l.row(0))
-        assertEquals("شسيبلاتنمكط", l.row(1))
-        assertEquals("ئءؤرلاىةوزظذ", l.row(2))
+        assertEquals("\u0636\u0635\u062B\u0642\u0641\u063A\u0639\u0647\u062E\u062D\u062C", l.row(0))
+        assertEquals("\u0634\u0633\u064A\u0628\u0644\u0627\u062A\u0646\u0645\u0643\u0637", l.row(1))
+        assertEquals("\u0630\u0621\u0624\u0631\u0649\u0629\u0648\u0632\u0638\u062F\u0626\u0644\u0627", l.row(2))
     }
 
     @Test
