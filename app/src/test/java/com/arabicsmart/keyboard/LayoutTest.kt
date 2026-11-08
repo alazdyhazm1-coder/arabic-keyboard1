@@ -61,7 +61,7 @@ class LayoutTest {
         assertEquals(0, UnicodeUtils.lastDeleteLength(""))
         assertEquals(1, UnicodeUtils.lastDeleteLength("ab"))
         assertEquals(2, UnicodeUtils.lastDeleteLength("a\uD83D\uDE00"))
-        assertEquals(1, UnicodeUtils.lastDeleteLength("مَ"))
+        assertEquals(1, UnicodeUtils.lastDeleteLength("\u0645\u064E"))
         assertEquals(4, UnicodeUtils.lastDeleteLength("x\uD83D\uDC4D\uD83C\uDFFD"))
         assertEquals(5, UnicodeUtils.lastDeleteLength("x\uD83D\uDC68\u200D\uD83D\uDC69"))
     }
