@@ -142,14 +142,18 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
     // ---------- شريط الأدوات ----------
 
     override fun onUndoClick() {
-        val original = lastOriginal ?: return
-        val fixed = lastFixed ?: return
         val read = editor.read()
-        if (read !is FieldTextEditor.Read.Ok || read.snapshot.text != fixed) {
+        if (read !is FieldTextEditor.Read.Ok) {
             setStatus(Labels.UNDO_FAILED, true)
             return
         }
-        if (editor.replace(read.snapshot, original)) {
+        // يعمل حتى لو أُضيف نص بعد الإصلاح، ما دام الناتج سليمًا داخل الحقل
+        val logical = LogicalRecovery.recover(read.snapshot.text, lastOriginal, lastFixed)
+        if (logical == null) {
+            setStatus(Labels.UNDO_FAILED, true)
+            return
+        }
+        if (editor.replace(read.snapshot, logical)) {
             lastOriginal = null
             lastFixed = null
             session.clear()
@@ -202,12 +206,26 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
                 return FixOutcome.FAILED
             }
         }
-        val original = snapshot.text
-        if (original.isEmpty()) return FixOutcome.NOTHING
+        val current = snapshot.text
+        if (current.isEmpty()) return FixOutcome.NOTHING
 
-        val result = session.process(original, currentProfile())
+        // نص الحقل هو بعينه ناتج آخر إصلاح: لا شيء يُعاد
+        if (current == lastFixed) {
+            setStatus(Labels.NOTHING, false)
+            return FixOutcome.NOTHING
+        }
+
+        // إن سبق إصلاح النص ثم أُضيف إليه شيء، نعالج النص المنطقي المستعاد
+        val logical = LogicalRecovery.recover(current, lastOriginal, lastFixed) ?: current
+
+        val result = session.process(logical, currentProfile())
         if (result.warnings.contains("ENGINE_ERROR")) {
             setStatus(Labels.ENGINE_FAILED, true)
+            return FixOutcome.FAILED
+        }
+        if (result.warnings.contains("ALREADY_PROCESSED")) {
+            // نص مشكَّل لا نعرف أصله (عُدّل من وسطه): لا نعالجه ولا نرسله
+            setStatus(Labels.EDITED_INSIDE, true)
             return FixOutcome.FAILED
         }
         if (!result.changed) {
@@ -218,7 +236,7 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
             setStatus(Labels.REPLACE_FAILED, true)
             return FixOutcome.FAILED
         }
-        lastOriginal = original
+        lastOriginal = logical
         lastFixed = result.finalText
         setStatus(Labels.FIXED, false)
         return FixOutcome.FIXED
