@@ -30,19 +30,32 @@ class InputConnectionManager(
         ic.deleteSurroundingText(UnicodeUtils.lastDeleteLength(before), 0)
     }
 
-    fun enter() {
+    /** forceSend: لتطبيق ثبّت المستخدم أن مفتاح الإدخال فيه يرسل. */
+    fun enter(forceSend: Boolean = false) {
         val info = editorInfoProvider()
         if (info == null) {
             commit("\n")
             return
         }
+        val action = info.imeOptions and EditorInfo.IME_MASK_ACTION
+        val hasAction = action != EditorInfo.IME_ACTION_NONE &&
+            action != EditorInfo.IME_ACTION_UNSPECIFIED
+
+        if (forceSend) {
+            if (hasAction) {
+                val handled = connectionProvider()?.performEditorAction(action) ?: false
+                if (!handled) sendKey(KeyEvent.KEYCODE_ENTER)
+            } else {
+                sendKey(KeyEvent.KEYCODE_ENTER)
+            }
+            return
+        }
+
         val multiLine = (info.inputType and InputType.TYPE_TEXT_FLAG_MULTI_LINE) != 0
         val noEnterAction = (info.imeOptions and EditorInfo.IME_FLAG_NO_ENTER_ACTION) != 0
-        val action = info.imeOptions and EditorInfo.IME_MASK_ACTION
         when {
             multiLine || noEnterAction -> commit("\n")
-            action == EditorInfo.IME_ACTION_NONE ||
-                action == EditorInfo.IME_ACTION_UNSPECIFIED -> sendKey(KeyEvent.KEYCODE_ENTER)
+            !hasAction -> sendKey(KeyEvent.KEYCODE_ENTER)
             else -> connectionProvider()?.performEditorAction(action)
         }
     }
