@@ -4,11 +4,23 @@ import android.content.Context
 import android.graphics.drawable.GradientDrawable
 import android.os.Handler
 import android.os.Looper
+import android.text.TextUtils
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.widget.LinearLayout
 import android.widget.TextView
+
+data class ToolbarState(
+    val undoEnabled: Boolean,
+    val modeLabel: String,
+    val strategyLabel: String,
+    val fixLabel: String,
+    val fixEnabled: Boolean,
+    val sendLabel: String,
+    val status: String,
+    val warning: Boolean
+)
 
 class KeyboardView(
     context: Context,
@@ -17,21 +29,106 @@ class KeyboardView(
 
     interface Listener {
         fun onKey(key: Key)
+        fun onUndoClick()
+        fun onModeClick()
+        fun onStrategyClick()
+        fun onFixClick()
+        fun onSendToggleClick()
     }
 
     private val uiHandler = Handler(Looper.getMainLooper())
     private var repeater: Runnable? = null
 
+    private val undoChip = TextView(context)
+    private val modeChip = TextView(context)
+    private val strategyChip = TextView(context)
+    private val fixChip = TextView(context)
+    private val sendChip = TextView(context)
+    private val statusView = TextView(context)
+    private val keysContainer = LinearLayout(context)
+
     init {
         orientation = LinearLayout.VERTICAL
         setBackgroundColor(0xFF1E1E1E.toInt())
         setPadding(dp(4), dp(6), dp(4), dp(6))
+        buildToolbar()
+        keysContainer.orientation = LinearLayout.VERTICAL
+        addView(
+            keysContainer,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        )
+    }
+
+    private fun buildToolbar() {
+        val bar = LinearLayout(context)
+        bar.orientation = LinearLayout.HORIZONTAL
+        bar.layoutDirection = View.LAYOUT_DIRECTION_LTR
+        val chips = listOf(undoChip, modeChip, strategyChip, fixChip, sendChip)
+        for (chip in chips) {
+            styleChip(chip)
+            val params = LinearLayout.LayoutParams(0, dp(36), 1f)
+            params.setMargins(dp(2), dp(2), dp(2), dp(2))
+            bar.addView(chip, params)
+        }
+        undoChip.text = "\u21B6"
+        undoChip.setOnClickListener { listener.onUndoClick() }
+        modeChip.setOnClickListener { listener.onModeClick() }
+        strategyChip.setOnClickListener { listener.onStrategyClick() }
+        fixChip.setOnClickListener { listener.onFixClick() }
+        sendChip.setOnClickListener { listener.onSendToggleClick() }
+        addView(
+            bar,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        )
+
+        statusView.textSize = 11f
+        statusView.setTextColor(STATUS_COLOR)
+        statusView.isSingleLine = true
+        statusView.ellipsize = TextUtils.TruncateAt.END
+        statusView.gravity = Gravity.CENTER
+        statusView.textDirection = View.TEXT_DIRECTION_FIRST_STRONG
+        addView(
+            statusView,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        )
+    }
+
+    private fun styleChip(chip: TextView) {
+        chip.gravity = Gravity.CENTER
+        chip.textSize = 12f
+        chip.isSingleLine = true
+        chip.setTextColor(0xFFFFFFFF.toInt())
+        chip.setPadding(dp(2), 0, dp(2), 0)
+        val shape = GradientDrawable()
+        shape.setColor(0xFF37474F.toInt())
+        shape.cornerRadius = dp(6).toFloat()
+        chip.background = shape
+    }
+
+    fun setToolbar(state: ToolbarState) {
+        undoChip.alpha = if (state.undoEnabled) 1f else 0.4f
+        modeChip.text = state.modeLabel
+        strategyChip.text = state.strategyLabel
+        fixChip.text = state.fixLabel
+        fixChip.alpha = if (state.fixEnabled) 1f else 0.4f
+        sendChip.text = state.sendLabel
+        statusView.text = state.status
+        statusView.setTextColor(if (state.warning) WARNING_COLOR else STATUS_COLOR)
     }
 
     fun show(layout: KeyboardLayout) {
         stopRepeat()
-        removeAllViews()
-        layoutDirection =
+        keysContainer.removeAllViews()
+        keysContainer.layoutDirection =
             if (layout.rtl) View.LAYOUT_DIRECTION_RTL else View.LAYOUT_DIRECTION_LTR
         for (row in layout.rows) {
             val line = LinearLayout(context)
@@ -41,7 +138,7 @@ class KeyboardView(
                 params.setMargins(dp(2), dp(3), dp(2), dp(3))
                 line.addView(createKey(key), params)
             }
-            addView(
+            keysContainer.addView(
                 line,
                 LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
@@ -103,5 +200,7 @@ class KeyboardView(
         const val KEY_HEIGHT_DP = 48
         const val REPEAT_DELAY_MS = 400L
         const val REPEAT_INTERVAL_MS = 50L
+        const val STATUS_COLOR = 0xFFB0B0B0.toInt()
+        const val WARNING_COLOR = 0xFFFFC107.toInt()
     }
 }
