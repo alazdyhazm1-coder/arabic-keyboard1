@@ -2,7 +2,7 @@ package com.arabicsmart.keyboard.ime
 
 import android.view.inputmethod.InputConnection
 
-/** قراءة نص الحقل كاملًا واستبداله بأمان. لا يُخزَّن أي نص. */
+/** قراءة نص الحقل واستبداله بأمان. لا يُخزَّن أي نص. */
 class FieldTextEditor(private val connectionProvider: () -> InputConnection?) {
 
     class Snapshot(val before: String, val after: String) {
@@ -14,6 +14,15 @@ class FieldTextEditor(private val connectionProvider: () -> InputConnection?) {
         object NoConnection : Read()
         object Unreadable : Read()
         object HasSelection : Read()
+    }
+
+    /** الحقل مقسومًا إلى ثلاثة أجزاء حول التحديد. */
+    class SelectionContext(val before: String, val selected: String, val after: String)
+
+    sealed class SelectionRead {
+        class Ok(val context: SelectionContext) : SelectionRead()
+        object None : SelectionRead()
+        object Unreadable : SelectionRead()
     }
 
     fun read(): Read {
@@ -52,6 +61,42 @@ class FieldTextEditor(private val connectionProvider: () -> InputConnection?) {
 
         val check = read()
         return check is Read.Ok && check.snapshot.text == newText
+    }
+
+    /** يقرأ النص المحدد وما قبله وما بعده. None إن لم يوجد تحديد. */
+    fun readSelection(): SelectionRead {
+        val ic = connectionProvider() ?: return SelectionRead.Unreadable
+        val selected = ic.getSelectedText(0)
+        if (selected.isNullOrEmpty()) return SelectionRead.None
+        val before = ic.getTextBeforeCursor(LIMIT, 0)
+        val after = ic.getTextAfterCursor(LIMIT, 0)
+        if (before == null || after == null) return SelectionRead.Unreadable
+        if (before.length >= LIMIT || after.length >= LIMIT || selected.length >= LIMIT) {
+            return SelectionRead.Unreadable
+        }
+        return SelectionRead.Ok(
+            SelectionContext(before.toString(), selected.toString(), after.toString())
+        )
+    }
+
+    /** يستبدل المحدد وحده، ويتحقق أن ما قبله وما بعده لم يتغيرا. */
+    fun replaceSelection(context: SelectionContext, newText: String): Boolean {
+        val ic = connectionProvider() ?: return false
+        val current = readSelection()
+        if (current !is SelectionRead.Ok) return false
+        val now = current.context
+        if (now.before != context.before ||
+            now.selected != context.selected ||
+            now.after != context.after
+        ) {
+            return false
+        }
+        if (!ic.commitText(newText, 1)) return false
+
+        val check = read()
+        return check is Read.Ok &&
+            check.snapshot.before == context.before + newText &&
+            check.snapshot.after == context.after
     }
 
     private companion object {
