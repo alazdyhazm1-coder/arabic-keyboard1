@@ -6,6 +6,7 @@ import android.view.View
 import android.view.inputmethod.EditorInfo
 import com.arabicsmart.keyboard.display.CompatibilityProfile
 import com.arabicsmart.keyboard.display.Strategy
+import com.arabicsmart.keyboard.display.TextProcessingCoordinator
 import com.arabicsmart.keyboard.display.TextProcessingSession
 import com.arabicsmart.keyboard.keyboard.ArabicLayout
 import com.arabicsmart.keyboard.keyboard.EnglishLayout
@@ -18,7 +19,7 @@ import com.arabicsmart.keyboard.keyboard.ToolbarState
 class ArabicImeService : InputMethodService(), KeyboardView.Listener {
 
     private enum class Language { ARABIC, ENGLISH }
-    private enum class FixOutcome { FIXED, NOTHING, FAILED }
+    private enum class FixOutcome { FIXED, NOTHING, FAILED, SELECTION }
 
     private var keyboardView: KeyboardView? = null
     private lateinit var input: InputConnectionManager
@@ -135,8 +136,11 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
             input.enter(settings.sendVerified)
             return
         }
-        // الوضع 1: أصلح ثم أرسل. عند أي فشل لا يُرسل شيء.
-        if (fixField() != FixOutcome.FAILED) input.enter(settings.sendVerified)
+        // الوضع 1: أصلح ثم أرسل. عند أي فشل، أو عند وجود تحديد، لا يُرسل شيء.
+        val outcome = fixField()
+        if (outcome == FixOutcome.FIXED || outcome == FixOutcome.NOTHING) {
+            input.enter(settings.sendVerified)
+        }
     }
 
     // ---------- شريط الأدوات ----------
@@ -194,6 +198,12 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
     // ---------- الإصلاح ----------
 
     private fun fixField(): FixOutcome {
+        // الأولوية للنص المحدد إن وُجد
+        val selection = editor.readSelection()
+        if (selection is FieldTextEditor.SelectionRead.Ok) {
+            return fixSelection(selection.context)
+        }
+
         val read = editor.read()
         val snapshot = when (read) {
             is FieldTextEditor.Read.Ok -> read.snapshot
@@ -240,6 +250,27 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
         lastFixed = result.finalText
         setStatus(Labels.FIXED, false)
         return FixOutcome.FIXED
+    }
+
+    /** يعالج المحدد وحده. لا يُرسل شيء أبدًا بعده. */
+    private fun fixSelection(context: FieldTextEditor.SelectionContext): FixOutcome {
+        val result = TextProcessingCoordinator.process(context.selected, currentProfile())
+        if (result.warnings.contains("ENGINE_ERROR")) {
+            setStatus(Labels.ENGINE_FAILED, true)
+            return FixOutcome.SELECTION
+        }
+        if (!result.changed) {
+            setStatus(Labels.NOTHING, false)
+            return FixOutcome.SELECTION
+        }
+        if (!editor.replaceSelection(context, result.finalText)) {
+            setStatus(Labels.REPLACE_FAILED, true)
+            return FixOutcome.SELECTION
+        }
+        lastOriginal = context.selected
+        lastFixed = result.finalText
+        setStatus(Labels.SELECTION_FIXED, false)
+        return FixOutcome.SELECTION
     }
 
     private fun currentProfile() = CompatibilityProfile(
