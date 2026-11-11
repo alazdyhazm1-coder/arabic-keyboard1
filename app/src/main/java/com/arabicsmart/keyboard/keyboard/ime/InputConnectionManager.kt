@@ -30,40 +30,42 @@ class InputConnectionManager(
         ic.deleteSurroundingText(UnicodeUtils.lastDeleteLength(before), 0)
     }
 
-    /** forceSend: لتطبيق ثبّت المستخدم أن مفتاح الإدخال فيه يرسل. */
-    fun enter(forceSend: Boolean = false) {
+    /**
+     * ينفذ مفتاح الإدخال. يعيد true إذا أُرسل الأمر إلى الحقل.
+     * (لا يمكن التأكد أن التطبيق تصرف به.)
+     * forceSend: لتطبيق ثبّت المستخدم أن مفتاح الإدخال فيه يرسل.
+     */
+    fun enter(forceSend: Boolean = false): Boolean {
         val info = editorInfoProvider()
         if (info == null) {
             commit("\n")
-            return
+            return true
         }
         val action = info.imeOptions and EditorInfo.IME_MASK_ACTION
         val hasAction = action != EditorInfo.IME_ACTION_NONE &&
             action != EditorInfo.IME_ACTION_UNSPECIFIED
 
         if (forceSend) {
-            if (hasAction) {
-                val handled = connectionProvider()?.performEditorAction(action) ?: false
-                if (!handled) sendKey(KeyEvent.KEYCODE_ENTER)
-            } else {
-                sendKey(KeyEvent.KEYCODE_ENTER)
-            }
-            return
+            if (!hasAction) return sendKey(KeyEvent.KEYCODE_ENTER)
+            val ic = connectionProvider() ?: return false
+            return if (ic.performEditorAction(action)) true else sendKey(KeyEvent.KEYCODE_ENTER)
         }
 
         val multiLine = (info.inputType and InputType.TYPE_TEXT_FLAG_MULTI_LINE) != 0
         val noEnterAction = (info.imeOptions and EditorInfo.IME_FLAG_NO_ENTER_ACTION) != 0
-        when {
-            multiLine || noEnterAction -> commit("\n")
-            !hasAction -> sendKey(KeyEvent.KEYCODE_ENTER)
-            else -> connectionProvider()?.performEditorAction(action)
+        if (multiLine || noEnterAction) {
+            commit("\n")
+            return true
         }
+        if (!hasAction) return sendKey(KeyEvent.KEYCODE_ENTER)
+        return connectionProvider()?.performEditorAction(action) ?: false
     }
 
-    private fun sendKey(code: Int) {
-        val ic = connectionProvider() ?: return
-        ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, code))
-        ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_UP, code))
+    private fun sendKey(code: Int): Boolean {
+        val ic = connectionProvider() ?: return false
+        val down = ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, code))
+        val up = ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_UP, code))
+        return down && up
     }
 
     private companion object {
