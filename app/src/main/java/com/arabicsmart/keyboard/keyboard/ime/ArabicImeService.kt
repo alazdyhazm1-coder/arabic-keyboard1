@@ -1,6 +1,7 @@
 package com.arabicsmart.keyboard.ime
 
 import android.inputmethodservice.InputMethodService
+import android.os.SystemClock
 import android.text.InputType
 import android.view.View
 import android.view.inputmethod.EditorInfo
@@ -19,7 +20,7 @@ import com.arabicsmart.keyboard.keyboard.ToolbarState
 class ArabicImeService : InputMethodService(), KeyboardView.Listener {
 
     private enum class Language { ARABIC, ENGLISH }
-    private enum class FixOutcome { FIXED, NOTHING, FAILED, SELECTION }
+    private enum class FixOutcome { FIXED, NOTHING, FAILED, SELECTION, EMPTY }
 
     private var keyboardView: KeyboardView? = null
     private lateinit var input: InputConnectionManager
@@ -39,6 +40,7 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
     private var statusWarning = false
     private var lastOriginal: String? = null
     private var lastFixed: String? = null
+    private var lastSendTime = 0L
 
     override fun onCreate() {
         super.onCreate()
@@ -122,24 +124,40 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
         }
     }
 
+    private fun enterAction(): EnterAction =
+        EnterPolicy.decide(passwordField, settings.mode, settings.strategy, sendAvailable())
+
     private fun onEnterPressed() {
-        if (passwordField || settings.mode != 1) {
+        val action = enterAction()
+        if (action == EnterAction.PLAIN_ENTER) {
             input.enter(false)
             return
         }
-        if (!sendAvailable()) {
-            input.enter(false)
+        // لا إرسال مزدوج: تُتجاهل الضغطة القريبة من إرسال سابق
+        if (SystemClock.elapsedRealtime() - lastSendTime < SEND_GUARD_MS) return
+
+        when (action) {
+            EnterAction.SEND_ONLY -> sendNow()
+            EnterAction.FIX_AND_SEND -> {
+                val outcome = fixField()
+                if (outcome == FixOutcome.FIXED || outcome == FixOutcome.NOTHING) sendNow()
+            }
+            EnterAction.FIX_ONLY -> fixField()
+            EnterAction.PLAIN_ENTER -> input.enter(false)
+        }
+    }
+
+    private fun sendNow() {
+        lastSendTime = SystemClock.elapsedRealtime()
+        val ok = input.enter(settings.sendVerified)
+        if (ok) {
+            // بعد الإرسال لا نحتفظ بنص الرسالة
+            lastOriginal = null
+            lastFixed = null
+            session.clear()
             refreshToolbar()
-            return
-        }
-        if (settings.strategy == Strategy.NATIVE_UNICODE) {
-            input.enter(settings.sendVerified)
-            return
-        }
-        // الوضع 1: أصلح ثم أرسل. عند أي فشل، أو عند وجود تحديد، لا يُرسل شيء.
-        val outcome = fixField()
-        if (outcome == FixOutcome.FIXED || outcome == FixOutcome.NOTHING) {
-            input.enter(settings.sendVerified)
+        } else {
+            setStatus(Labels.SEND_FAILED, true)
         }
     }
 
@@ -186,15 +204,6 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
         saveAndRefresh()
     }
 
-    override fun onFixClick() {
-        if (passwordField || settings.mode == 0) return
-        if (settings.strategy == Strategy.NATIVE_UNICODE) {
-            setStatus(Labels.NOTHING, false)
-            return
-        }
-        fixField()
-    }
-
     // ---------- الإصلاح ----------
 
     private fun fixField(): FixOutcome {
@@ -217,7 +226,7 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
             }
         }
         val current = snapshot.text
-        if (current.isEmpty()) return FixOutcome.NOTHING
+        if (current.isEmpty()) return FixOutcome.EMPTY
 
         // نص الحقل هو بعينه ناتج آخر إصلاح: لا شيء يُعاد
         if (current == lastFixed) {
@@ -301,7 +310,8 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
 
     private fun refreshToolbar() {
         val view = keyboardView ?: return
-        val modeUnavailable = settings.mode == 1 && !passwordField && !sendAvailable()
+        val sendOk = sendAvailable()
+        val modeUnavailable = settings.mode == 1 && !passwordField && !sendOk
         val text = statusText
             ?: if (modeUnavailable) Labels.MODE1_UNAVAILABLE else (currentPackage ?: "")
         view.setToolbar(
@@ -309,13 +319,16 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
                 undoEnabled = lastOriginal != null,
                 modeLabel = Labels.MODE + settings.mode,
                 strategyLabel = Labels.strategy(settings.strategy),
-                fixLabel = Labels.FIX,
-                fixEnabled = settings.mode != 0 && !passwordField,
                 sendLabel = Labels.send(settings.sendVerified),
                 status = text,
                 warning = statusWarning || (statusText == null && modeUnavailable)
             )
         )
+        when (EnterPolicy.decide(passwordField, settings.mode, settings.strategy, sendOk)) {
+            EnterAction.FIX_AND_SEND -> view.setEnterKey("\u2713", GREEN)
+            EnterAction.FIX_ONLY -> view.setEnterKey(Labels.FIX, TEAL)
+            else -> view.setEnterKey(null, 0)
+        }
     }
 
     private fun renderLater() {
@@ -348,5 +361,11 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
                 variation == InputType.TYPE_NUMBER_VARIATION_PASSWORD
             else -> false
         }
+    }
+
+    private companion object {
+        const val SEND_GUARD_MS = 700L
+        const val GREEN = 0xFF2E7D32.toInt()
+        const val TEAL = 0xFF00695C.toInt()
     }
 }
