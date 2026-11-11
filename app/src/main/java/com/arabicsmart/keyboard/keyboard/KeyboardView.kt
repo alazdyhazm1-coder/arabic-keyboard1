@@ -15,8 +15,6 @@ data class ToolbarState(
     val undoEnabled: Boolean,
     val modeLabel: String,
     val strategyLabel: String,
-    val fixLabel: String,
-    val fixEnabled: Boolean,
     val sendLabel: String,
     val status: String,
     val warning: Boolean
@@ -32,7 +30,6 @@ class KeyboardView(
         fun onUndoClick()
         fun onModeClick()
         fun onStrategyClick()
-        fun onFixClick()
         fun onSendToggleClick()
     }
 
@@ -42,10 +39,14 @@ class KeyboardView(
     private val undoChip = TextView(context)
     private val modeChip = TextView(context)
     private val strategyChip = TextView(context)
-    private val fixChip = TextView(context)
     private val sendChip = TextView(context)
     private val statusView = TextView(context)
     private val keysContainer = LinearLayout(context)
+
+    private var enterView: TextView? = null
+    private var enterBaseLabel = ""
+    private var enterLabel: String? = null
+    private var enterColor = 0
 
     init {
         orientation = LinearLayout.VERTICAL
@@ -66,7 +67,7 @@ class KeyboardView(
         val bar = LinearLayout(context)
         bar.orientation = LinearLayout.HORIZONTAL
         bar.layoutDirection = View.LAYOUT_DIRECTION_LTR
-        val chips = listOf(undoChip, modeChip, strategyChip, fixChip, sendChip)
+        val chips = listOf(undoChip, modeChip, strategyChip, sendChip)
         for (chip in chips) {
             styleChip(chip)
             val params = LinearLayout.LayoutParams(0, dp(36), 1f)
@@ -77,7 +78,6 @@ class KeyboardView(
         undoChip.setOnClickListener { listener.onUndoClick() }
         modeChip.setOnClickListener { listener.onModeClick() }
         strategyChip.setOnClickListener { listener.onStrategyClick() }
-        fixChip.setOnClickListener { listener.onFixClick() }
         sendChip.setOnClickListener { listener.onSendToggleClick() }
         addView(
             bar,
@@ -118,16 +118,32 @@ class KeyboardView(
         undoChip.alpha = if (state.undoEnabled) 1f else 0.4f
         modeChip.text = state.modeLabel
         strategyChip.text = state.strategyLabel
-        fixChip.text = state.fixLabel
-        fixChip.alpha = if (state.fixEnabled) 1f else 0.4f
         sendChip.text = state.sendLabel
         statusView.text = state.status
         statusView.setTextColor(if (state.warning) WARNING_COLOR else STATUS_COLOR)
     }
 
+    /** يغيّر شكل مفتاح الإدخال: label = null يعيد شكله الأصلي، وcolor = 0 يعيد لونه. */
+    fun setEnterKey(label: String?, color: Int) {
+        enterLabel = label
+        enterColor = color
+        enterView?.let { applyEnterStyle(it) }
+    }
+
+    private fun applyEnterStyle(view: TextView) {
+        val text = enterLabel ?: enterBaseLabel
+        view.text = text
+        view.textSize = if (text.length > 2) 12f else 16f
+        val shape = GradientDrawable()
+        shape.setColor(if (enterColor != 0) enterColor else FUNCTION_COLOR)
+        shape.cornerRadius = dp(6).toFloat()
+        view.background = shape
+    }
+
     fun show(layout: KeyboardLayout) {
         stopRepeat()
         keysContainer.removeAllViews()
+        enterView = null
         keysContainer.layoutDirection =
             if (layout.rtl) View.LAYOUT_DIRECTION_RTL else View.LAYOUT_DIRECTION_LTR
         for (row in layout.rows) {
@@ -155,10 +171,15 @@ class KeyboardView(
         view.textSize = if (key.isFunction || key.action == KeyAction.SPACE) 16f else 20f
         view.setTextColor(0xFFFFFFFF.toInt())
         val shape = GradientDrawable()
-        shape.setColor(if (key.isFunction) 0xFF505050.toInt() else 0xFF3A3A3A.toInt())
+        shape.setColor(if (key.isFunction) FUNCTION_COLOR else 0xFF3A3A3A.toInt())
         shape.cornerRadius = dp(6).toFloat()
         view.background = shape
         view.isClickable = true
+        if (key.action == KeyAction.ENTER) {
+            enterView = view
+            enterBaseLabel = key.label
+            applyEnterStyle(view)
+        }
         view.setOnTouchListener { v, event ->
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
@@ -202,5 +223,6 @@ class KeyboardView(
         const val REPEAT_INTERVAL_MS = 50L
         const val STATUS_COLOR = 0xFFB0B0B0.toInt()
         const val WARNING_COLOR = 0xFFFFC107.toInt()
+        const val FUNCTION_COLOR = 0xFF505050.toInt()
     }
 }
