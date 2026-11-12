@@ -1,3 +1,4 @@
+
 package com.arabicsmart.keyboard.ime
 
 import android.inputmethodservice.InputMethodService
@@ -45,10 +46,12 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
 
     override fun onCreate() {
         super.onCreate()
+
         input = InputConnectionManager(
             { currentInputConnection },
             { currentInputEditorInfo }
         )
+
         editor = FieldTextEditor({ currentInputConnection })
         store = AppSettingsStore(this)
     }
@@ -56,29 +59,41 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
     override fun onCreateInputView(): View {
         val view = KeyboardView(this, this)
         keyboardView = view
+
         render()
         refreshToolbar()
+
         return view
     }
 
     override fun onStartInputView(info: EditorInfo?, restarting: Boolean) {
         super.onStartInputView(info, restarting)
+
         val pkg = info?.packageName
         val fieldKey = pkg + ":" + (info?.fieldId ?: 0)
-        // ذاكرة الجلسة تُمسح عند تغير التطبيق أو الحقل
-        if (fieldKey != currentFieldKey) clearHistory()
+
+        // ذاكرة الجلسة تُمسح عند تغير التطبيق أو الحقل.
+        if (fieldKey != currentFieldKey) {
+            clearHistory()
+            lastSendTime = 0L
+        }
+
         currentPackage = pkg
         currentFieldKey = fieldKey
+
         passwordField = isPasswordField(info)
+
         settings = if (passwordField) {
             AppSettings(0, Strategy.NATIVE_UNICODE, false)
         } else {
             store.load(pkg)
         }
+
         statusText = null
         statusWarning = false
         shifted = false
         symbols = false
+
         render()
         refreshToolbar()
     }
@@ -97,32 +112,46 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
             statusWarning = false
             refreshToolbar()
         }
+
         when (key.action) {
             KeyAction.CHAR -> {
                 input.commit(key.output)
+
                 if (language == Language.ENGLISH && shifted) {
                     shifted = false
                     renderLater()
                 }
             }
+
             KeyAction.SPACE -> input.commit(" ")
+
             KeyAction.BACKSPACE -> input.deleteBackward()
+
             KeyAction.ENTER -> onEnterPressed()
+
             KeyAction.SHIFT -> {
                 shifted = !shifted
                 renderLater()
             }
+
             KeyAction.SWITCH_LANGUAGE -> {
                 language =
-                    if (language == Language.ARABIC) Language.ENGLISH else Language.ARABIC
+                    if (language == Language.ARABIC) {
+                        Language.ENGLISH
+                    } else {
+                        Language.ARABIC
+                    }
+
                 shifted = false
                 symbols = false
                 renderLater()
             }
+
             KeyAction.SHOW_SYMBOLS -> {
                 symbols = true
                 renderLater()
             }
+
             KeyAction.SHOW_LETTERS -> {
                 symbols = false
                 renderLater()
@@ -131,48 +160,102 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
     }
 
     private fun enterAction(): EnterAction =
-        EnterPolicy.decide(passwordField, settings.mode, settings.strategy, sendAvailable())
+        EnterPolicy.decide(
+            passwordField,
+            settings.mode,
+            settings.strategy,
+            sendAvailable()
+        )
 
     private fun onEnterPressed() {
         val action = enterAction()
+
         if (action == EnterAction.PLAIN_ENTER) {
             input.enter(false)
             return
         }
-        // لا إرسال مزدوج: تُتجاهل الضغطة القريبة من إرسال سابق
-        if (SystemClock.elapsedRealtime() - lastSendTime < SEND_GUARD_MS) return
+
+        // لا إرسال مزدوج: تُتجاهل الضغطة القريبة من إرسال ناجح سابق.
+        // لا تمنع هذه الحماية أول إرسال بعد تشغيل الجهاز.
+        if (
+            lastSendTime > 0L &&
+            SystemClock.elapsedRealtime() - lastSendTime < SEND_GUARD_MS
+        ) {
+            return
+        }
 
         when (action) {
-            EnterAction.SEND_ONLY -> if (!fieldIsEmpty()) sendNow()
+            EnterAction.SEND_ONLY -> {
+                if (fieldIsBlank()) {
+                    clearHistory()
+                } else {
+                    sendNow()
+                }
+            }
+
             EnterAction.FIX_AND_SEND -> {
                 val outcome = fixField()
-                if (outcome == FixOutcome.FIXED || outcome == FixOutcome.NOTHING) sendNow()
+
+                if (
+                    outcome == FixOutcome.FIXED ||
+                    outcome == FixOutcome.NOTHING
+                ) {
+                    sendNow()
+                }
             }
+
             EnterAction.FIX_ONLY -> fixField()
+
             EnterAction.PLAIN_ENTER -> input.enter(false)
         }
     }
 
-    /** الضغط المطوّل: سطر جديد واحد، بلا معالجة ولا إرسال. */
+    /**
+     * الضغط المطوّل:
+     * محاولة إدراج سطر واحد، دون معالجة النص أو إرسال الرسالة.
+     */
     override fun onEnterLongPress() {
         val info = currentInputEditorInfo
-        if (info == null || !NewlineSupport.canInsert(info.inputType, passwordField)) {
+
+        if (
+            info == null ||
+            !NewlineSupport.canAttempt(info.inputType, passwordField)
+        ) {
             setStatus(Labels.NO_NEWLINE, true)
             return
         }
-        val selected = currentInputConnection?.getSelectedText(0)
-        if (!selected.isNullOrEmpty()) {
-            setStatus(Labels.SELECTION, true)
-            return
+
+        when (NewlineSupport.insertLineBreak(currentInputConnection)) {
+            NewlineSupport.InsertResult.INSERTED -> {
+                statusText = null
+                statusWarning = false
+                refreshToolbar()
+            }
+
+            NewlineSupport.InsertResult.SELECTION -> {
+                setStatus(Labels.SELECTION, true)
+            }
+
+            NewlineSupport.InsertResult.NO_CONNECTION,
+            NewlineSupport.InsertResult.REJECTED -> {
+                setStatus(Labels.NO_NEWLINE, true)
+            }
+
+            NewlineSupport.InsertResult.UNVERIFIED -> {
+                setStatus(Labels.NEWLINE_UNVERIFIED, true)
+            }
         }
-        input.commit("\n")
     }
 
     private fun sendNow() {
-        lastSendTime = SystemClock.elapsedRealtime()
         val ok = input.enter(settings.sendVerified)
+
         if (ok) {
-            // لا نمسح السجل هنا: إن تجاهلت اللعبة الأمر، تعيد ✓ إرسال النص نفسه.
+            // تُسجّل المهلة بعد قبول عملية الإرسال، لا قبلها.
+            lastSendTime = SystemClock.elapsedRealtime()
+
+            // لا نمسح السجل هنا: إن تجاهلت اللعبة الأمر،
+            // تعيد ✓ إرسال النص نفسه.
             // يُمسح عند رؤية حقل فارغ أو تغير الحقل أو التطبيق.
             refreshToolbar()
         } else {
@@ -180,27 +263,54 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
         }
     }
 
-    private fun fieldIsEmpty(): Boolean {
+    /**
+     * true فقط إذا أمكن قراءة أجزاء الحقل وكانت كلها فراغات.
+     * عند تعذر القراءة لا نفترض أن الحقل فارغ.
+     */
+    private fun fieldIsBlank(): Boolean {
         val ic = currentInputConnection ?: return false
-        val before = ic.getTextBeforeCursor(1, 0)
-        val after = ic.getTextAfterCursor(1, 0)
-        return before != null && after != null && before.isEmpty() && after.isEmpty()
+
+        val before = ic.getTextBeforeCursor(FIELD_CHECK_LIMIT, 0)
+            ?: return false
+
+        val after = ic.getTextAfterCursor(FIELD_CHECK_LIMIT, 0)
+            ?: return false
+
+        if (
+            before.length >= FIELD_CHECK_LIMIT ||
+            after.length >= FIELD_CHECK_LIMIT
+        ) {
+            return false
+        }
+
+        val selected = ic.getSelectedText(0)?.toString().orEmpty()
+
+        return (before.toString() + selected + after.toString()).isBlank()
     }
 
     // ---------- شريط الأدوات ----------
 
     override fun onUndoClick() {
         val read = editor.read()
+
         if (read !is FieldTextEditor.Read.Ok) {
             setStatus(Labels.UNDO_FAILED, true)
             return
         }
-        // يعمل حتى لو أُضيف نص بعد الإصلاح، ما دام الناتج سليمًا داخل الحقل
-        val logical = LogicalRecovery.recover(read.snapshot.text, lastOriginal, lastFixed)
+
+        // يعمل حتى لو أُضيف نص بعد الإصلاح،
+        // ما دام الناتج سليمًا داخل الحقل.
+        val logical = LogicalRecovery.recover(
+            read.snapshot.text,
+            lastOriginal,
+            lastFixed
+        )
+
         if (logical == null) {
             setStatus(Labels.UNDO_FAILED, true)
             return
         }
+
         if (editor.replace(read.snapshot, logical)) {
             clearHistory()
             setStatus(Labels.UNDONE, false)
@@ -211,19 +321,26 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
 
     override fun onModeClick() {
         if (passwordField) return
+
         settings = settings.copy(mode = (settings.mode + 1) % 3)
         saveAndRefresh()
     }
 
     override fun onStrategyClick() {
         if (passwordField) return
+
         val all = Strategy.values()
-        settings = settings.copy(strategy = all[(settings.strategy.ordinal + 1) % all.size])
+
+        settings = settings.copy(
+            strategy = all[(settings.strategy.ordinal + 1) % all.size]
+        )
+
         saveAndRefresh()
     }
 
     override fun onSendToggleClick() {
         if (passwordField) return
+
         settings = settings.copy(sendVerified = !settings.sendVerified)
         saveAndRefresh()
     }
@@ -231,81 +348,113 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
     // ---------- الإصلاح ----------
 
     private fun fixField(): FixOutcome {
-        // الأولوية للنص المحدد إن وُجد
+        // الأولوية للنص المحدد إن وُجد.
         val selection = editor.readSelection()
+
         if (selection is FieldTextEditor.SelectionRead.Ok) {
             return fixSelection(selection.context)
         }
 
         val read = editor.read()
+
         val snapshot = when (read) {
             is FieldTextEditor.Read.Ok -> read.snapshot
+
             is FieldTextEditor.Read.HasSelection -> {
                 setStatus(Labels.SELECTION, true)
                 return FixOutcome.FAILED
             }
+
             else -> {
                 setStatus(Labels.READ_FAILED, true)
                 return FixOutcome.FAILED
             }
         }
+
         val current = snapshot.text
-        if (current.isEmpty()) {
-            // حقل فارغ: لا إصلاح ولا إرسال، ونمسح ما تبقى من الرسالة السابقة
+
+        if (current.isBlank()) {
+            // الحقل الفارغ أو المؤلف من فراغات:
+            // لا إصلاح ولا إرسال.
             clearHistory()
             return FixOutcome.EMPTY
         }
 
-        // نص الحقل هو بعينه ناتج آخر إصلاح: لا شيء يُعاد
+        // نص الحقل هو بعينه ناتج آخر إصلاح: لا شيء يُعاد.
         if (current == lastFixed) {
             setStatus(Labels.NOTHING, false)
             return FixOutcome.NOTHING
         }
 
-        // إن سبق إصلاح النص ثم أُضيف إليه شيء، نعالج النص المنطقي المستعاد
-        val logical = LogicalRecovery.recover(current, lastOriginal, lastFixed) ?: current
+        // إن سبق إصلاح النص ثم أُضيف إليه شيء،
+        // نعالج النص المنطقي المستعاد.
+        val logical = LogicalRecovery.recover(
+            current,
+            lastOriginal,
+            lastFixed
+        ) ?: current
 
         val result = session.process(logical, currentProfile())
+
         if (result.warnings.contains("ENGINE_ERROR")) {
             setStatus(Labels.ENGINE_FAILED, true)
             return FixOutcome.FAILED
         }
+
         if (result.warnings.contains("ALREADY_PROCESSED")) {
-            // نص مشكَّل لا نعرف أصله (عُدّل من وسطه): لا نعالجه ولا نرسله
+            // نص مشكَّل لا نعرف أصله (عُدّل من وسطه):
+            // لا نعالجه ولا نرسله.
             setStatus(Labels.EDITED_INSIDE, true)
             return FixOutcome.FAILED
         }
+
         if (!result.changed) {
             setStatus(Labels.NOTHING, false)
             return FixOutcome.NOTHING
         }
+
         if (!editor.replace(snapshot, result.finalText)) {
             setStatus(Labels.REPLACE_FAILED, true)
             return FixOutcome.FAILED
         }
+
         lastOriginal = logical
         lastFixed = result.finalText
+
         setStatus(Labels.FIXED, false)
         return FixOutcome.FIXED
     }
 
-    /** يعالج المحدد وحده. لا يُرسل شيء أبدًا بعده. */
-    private fun fixSelection(context: FieldTextEditor.SelectionContext): FixOutcome {
-        val result = TextProcessingCoordinator.process(context.selected, currentProfile())
+    /**
+     * يعالج المحدد وحده.
+     * لا يُرسل شيء بعده؛ تُعالج الرسالة كاملة عند الضغط التالي.
+     */
+    private fun fixSelection(
+        context: FieldTextEditor.SelectionContext
+    ): FixOutcome {
+        val result = TextProcessingCoordinator.process(
+            context.selected,
+            currentProfile()
+        )
+
         if (result.warnings.contains("ENGINE_ERROR")) {
             setStatus(Labels.ENGINE_FAILED, true)
             return FixOutcome.SELECTION
         }
+
         if (!result.changed) {
             setStatus(Labels.NOTHING, false)
             return FixOutcome.SELECTION
         }
+
         if (!editor.replaceSelection(context, result.finalText)) {
             setStatus(Labels.REPLACE_FAILED, true)
             return FixOutcome.SELECTION
         }
+
         lastOriginal = context.selected
         lastFixed = result.finalText
+
         setStatus(Labels.SELECTION_FIXED, false)
         return FixOutcome.SELECTION
     }
@@ -318,15 +467,22 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
 
     private fun sendAvailable(): Boolean {
         val info = currentInputEditorInfo ?: return false
-        return SendSupport.canSend(info.inputType, info.imeOptions, settings.sendVerified)
+
+        return SendSupport.canSend(
+            info.inputType,
+            info.imeOptions,
+            settings.sendVerified
+        )
     }
 
     // ---------- واجهة ----------
 
     private fun saveAndRefresh() {
         store.save(currentPackage, settings)
+
         statusText = null
         statusWarning = false
+
         refreshToolbar()
     }
 
@@ -339,9 +495,17 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
     private fun refreshToolbar() {
         val view = keyboardView ?: return
         val sendOk = sendAvailable()
-        val modeUnavailable = settings.mode == 1 && !passwordField && !sendOk
+
+        val modeUnavailable =
+            settings.mode == 1 && !passwordField && !sendOk
+
         val text = statusText
-            ?: if (modeUnavailable) Labels.MODE1_UNAVAILABLE else (currentPackage ?: "")
+            ?: if (modeUnavailable) {
+                Labels.MODE1_UNAVAILABLE
+            } else {
+                currentPackage ?: ""
+            }
+
         view.setToolbar(
             ToolbarState(
                 undoEnabled = lastOriginal != null,
@@ -349,13 +513,30 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
                 strategyLabel = Labels.strategy(settings.strategy),
                 sendLabel = Labels.send(settings.sendVerified),
                 status = text,
-                warning = statusWarning || (statusText == null && modeUnavailable)
+                warning = statusWarning ||
+                    (statusText == null && modeUnavailable)
             )
         )
-        when (EnterPolicy.decide(passwordField, settings.mode, settings.strategy, sendOk)) {
-            EnterAction.FIX_AND_SEND -> view.setEnterKey("\u2713", GREEN)
-            EnterAction.FIX_ONLY -> view.setEnterKey(Labels.FIX, TEAL)
-            else -> view.setEnterKey(null, 0)
+
+        when (
+            EnterPolicy.decide(
+                passwordField,
+                settings.mode,
+                settings.strategy,
+                sendOk
+            )
+        ) {
+            EnterAction.FIX_AND_SEND -> {
+                view.setEnterKey("\u2713", GREEN)
+            }
+
+            EnterAction.FIX_ONLY -> {
+                view.setEnterKey(Labels.FIX, TEAL)
+            }
+
+            else -> {
+                view.setEnterKey(null, 0)
+            }
         }
     }
 
@@ -365,34 +546,45 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
 
     private fun render() {
         val view = keyboardView ?: return
+
         val layout = when {
             symbols -> SymbolsLayout.layout(
                 if (language == Language.ARABIC) "\u0623\u0628" else "ABC"
             )
+
             language == Language.ARABIC -> ArabicLayout.layout
+
             shifted -> EnglishLayout.upper
+
             else -> EnglishLayout.lower
         }
+
         view.show(layout)
     }
 
     private fun isPasswordField(info: EditorInfo?): Boolean {
         if (info == null) return false
+
         val cls = info.inputType and InputType.TYPE_MASK_CLASS
         val variation = info.inputType and InputType.TYPE_MASK_VARIATION
+
         return when (cls) {
             InputType.TYPE_CLASS_TEXT ->
                 variation == InputType.TYPE_TEXT_VARIATION_PASSWORD ||
                     variation == InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD ||
                     variation == InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD
+
             InputType.TYPE_CLASS_NUMBER ->
                 variation == InputType.TYPE_NUMBER_VARIATION_PASSWORD
+
             else -> false
         }
     }
 
     private companion object {
         const val SEND_GUARD_MS = 700L
+        const val FIELD_CHECK_LIMIT = 4000
+
         const val GREEN = 0xFF2E7D32.toInt()
         const val TEAL = 0xFF00695C.toInt()
     }
