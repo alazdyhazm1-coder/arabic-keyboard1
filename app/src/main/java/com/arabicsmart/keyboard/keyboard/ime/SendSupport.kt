@@ -7,7 +7,8 @@ object SendSupport {
     /**
      * هل يرسل مفتاح الإدخال في هذا الحقل؟
      * التطبيق المثبَّت يدويًا (verified) يُصدَّق ما لم يمنع الحقل إجراء الإدخال.
-     * غير ذلك: إرسال أو انتقال أو بحث فقط، وليس DONE وحده.
+     * غير ذلك: إجراء SEND وحده دليل كافٍ. GO وSEARCH وDONE لا تُعتمد دون تثبيت،
+     * لأنها قد تعني تنقلًا أو بحثًا أو إغلاق اللوحة.
      */
     fun canSend(inputType: Int, imeOptions: Int, verified: Boolean): Boolean {
         val multiLine = (inputType and InputType.TYPE_TEXT_FLAG_MULTI_LINE) != 0
@@ -16,8 +17,6 @@ object SendSupport {
         if (verified) return true
         if (multiLine) return false
         val action = imeOptions and EditorInfo.IME_MASK_ACTION
-        return action == EditorInfo.IME_ACTION_SEND ||
-            action == EditorInfo.IME_ACTION_GO ||
-            action == EditorInfo.IME_ACTION_SEARCH
+        return action == EditorInfo.IME_ACTION_SEND
     }
 }
