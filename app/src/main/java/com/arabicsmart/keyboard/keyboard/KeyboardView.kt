@@ -149,7 +149,7 @@ class KeyboardView(
 
     fun show(layout: KeyboardLayout) {
         stopRepeat()
-        cancelLongPress()
+        cancelEnterLongPress()
         keysContainer.removeAllViews()
         enterView = null
         keysContainer.layoutDirection =
