@@ -224,7 +224,7 @@ class KeyboardView(
                 v.alpha = 0.6f
                 longPressFired = false
                 enterCancelled = false
-                cancelLongPress()
+                cancelEnterLongPress()
                 val task = Runnable {
                     longPressFired = true
                     longPressTask = null
@@ -239,24 +239,24 @@ class KeyboardView(
                     event.y >= 0f && event.y <= v.height.toFloat()
                 if (!inside && !enterCancelled) {
                     enterCancelled = true
-                    cancelLongPress()
+                    cancelEnterLongPress()
                 }
             }
             MotionEvent.ACTION_UP -> {
                 v.alpha = 1f
                 val wasLong = longPressFired
                 val cancelled = enterCancelled
-                cancelLongPress()
+                cancelEnterLongPress()
                 if (!wasLong && !cancelled) listener.onKey(key)
             }
             MotionEvent.ACTION_CANCEL -> {
                 v.alpha = 1f
-                cancelLongPress()
+                cancelEnterLongPress()
             }
         }
     }
 
-    private fun cancelLongPress() {
+    private fun cancelEnterLongPress() {
         longPressTask?.let { uiHandler.removeCallbacks(it) }
         longPressTask = null
     }
