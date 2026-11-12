@@ -59,8 +59,11 @@ class KeyboardView(
         orientation = LinearLayout.VERTICAL
         setBackgroundColor(0xFF1E1E1E.toInt())
         setPadding(dp(4), dp(6), dp(4), dp(6))
+
         buildToolbar()
+
         keysContainer.orientation = LinearLayout.VERTICAL
+
         addView(
             keysContainer,
             LinearLayout.LayoutParams(
@@ -74,18 +77,45 @@ class KeyboardView(
         val bar = LinearLayout(context)
         bar.orientation = LinearLayout.HORIZONTAL
         bar.layoutDirection = View.LAYOUT_DIRECTION_LTR
-        val chips = listOf(undoChip, modeChip, strategyChip, sendChip)
+
+        val chips = listOf(
+            undoChip,
+            modeChip,
+            strategyChip,
+            sendChip
+        )
+
         for (chip in chips) {
             styleChip(chip)
-            val params = LinearLayout.LayoutParams(0, dp(36), 1f)
+
+            val params = LinearLayout.LayoutParams(
+                0,
+                dp(36),
+                1f
+            )
+
             params.setMargins(dp(2), dp(2), dp(2), dp(2))
             bar.addView(chip, params)
         }
+
         undoChip.text = "\u21B6"
-        undoChip.setOnClickListener { listener.onUndoClick() }
-        modeChip.setOnClickListener { listener.onModeClick() }
-        strategyChip.setOnClickListener { listener.onStrategyClick() }
-        sendChip.setOnClickListener { listener.onSendToggleClick() }
+
+        undoChip.setOnClickListener {
+            listener.onUndoClick()
+        }
+
+        modeChip.setOnClickListener {
+            listener.onModeClick()
+        }
+
+        strategyChip.setOnClickListener {
+            listener.onStrategyClick()
+        }
+
+        sendChip.setOnClickListener {
+            listener.onSendToggleClick()
+        }
+
         addView(
             bar,
             LinearLayout.LayoutParams(
@@ -100,6 +130,7 @@ class KeyboardView(
         statusView.ellipsize = TextUtils.TruncateAt.END
         statusView.gravity = Gravity.CENTER
         statusView.textDirection = View.TEXT_DIRECTION_FIRST_STRONG
+
         addView(
             statusView,
             LinearLayout.LayoutParams(
@@ -115,53 +146,82 @@ class KeyboardView(
         chip.isSingleLine = true
         chip.setTextColor(0xFFFFFFFF.toInt())
         chip.setPadding(dp(2), 0, dp(2), 0)
+
         val shape = GradientDrawable()
         shape.setColor(0xFF37474F.toInt())
         shape.cornerRadius = dp(6).toFloat()
+
         chip.background = shape
     }
 
     fun setToolbar(state: ToolbarState) {
         undoChip.alpha = if (state.undoEnabled) 1f else 0.4f
+
         modeChip.text = state.modeLabel
         strategyChip.text = state.strategyLabel
         sendChip.text = state.sendLabel
+
         statusView.text = state.status
-        statusView.setTextColor(if (state.warning) WARNING_COLOR else STATUS_COLOR)
+        statusView.setTextColor(
+            if (state.warning) WARNING_COLOR else STATUS_COLOR
+        )
     }
 
-    /** يغيّر شكل مفتاح الإدخال: label = null يعيد شكله الأصلي، وcolor = 0 يعيد لونه. */
+    /** يغيّر شكل مفتاح الإدخال: label = null يعيد شكله الأصلي. */
     fun setEnterKey(label: String?, color: Int) {
         enterLabel = label
         enterColor = color
-        enterView?.let { applyEnterStyle(it) }
+
+        enterView?.let {
+            applyEnterStyle(it)
+        }
     }
 
     private fun applyEnterStyle(view: TextView) {
         val text = enterLabel ?: enterBaseLabel
+
         view.text = text
         view.textSize = if (text.length > 2) 12f else 16f
+
         val shape = GradientDrawable()
-        shape.setColor(if (enterColor != 0) enterColor else FUNCTION_COLOR)
+        shape.setColor(
+            if (enterColor != 0) enterColor else FUNCTION_COLOR
+        )
         shape.cornerRadius = dp(6).toFloat()
+
         view.background = shape
     }
 
     fun show(layout: KeyboardLayout) {
         stopRepeat()
         cancelEnterLongPress()
+
         keysContainer.removeAllViews()
         enterView = null
+
         keysContainer.layoutDirection =
-            if (layout.rtl) View.LAYOUT_DIRECTION_RTL else View.LAYOUT_DIRECTION_LTR
+            if (layout.rtl) {
+                View.LAYOUT_DIRECTION_RTL
+            } else {
+                View.LAYOUT_DIRECTION_LTR
+            }
+
         for (row in layout.rows) {
             val line = LinearLayout(context)
             line.orientation = LinearLayout.HORIZONTAL
+
             for (key in row) {
-                val params = LinearLayout.LayoutParams(0, dp(KEY_HEIGHT_DP), key.weight)
+                val params = LinearLayout.LayoutParams(
+                    0,
+                    dp(KEY_HEIGHT_DP),
+                    key.weight
+                )
+
                 params.setMargins(dp(2), dp(3), dp(2), dp(3))
+
                 line.addView(createKey(key), params)
             }
+
             keysContainer.addView(
                 line,
                 LinearLayout.LayoutParams(
@@ -174,40 +234,65 @@ class KeyboardView(
 
     private fun createKey(key: Key): TextView {
         val view = TextView(context)
+
         view.text = key.label
         view.gravity = Gravity.CENTER
-        view.textSize = if (key.isFunction || key.action == KeyAction.SPACE) 16f else 20f
+
+        view.textSize =
+            if (key.isFunction || key.action == KeyAction.SPACE) {
+                16f
+            } else {
+                20f
+            }
+
         view.setTextColor(0xFFFFFFFF.toInt())
+
         val shape = GradientDrawable()
-        shape.setColor(if (key.isFunction) FUNCTION_COLOR else 0xFF3A3A3A.toInt())
+        shape.setColor(
+            if (key.isFunction) FUNCTION_COLOR else 0xFF3A3A3A.toInt()
+        )
         shape.cornerRadius = dp(6).toFloat()
+
         view.background = shape
         view.isClickable = true
+
         if (key.action == KeyAction.ENTER) {
             enterView = view
             enterBaseLabel = key.label
             applyEnterStyle(view)
         }
+
         view.setOnTouchListener { v, event ->
             if (key.action == KeyAction.ENTER) {
                 handleEnterTouch(v, event, key)
             } else {
                 handleKeyTouch(v, event, key)
             }
+
             true
         }
+
         return view
     }
 
     /** باقي المفاتيح: تعمل عند اللمس مباشرة. */
-    private fun handleKeyTouch(v: View, event: MotionEvent, key: Key) {
+    private fun handleKeyTouch(
+        v: View,
+        event: MotionEvent,
+        key: Key
+    ) {
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 v.alpha = 0.6f
                 listener.onKey(key)
-                if (key.action == KeyAction.BACKSPACE) startRepeat(key)
+
+                if (key.action == KeyAction.BACKSPACE) {
+                    startRepeat(key)
+                }
             }
-            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+
+            MotionEvent.ACTION_UP,
+            MotionEvent.ACTION_CANCEL -> {
                 v.alpha = 1f
                 stopRepeat()
             }
@@ -215,76 +300,120 @@ class KeyboardView(
     }
 
     /**
-     * مفتاح الإدخال: الضغطة القصيرة تُنفَّذ عند الرفع،
+     * مفتاح الإدخال:
+     * الضغطة القصيرة تُنفَّذ عند الرفع،
      * والمطوّلة تُنفَّذ مرة واحدة عند انقضاء مهلة النظام وتلغي القصيرة.
      */
-    private fun handleEnterTouch(v: View, event: MotionEvent, key: Key) {
+    private fun handleEnterTouch(
+        v: View,
+        event: MotionEvent,
+        key: Key
+    ) {
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 v.alpha = 0.6f
+
                 longPressFired = false
                 enterCancelled = false
+
                 cancelEnterLongPress()
+
                 val task = Runnable {
                     longPressFired = true
                     longPressTask = null
-                    v.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+
+                    v.performHapticFeedback(
+                        HapticFeedbackConstants.LONG_PRESS
+                    )
+
                     listener.onEnterLongPress()
                 }
+
                 longPressTask = task
-                uiHandler.postDelayed(task, ViewConfiguration.getLongPressTimeout().toLong())
+
+                uiHandler.postDelayed(
+                    task,
+                    ViewConfiguration.getLongPressTimeout().toLong()
+                )
             }
+
             MotionEvent.ACTION_MOVE -> {
-                val inside = event.x >= 0f && event.x <= v.width.toFloat() &&
-                    event.y >= 0f && event.y <= v.height.toFloat()
+                val inside = isInside(v, event)
+
                 if (!inside && !enterCancelled) {
                     enterCancelled = true
                     cancelEnterLongPress()
                 }
             }
+
             MotionEvent.ACTION_UP -> {
                 v.alpha = 1f
+
                 val wasLong = longPressFired
-                val cancelled = enterCancelled
+                val cancelled = enterCancelled || !isInside(v, event)
+
                 cancelEnterLongPress()
-                if (!wasLong && !cancelled) listener.onKey(key)
+
+                if (!wasLong && !cancelled) {
+                    listener.onKey(key)
+                }
             }
+
             MotionEvent.ACTION_CANCEL -> {
                 v.alpha = 1f
+                enterCancelled = true
                 cancelEnterLongPress()
             }
         }
     }
 
+    private fun isInside(v: View, event: MotionEvent): Boolean {
+        return event.x >= 0f &&
+            event.x <= v.width.toFloat() &&
+            event.y >= 0f &&
+            event.y <= v.height.toFloat()
+    }
+
     private fun cancelEnterLongPress() {
-        longPressTask?.let { uiHandler.removeCallbacks(it) }
+        longPressTask?.let {
+            uiHandler.removeCallbacks(it)
+        }
+
         longPressTask = null
     }
 
     private fun startRepeat(key: Key) {
         stopRepeat()
+
         val task = object : Runnable {
             override fun run() {
                 listener.onKey(key)
                 uiHandler.postDelayed(this, REPEAT_INTERVAL_MS)
             }
         }
+
         repeater = task
         uiHandler.postDelayed(task, REPEAT_DELAY_MS)
     }
 
     private fun stopRepeat() {
-        repeater?.let { uiHandler.removeCallbacks(it) }
+        repeater?.let {
+            uiHandler.removeCallbacks(it)
+        }
+
         repeater = null
     }
 
-    private fun dp(value: Int): Int =
-        (value * resources.displayMetrics.density).toInt()
+    private fun dp(value: Int): Int {
+        return (value * resources.displayMetrics.density).toInt()
+    }
 
     private companion object {
         const val KEY_HEIGHT_DP = 48
+
         const val REPEAT_DELAY_MS = 400L
         const val REPEAT_INTERVAL_MS = 50L
+
         const val STATUS_COLOR = 0xFFB0B0B0.toInt()
         const val WARNING_COLOR = 0xFFFFC107.toInt()
         const val FUNCTION_COLOR = 0xFF505050.toInt()
