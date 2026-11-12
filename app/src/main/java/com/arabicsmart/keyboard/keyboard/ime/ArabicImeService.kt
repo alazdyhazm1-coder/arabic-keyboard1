@@ -33,6 +33,7 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
     private var symbols = false
 
     private var currentPackage: String? = null
+    private var currentFieldKey: String? = null
     private var passwordField = false
     private var settings = AppSettings(0, Strategy.NATIVE_UNICODE, false)
 
@@ -63,12 +64,11 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
     override fun onStartInputView(info: EditorInfo?, restarting: Boolean) {
         super.onStartInputView(info, restarting)
         val pkg = info?.packageName
-        if (pkg != currentPackage) {
-            session.clear()
-            lastOriginal = null
-            lastFixed = null
-        }
+        val fieldKey = pkg + ":" + (info?.fieldId ?: 0)
+        // ذاكرة الجلسة تُمسح عند تغير التطبيق أو الحقل
+        if (fieldKey != currentFieldKey) clearHistory()
         currentPackage = pkg
+        currentFieldKey = fieldKey
         passwordField = isPasswordField(info)
         settings = if (passwordField) {
             AppSettings(0, Strategy.NATIVE_UNICODE, false)
@@ -81,6 +81,12 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
         symbols = false
         render()
         refreshToolbar()
+    }
+
+    private fun clearHistory() {
+        session.clear()
+        lastOriginal = null
+        lastFixed = null
     }
 
     // ---------- المفاتيح ----------
@@ -137,7 +143,7 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
         if (SystemClock.elapsedRealtime() - lastSendTime < SEND_GUARD_MS) return
 
         when (action) {
-            EnterAction.SEND_ONLY -> sendNow()
+            EnterAction.SEND_ONLY -> if (!fieldIsEmpty()) sendNow()
             EnterAction.FIX_AND_SEND -> {
                 val outcome = fixField()
                 if (outcome == FixOutcome.FIXED || outcome == FixOutcome.NOTHING) sendNow()
@@ -147,18 +153,38 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
         }
     }
 
+    /** الضغط المطوّل: سطر جديد واحد، بلا معالجة ولا إرسال. */
+    override fun onEnterLongPress() {
+        val info = currentInputEditorInfo
+        if (info == null || !NewlineSupport.canInsert(info.inputType, passwordField)) {
+            setStatus(Labels.NO_NEWLINE, true)
+            return
+        }
+        val selected = currentInputConnection?.getSelectedText(0)
+        if (!selected.isNullOrEmpty()) {
+            setStatus(Labels.SELECTION, true)
+            return
+        }
+        input.commit("\n")
+    }
+
     private fun sendNow() {
         lastSendTime = SystemClock.elapsedRealtime()
         val ok = input.enter(settings.sendVerified)
         if (ok) {
-            // بعد الإرسال لا نحتفظ بنص الرسالة
-            lastOriginal = null
-            lastFixed = null
-            session.clear()
+            // لا نمسح السجل هنا: إن تجاهلت اللعبة الأمر، تعيد ✓ إرسال النص نفسه.
+            // يُمسح عند رؤية حقل فارغ أو تغير الحقل أو التطبيق.
             refreshToolbar()
         } else {
             setStatus(Labels.SEND_FAILED, true)
         }
+    }
+
+    private fun fieldIsEmpty(): Boolean {
+        val ic = currentInputConnection ?: return false
+        val before = ic.getTextBeforeCursor(1, 0)
+        val after = ic.getTextAfterCursor(1, 0)
+        return before != null && after != null && before.isEmpty() && after.isEmpty()
     }
 
     // ---------- شريط الأدوات ----------
@@ -176,9 +202,7 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
             return
         }
         if (editor.replace(read.snapshot, logical)) {
-            lastOriginal = null
-            lastFixed = null
-            session.clear()
+            clearHistory()
             setStatus(Labels.UNDONE, false)
         } else {
             setStatus(Labels.UNDO_FAILED, true)
@@ -226,7 +250,11 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
             }
         }
         val current = snapshot.text
-        if (current.isEmpty()) return FixOutcome.EMPTY
+        if (current.isEmpty()) {
+            // حقل فارغ: لا إصلاح ولا إرسال، ونمسح ما تبقى من الرسالة السابقة
+            clearHistory()
+            return FixOutcome.EMPTY
+        }
 
         // نص الحقل هو بعينه ناتج آخر إصلاح: لا شيء يُعاد
         if (current == lastFixed) {
