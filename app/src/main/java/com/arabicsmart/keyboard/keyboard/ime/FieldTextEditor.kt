@@ -1,5 +1,6 @@
 package com.arabicsmart.keyboard.ime
 
+import android.view.inputmethod.ExtractedTextRequest
 import android.view.inputmethod.InputConnection
 
 /** قراءة نص الحقل واستبداله بأمان. لا يُخزَّن أي نص. */
@@ -34,6 +35,7 @@ class FieldTextEditor(private val connectionProvider: () -> InputConnection?) {
         if (before == null || after == null) return Read.Unreadable
         // وصول الطول إلى الحد يعني أن النص قد يكون مقتطعًا
         if (before.length >= LIMIT || after.length >= LIMIT) return Read.Unreadable
+        if (looksTruncated(ic, before.length + after.length)) return Read.Unreadable
         return Read.Ok(Snapshot(before.toString(), after.toString()))
     }
 
@@ -74,6 +76,9 @@ class FieldTextEditor(private val connectionProvider: () -> InputConnection?) {
         if (before.length >= LIMIT || after.length >= LIMIT || selected.length >= LIMIT) {
             return SelectionRead.Unreadable
         }
+        if (looksTruncated(ic, before.length + selected.length + after.length)) {
+            return SelectionRead.Unreadable
+        }
         return SelectionRead.Ok(
             SelectionContext(before.toString(), selected.toString(), after.toString())
         )
@@ -97,6 +102,20 @@ class FieldTextEditor(private val connectionProvider: () -> InputConnection?) {
         return check is Read.Ok &&
             check.snapshot.before == context.before + newText &&
             check.snapshot.after == context.after
+    }
+
+    /**
+     * دليل واحد الاتجاه على الاقتطاع: إن أظهر getExtractedText نصًا أطول مما قرأناه.
+     * إن لم يُرجع الحقل شيئًا فلا يمكن الجزم، فنفترض عدم الاقتطاع.
+     */
+    private fun looksTruncated(ic: InputConnection, readLength: Int): Boolean {
+        return try {
+            val extracted = ic.getExtractedText(ExtractedTextRequest(), 0) ?: return false
+            val text = extracted.text ?: return false
+            extracted.startOffset == 0 && text.length > readLength
+        } catch (e: Exception) {
+            false
+        }
     }
 
     private companion object {
