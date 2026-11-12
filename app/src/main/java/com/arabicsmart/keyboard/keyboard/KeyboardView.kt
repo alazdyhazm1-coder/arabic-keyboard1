@@ -6,8 +6,10 @@ import android.os.Handler
 import android.os.Looper
 import android.text.TextUtils
 import android.view.Gravity
+import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
 import android.widget.LinearLayout
 import android.widget.TextView
 
@@ -27,6 +29,7 @@ class KeyboardView(
 
     interface Listener {
         fun onKey(key: Key)
+        fun onEnterLongPress()
         fun onUndoClick()
         fun onModeClick()
         fun onStrategyClick()
@@ -35,6 +38,10 @@ class KeyboardView(
 
     private val uiHandler = Handler(Looper.getMainLooper())
     private var repeater: Runnable? = null
+
+    private var longPressTask: Runnable? = null
+    private var longPressFired = false
+    private var enterCancelled = false
 
     private val undoChip = TextView(context)
     private val modeChip = TextView(context)
@@ -142,6 +149,7 @@ class KeyboardView(
 
     fun show(layout: KeyboardLayout) {
         stopRepeat()
+        cancelLongPress()
         keysContainer.removeAllViews()
         enterView = null
         keysContainer.layoutDirection =
@@ -181,20 +189,76 @@ class KeyboardView(
             applyEnterStyle(view)
         }
         view.setOnTouchListener { v, event ->
-            when (event.actionMasked) {
-                MotionEvent.ACTION_DOWN -> {
-                    v.alpha = 0.6f
-                    listener.onKey(key)
-                    if (key.action == KeyAction.BACKSPACE) startRepeat(key)
-                }
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                    v.alpha = 1f
-                    stopRepeat()
-                }
+            if (key.action == KeyAction.ENTER) {
+                handleEnterTouch(v, event, key)
+            } else {
+                handleKeyTouch(v, event, key)
             }
             true
         }
         return view
+    }
+
+    /** باقي المفاتيح: تعمل عند اللمس مباشرة. */
+    private fun handleKeyTouch(v: View, event: MotionEvent, key: Key) {
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                v.alpha = 0.6f
+                listener.onKey(key)
+                if (key.action == KeyAction.BACKSPACE) startRepeat(key)
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                v.alpha = 1f
+                stopRepeat()
+            }
+        }
+    }
+
+    /**
+     * مفتاح الإدخال: الضغطة القصيرة تُنفَّذ عند الرفع،
+     * والمطوّلة تُنفَّذ مرة واحدة عند انقضاء مهلة النظام وتلغي القصيرة.
+     */
+    private fun handleEnterTouch(v: View, event: MotionEvent, key: Key) {
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                v.alpha = 0.6f
+                longPressFired = false
+                enterCancelled = false
+                cancelLongPress()
+                val task = Runnable {
+                    longPressFired = true
+                    longPressTask = null
+                    v.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                    listener.onEnterLongPress()
+                }
+                longPressTask = task
+                uiHandler.postDelayed(task, ViewConfiguration.getLongPressTimeout().toLong())
+            }
+            MotionEvent.ACTION_MOVE -> {
+                val inside = event.x >= 0f && event.x <= v.width.toFloat() &&
+                    event.y >= 0f && event.y <= v.height.toFloat()
+                if (!inside && !enterCancelled) {
+                    enterCancelled = true
+                    cancelLongPress()
+                }
+            }
+            MotionEvent.ACTION_UP -> {
+                v.alpha = 1f
+                val wasLong = longPressFired
+                val cancelled = enterCancelled
+                cancelLongPress()
+                if (!wasLong && !cancelled) listener.onKey(key)
+            }
+            MotionEvent.ACTION_CANCEL -> {
+                v.alpha = 1f
+                cancelLongPress()
+            }
+        }
+    }
+
+    private fun cancelLongPress() {
+        longPressTask?.let { uiHandler.removeCallbacks(it) }
+        longPressTask = null
     }
 
     private fun startRepeat(key: Key) {
