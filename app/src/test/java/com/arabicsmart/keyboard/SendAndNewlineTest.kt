@@ -14,32 +14,99 @@ class SendAndNewlineTest {
 
     @Test
     fun onlySendCountsAsEvidenceWithoutVerification() {
-        assertTrue(SendSupport.canSend(text, EditorInfo.IME_ACTION_SEND, false))
-        assertFalse(SendSupport.canSend(text, EditorInfo.IME_ACTION_GO, false))
-        assertFalse(SendSupport.canSend(text, EditorInfo.IME_ACTION_SEARCH, false))
-        assertFalse(SendSupport.canSend(text, EditorInfo.IME_ACTION_DONE, false))
+        assertTrue(
+            SendSupport.canSend(
+                text,
+                EditorInfo.IME_ACTION_SEND,
+                false
+            )
+        )
+
+        assertFalse(
+            SendSupport.canSend(
+                text,
+                EditorInfo.IME_ACTION_GO,
+                false
+            )
+        )
+
+        assertFalse(
+            SendSupport.canSend(
+                text,
+                EditorInfo.IME_ACTION_SEARCH,
+                false
+            )
+        )
+
+        assertFalse(
+            SendSupport.canSend(
+                text,
+                EditorInfo.IME_ACTION_DONE,
+                false
+            )
+        )
     }
 
     @Test
     fun verificationOverridesTheActionButNotTheNoEnterFlag() {
-        assertTrue(SendSupport.canSend(text, EditorInfo.IME_ACTION_GO, true))
-        assertTrue(SendSupport.canSend(text, EditorInfo.IME_ACTION_DONE, true))
+        assertTrue(
+            SendSupport.canSend(
+                text,
+                EditorInfo.IME_ACTION_GO,
+                true
+            )
+        )
+
+        assertTrue(
+            SendSupport.canSend(
+                text,
+                EditorInfo.IME_ACTION_DONE,
+                true
+            )
+        )
+
         assertFalse(
             SendSupport.canSend(
                 text,
-                EditorInfo.IME_ACTION_SEND or EditorInfo.IME_FLAG_NO_ENTER_ACTION,
+                EditorInfo.IME_ACTION_SEND or
+                    EditorInfo.IME_FLAG_NO_ENTER_ACTION,
                 true
             )
         )
     }
 
     @Test
-    fun newlineNeedsAMultiLineTextField() {
-        assertTrue(NewlineSupport.canInsert(text or InputType.TYPE_TEXT_FLAG_MULTI_LINE, false))
-        assertFalse(NewlineSupport.canInsert(text, false))
-        assertFalse(
-            NewlineSupport.canInsert(text or InputType.TYPE_TEXT_FLAG_MULTI_LINE, true)
+    fun newlineAttemptIsAllowedForSingleLineTextFields() {
+        assertTrue(
+            NewlineSupport.canAttempt(text, false)
         )
-        assertFalse(NewlineSupport.canInsert(InputType.TYPE_CLASS_NUMBER, false))
+
+        assertTrue(
+            NewlineSupport.canAttempt(
+                text or InputType.TYPE_TEXT_FLAG_MULTI_LINE,
+                false
+            )
+        )
+    }
+
+    @Test
+    fun newlineAttemptIsBlockedForPasswordAndNonTextFields() {
+        assertFalse(
+            NewlineSupport.canAttempt(text, true)
+        )
+
+        assertFalse(
+            NewlineSupport.canAttempt(
+                InputType.TYPE_CLASS_NUMBER,
+                false
+            )
+        )
+
+        assertFalse(
+            NewlineSupport.canAttempt(
+                InputType.TYPE_CLASS_PHONE,
+                false
+            )
+        )
     }
 }
