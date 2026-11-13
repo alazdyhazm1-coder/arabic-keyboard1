@@ -28,4 +28,16 @@ object UnicodeUtils {
         }
         return before.length - start
     }
+
+    /**
+     * عدد وحدات UTF-16 التي يجب حذفها لإزالة الكلمة الأخيرة قبل المؤشر:
+     * الفراغات التي تليها مباشرة ثم الكلمة نفسها (كل ما ليس فراغًا).
+     * الفراغات من نوع BMP فلا ينقسم زوج بديل (surrogate pair) أبدًا.
+     */
+    fun lastWordDeleteLength(before: CharSequence): Int {
+        var i = before.length
+        while (i > 0 && before[i - 1].isWhitespace()) i--
+        while (i > 0 && !before[i - 1].isWhitespace()) i--
+        return before.length - i
+    }
 }
