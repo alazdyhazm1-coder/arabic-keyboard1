@@ -43,7 +43,8 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
     private var lastOriginal: String? = null
     private var lastFixed: String? = null
     private var lastSendTime = 0L
-
+    private var backspaceStreak = 0
+    private var lastBackspaceTime = 0L
     override fun onCreate() {
         super.onCreate()
 
