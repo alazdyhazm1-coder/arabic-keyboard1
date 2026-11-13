@@ -43,9 +43,7 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
     private var lastOriginal: String? = null
     private var lastFixed: String? = null
     private var lastSendTime = 0L
-    private var backspaceStreak = 0
-    private var lastBackspaceTime = 0L
-   
+
     override fun onCreate() {
         super.onCreate()
 
@@ -108,12 +106,16 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
 
     // ---------- المفاتيح ----------
 
-    override fun onKey(key: Key) {
+    private fun clearStatusForKey() {
         if (statusText != null) {
             statusText = null
             statusWarning = false
             refreshToolbar()
         }
+    }
+
+    override fun onKey(key: Key) {
+        clearStatusForKey()
 
         when (key.action) {
             KeyAction.CHAR -> {
@@ -127,17 +129,9 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
 
             KeyAction.SPACE -> input.commit(" ")
 
-                        KeyAction.BACKSPACE -> {
-                val now = SystemClock.uptimeMillis()
-                backspaceStreak =
-                    if (now - lastBackspaceTime < BACKSPACE_STREAK_GAP_MS) {
-                        backspaceStreak + 1
-                    } else {
-                        1
-                    }
-                lastBackspaceTime = now
-                input.deleteBackward(BackspacePolicy.useWordDelete(backspaceStreak))
-                        }
+            // الضغطة الأولى تحذف مجموعة محارف واحدة.
+            KeyAction.BACKSPACE -> input.deleteBackward()
+
             KeyAction.ENTER -> onEnterPressed()
 
             KeyAction.SHIFT -> {
@@ -168,6 +162,15 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
                 renderLater()
             }
         }
+    }
+
+    /**
+     * تكرار الحذف أثناء الإمساك.
+     * يحدد KeyboardView متى يتحول من حذف المحارف إلى حذف الوحدات.
+     */
+    override fun onBackspaceRepeat(wordMode: Boolean) {
+        clearStatusForKey()
+        input.deleteBackward(wordMode)
     }
 
     private fun enterAction(): EnterAction =
@@ -594,7 +597,6 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
 
     private companion object {
         const val SEND_GUARD_MS = 700L
-        const val BACKSPACE_STREAK_GAP_MS = 200L
         const val FIELD_CHECK_LIMIT = 4000
 
         const val GREEN = 0xFF2E7D32.toInt()
