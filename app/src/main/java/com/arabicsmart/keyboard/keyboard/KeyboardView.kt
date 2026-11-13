@@ -1,9 +1,11 @@
+
 package com.arabicsmart.keyboard.keyboard
 
 import android.content.Context
 import android.graphics.drawable.GradientDrawable
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.text.TextUtils
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
@@ -29,6 +31,10 @@ class KeyboardView(
 
     interface Listener {
         fun onKey(key: Key)
+
+        /** تكرار الحذف أثناء الإمساك، مع تحديد ما إذا كان حذف وحدة كاملة. */
+        fun onBackspaceRepeat(wordMode: Boolean)
+
         fun onEnterLongPress()
         fun onUndoClick()
         fun onModeClick()
@@ -38,6 +44,8 @@ class KeyboardView(
 
     private val uiHandler = Handler(Looper.getMainLooper())
     private var repeater: Runnable? = null
+    private var backspaceDownTime = 0L
+    private var backspaceCancelled = false
 
     private var longPressTask: Runnable? = null
     private var longPressFired = false
@@ -287,13 +295,30 @@ class KeyboardView(
                 listener.onKey(key)
 
                 if (key.action == KeyAction.BACKSPACE) {
-                    startRepeat(key)
+                    startRepeat()
                 }
             }
 
-            MotionEvent.ACTION_UP,
+            MotionEvent.ACTION_MOVE -> {
+                if (
+                    key.action == KeyAction.BACKSPACE &&
+                    !backspaceCancelled &&
+                    !isInside(v, event)
+                ) {
+                    backspaceCancelled = true
+                    stopRepeat()
+                    v.alpha = 1f
+                }
+            }
+
+            MotionEvent.ACTION_UP -> {
+                v.alpha = 1f
+                stopRepeat()
+            }
+
             MotionEvent.ACTION_CANCEL -> {
                 v.alpha = 1f
+                backspaceCancelled = true
                 stopRepeat()
             }
         }
@@ -382,12 +407,29 @@ class KeyboardView(
         longPressTask = null
     }
 
-    private fun startRepeat(key: Key) {
+    /**
+     * يبدأ تكرار الحذف بعد مهلة البداية.
+     * مدة الإمساك تُقاس من ACTION_DOWN، لا من عدد الضغطات.
+     */
+    private fun startRepeat() {
         stopRepeat()
+
+        backspaceCancelled = false
+        backspaceDownTime = SystemClock.uptimeMillis()
 
         val task = object : Runnable {
             override fun run() {
-                listener.onKey(key)
+                if (backspaceCancelled || backspaceDownTime == 0L) {
+                    return
+                }
+
+                val heldDuration =
+                    SystemClock.uptimeMillis() - backspaceDownTime
+
+                val wordMode = BackspacePolicy.useWordDelete(heldDuration)
+
+                listener.onBackspaceRepeat(wordMode)
+
                 uiHandler.postDelayed(this, REPEAT_INTERVAL_MS)
             }
         }
@@ -402,6 +444,7 @@ class KeyboardView(
         }
 
         repeater = null
+        backspaceDownTime = 0L
     }
 
     private fun dp(value: Int): Int {
