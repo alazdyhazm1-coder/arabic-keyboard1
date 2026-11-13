@@ -15,19 +15,26 @@ class InputConnectionManager(
         connectionProvider()?.commitText(text, 1)
     }
 
-    fun deleteBackward() {
+    /** wordMode: يحذف الكلمة السابقة بدل المجموعة الأخيرة من المحارف. */
+    fun deleteBackward(wordMode: Boolean = false) {
         val ic = connectionProvider() ?: return
         val selected = ic.getSelectedText(0)
         if (!selected.isNullOrEmpty()) {
             ic.commitText("", 1)
             return
         }
-        val before = ic.getTextBeforeCursor(DELETE_WINDOW, 0)
+        val window = if (wordMode) WORD_WINDOW else DELETE_WINDOW
+        val before = ic.getTextBeforeCursor(window, 0)
         if (before.isNullOrEmpty()) {
             sendKey(KeyEvent.KEYCODE_DEL)
             return
         }
-        ic.deleteSurroundingText(UnicodeUtils.lastDeleteLength(before), 0)
+        val length = if (wordMode) {
+            UnicodeUtils.lastWordDeleteLength(before)
+        } else {
+            UnicodeUtils.lastDeleteLength(before)
+        }
+        ic.deleteSurroundingText(length, 0)
     }
 
     /**
@@ -70,5 +77,6 @@ class InputConnectionManager(
 
     private companion object {
         const val DELETE_WINDOW = 24
+        const val WORD_WINDOW = 64
     }
 }
