@@ -1,6 +1,7 @@
+
 package com.arabicsmart.keyboard
 
-import com.arabicsmart.keyboard.ime.BackspacePolicy
+import com.arabicsmart.keyboard.keyboard.BackspacePolicy
 import com.arabicsmart.keyboard.text.UnicodeUtils
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -10,32 +11,124 @@ import org.junit.Test
 class DeletionTest {
 
     @Test
-    fun wordLengthSkipsTrailingSpacesThenTakesTheWord() {
-        assertEquals(5, UnicodeUtils.lastWordDeleteLength("hello world"))
-        assertEquals(7, UnicodeUtils.lastWordDeleteLength("hello world  "))
-        assertEquals(1, UnicodeUtils.lastWordDeleteLength("a"))
-        assertEquals(0, UnicodeUtils.lastWordDeleteLength(""))
-        assertEquals(3, UnicodeUtils.lastWordDeleteLength("   "))
-        assertEquals(1, UnicodeUtils.lastWordDeleteLength("a\nb"))
-    }
+    fun unitDeletionPreservesTheSeparatorBeforeTheDeletedUnit() {
+        assertEquals(
+            5,
+            UnicodeUtils.lastUnitDeleteLength("hello world")
+        )
 
-    @Test
-    fun arabicMarksAndEmojiStayInsideTheirWord() {
-        // مرحبا بكم
+        assertEquals(
+            7,
+            UnicodeUtils.lastUnitDeleteLength("hello world  ")
+        )
+
+        assertEquals(
+            1,
+            UnicodeUtils.lastUnitDeleteLength("a")
+        )
+
+        assertEquals(
+            0,
+            UnicodeUtils.lastUnitDeleteLength("")
+        )
+
         assertEquals(
             3,
-            UnicodeUtils.lastWordDeleteLength("\u0645\u0631\u062D\u0628\u0627 \u0628\u0643\u0645")
+            UnicodeUtils.lastUnitDeleteLength("   ")
         )
-        // بَب: العلامة جزء من الكلمة
-        assertEquals(3, UnicodeUtils.lastWordDeleteLength("x \u0628\u064E\u0628"))
-        // رمزان تعبيريان: أربع وحدات UTF-16 لا تنقسم
-        assertEquals(4, UnicodeUtils.lastWordDeleteLength("hi \uD83D\uDE00\uD83D\uDE00"))
+
+        assertEquals(
+            1,
+            UnicodeUtils.lastUnitDeleteLength("a\nb")
+        )
     }
 
     @Test
-    fun holdingBackspaceSwitchesToWordDeletion() {
-        assertFalse(BackspacePolicy.useWordDelete(1))
-        assertFalse(BackspacePolicy.useWordDelete(BackspacePolicy.WORD_DELETE_AFTER - 1))
-        assertTrue(BackspacePolicy.useWordDelete(BackspacePolicy.WORD_DELETE_AFTER))
+    fun punctuationSeparatedBySpacesIsAnIndependentUnit() {
+        assertEquals(
+            1,
+            UnicodeUtils.lastUnitDeleteLength("مرحبًا ، كيف حالك ؟")
+        )
+
+        assertEquals(
+            5,
+            UnicodeUtils.lastUnitDeleteLength("مرحبًا ، كيف حالك؟")
+        )
+
+        assertEquals(
+            1,
+            UnicodeUtils.lastUnitDeleteLength("مرحبًا بك ،")
+        )
+
+        assertEquals(
+            3,
+            UnicodeUtils.lastUnitDeleteLength("مرحبًا بك،")
+        )
+
+        assertEquals(
+            2,
+            UnicodeUtils.lastUnitDeleteLength("hello !?")
+        )
+
+        assertEquals(
+            1,
+            UnicodeUtils.lastUnitDeleteLength("hello ! ?")
+        )
+    }
+
+    @Test
+    fun diacriticsRemainPartOfTheirConnectedUnit() {
+        assertEquals(
+            3,
+            UnicodeUtils.lastUnitDeleteLength("x \u0628\u064E\u0628")
+        )
+
+        assertEquals(
+            1,
+            UnicodeUtils.lastUnitDeleteLength("x \u0628\u064E")
+        )
+    }
+
+    @Test
+    fun consecutiveEmojiWithoutSpacesFormOneUnit() {
+        assertEquals(
+            4,
+            UnicodeUtils.lastUnitDeleteLength("hi \uD83D\uDE00\uD83D\uDE00")
+        )
+    }
+
+    @Test
+    fun shortDeletionKeepsExistingEmojiSequenceBehavior() {
+        val family = "\uD83D\uDC68\u200D\uD83D\uDC69\u200D\uD83D\uDC67\u200D\uD83D\uDC66"
+        val thumbsUpWithSkinTone = "\uD83D\uDC4D\uD83C\uDFFD"
+
+        assertEquals(
+            family.length,
+            UnicodeUtils.lastDeleteLength("x $family")
+        )
+
+        assertEquals(
+            thumbsUpWithSkinTone.length,
+            UnicodeUtils.lastDeleteLength("x $thumbsUpWithSkinTone")
+        )
+    }
+
+    @Test
+    fun wordDeletionStartsOnlyAfterOneSecondOfHolding() {
+        assertFalse(
+            BackspacePolicy.useWordDelete(0L)
+        )
+
+        assertFalse(
+            BackspacePolicy.useWordDelete(999L)
+        )
+
+        assertTrue(
+            BackspacePolicy.useWordDelete(1000L)
+        )
+
+        assertTrue(
+            BackspacePolicy.useWordDelete(1200L)
+        )
     }
 }
