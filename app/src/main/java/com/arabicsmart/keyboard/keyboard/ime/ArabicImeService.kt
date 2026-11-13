@@ -127,8 +127,17 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
 
             KeyAction.SPACE -> input.commit(" ")
 
-            KeyAction.BACKSPACE -> input.deleteBackward()
-
+                        KeyAction.BACKSPACE -> {
+                val now = SystemClock.uptimeMillis()
+                backspaceStreak =
+                    if (now - lastBackspaceTime < BACKSPACE_STREAK_GAP_MS) {
+                        backspaceStreak + 1
+                    } else {
+                        1
+                    }
+                lastBackspaceTime = now
+                input.deleteBackward(BackspacePolicy.useWordDelete(backspaceStreak))
+                        }
             KeyAction.ENTER -> onEnterPressed()
 
             KeyAction.SHIFT -> {
@@ -585,6 +594,7 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
 
     private companion object {
         const val SEND_GUARD_MS = 700L
+        const val BACKSPACE_STREAK_GAP_MS = 200L
         const val FIELD_CHECK_LIMIT = 4000
 
         const val GREEN = 0xFF2E7D32.toInt()
