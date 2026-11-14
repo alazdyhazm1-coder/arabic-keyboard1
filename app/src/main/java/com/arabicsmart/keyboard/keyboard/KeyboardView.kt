@@ -1,4 +1,3 @@
-
 package com.arabicsmart.keyboard.keyboard
 
 import android.content.Context
@@ -13,6 +12,7 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
 import android.widget.LinearLayout
+import android.widget.PopupWindow
 import android.widget.TextView
 
 data class ToolbarState(
@@ -35,12 +35,21 @@ class KeyboardView(
         /** تكرار الحذف أثناء الإمساك، مع تحديد ما إذا كان حذف وحدة كاملة. */
         fun onBackspaceRepeat(wordMode: Boolean)
 
+        /** اختيار بديل أو علامة تشكيل من قائمة الضغط المطوّل على حرف. */
+        fun onAlternateSelected(text: String, replaceBase: Boolean)
+
         fun onEnterLongPress()
         fun onUndoClick()
         fun onModeClick()
         fun onStrategyClick()
         fun onSendToggleClick()
     }
+
+    private class PopupItem(
+        val view: TextView,
+        val output: String,
+        val replaceBase: Boolean
+    )
 
     private val uiHandler = Handler(Looper.getMainLooper())
     private var repeater: Runnable? = null
@@ -50,6 +59,11 @@ class KeyboardView(
     private var longPressTask: Runnable? = null
     private var longPressFired = false
     private var enterCancelled = false
+
+    private var popupTask: Runnable? = null
+    private var popupWindow: PopupWindow? = null
+    private var popupItems: List<PopupItem> = emptyList()
+    private var popupSelected: PopupItem? = null
 
     private val undoChip = TextView(context)
     private val modeChip = TextView(context)
@@ -79,6 +93,14 @@ class KeyboardView(
                 LinearLayout.LayoutParams.WRAP_CONTENT
             )
         )
+    }
+
+    override fun onDetachedFromWindow() {
+        cancelPopupTask()
+        dismissPopup()
+        stopRepeat()
+        cancelEnterLongPress()
+        super.onDetachedFromWindow()
     }
 
     private fun buildToolbar() {
@@ -203,6 +225,8 @@ class KeyboardView(
     fun show(layout: KeyboardLayout) {
         stopRepeat()
         cancelEnterLongPress()
+        cancelPopupTask()
+        dismissPopup()
 
         keysContainer.removeAllViews()
         enterView = null
@@ -297,6 +321,8 @@ class KeyboardView(
                 if (key.action == KeyAction.BACKSPACE) {
                     startRepeat()
                 }
+
+                schedulePopup(v, key)
             }
 
             MotionEvent.ACTION_MOVE -> {
@@ -309,20 +335,200 @@ class KeyboardView(
                     stopRepeat()
                     v.alpha = 1f
                 }
+
+                if (popupWindow != null) {
+                    updatePopupSelection(event)
+                } else if (!isInside(v, event)) {
+                    cancelPopupTask()
+                }
             }
 
             MotionEvent.ACTION_UP -> {
                 v.alpha = 1f
                 stopRepeat()
+                finishPopup(event)
             }
 
             MotionEvent.ACTION_CANCEL -> {
                 v.alpha = 1f
                 backspaceCancelled = true
                 stopRepeat()
+                cancelPopupTask()
+                dismissPopup()
             }
         }
     }
+
+    // ---------- قائمة البدائل والتشكيل ----------
+
+    private fun schedulePopup(anchor: View, key: Key) {
+        cancelPopupTask()
+
+        val content = KeyAlternates.forKey(key) ?: return
+
+        val task = Runnable {
+            popupTask = null
+            showPopup(anchor, content)
+        }
+
+        popupTask = task
+
+        uiHandler.postDelayed(
+            task,
+            ViewConfiguration.getLongPressTimeout().toLong()
+        )
+    }
+
+    private fun showPopup(anchor: View, content: KeyPopup) {
+        dismissPopup()
+
+        val column = LinearLayout(context)
+        column.orientation = LinearLayout.VERTICAL
+        column.layoutDirection = View.LAYOUT_DIRECTION_LTR
+        column.setPadding(dp(4), dp(4), dp(4), dp(4))
+
+        val background = GradientDrawable()
+        background.setColor(0xFF263238.toInt())
+        background.cornerRadius = dp(8).toFloat()
+        column.background = background
+
+        val items = ArrayList<PopupItem>()
+
+        if (content.alternates.isNotEmpty()) {
+            column.addView(
+                buildPopupRow(
+                    content.alternates.map { Pair(it, it) },
+                    true,
+                    items
+                )
+            )
+        }
+
+        column.addView(
+            buildPopupRow(
+                content.marks.map { Pair("\u0640" + it, it) },
+                false,
+                items
+            )
+        )
+
+        column.measure(
+            View.MeasureSpec.UNSPECIFIED,
+            View.MeasureSpec.UNSPECIFIED
+        )
+
+        val width = column.measuredWidth
+        val height = column.measuredHeight
+
+        val location = IntArray(2)
+        anchor.getLocationOnScreen(location)
+
+        val screenWidth = resources.displayMetrics.widthPixels
+
+        var x = location[0] + anchor.width / 2 - width / 2
+        x = maxOf(0, minOf(x, screenWidth - width))
+
+        val y = maxOf(0, location[1] - height - dp(4))
+
+        val window = PopupWindow(column, width, height, false)
+        window.isTouchable = false
+        window.showAtLocation(this, Gravity.NO_GRAVITY, x, y)
+
+        popupWindow = window
+        popupItems = items
+        popupSelected = null
+    }
+
+    private fun buildPopupRow(
+        entries: List<Pair<String, String>>,
+        replaceBase: Boolean,
+        sink: MutableList<PopupItem>
+    ): LinearLayout {
+        val row = LinearLayout(context)
+        row.orientation = LinearLayout.HORIZONTAL
+
+        for (entry in entries) {
+            val view = TextView(context)
+            view.text = entry.first
+            view.gravity = Gravity.CENTER
+            view.textSize = 22f
+            view.setTextColor(0xFFFFFFFF.toInt())
+
+            row.addView(
+                view,
+                LinearLayout.LayoutParams(
+                    dp(POPUP_ITEM_WIDTH_DP),
+                    dp(POPUP_ITEM_HEIGHT_DP)
+                )
+            )
+
+            sink.add(PopupItem(view, entry.second, replaceBase))
+        }
+
+        return row
+    }
+
+    private fun updatePopupSelection(event: MotionEvent) {
+        val x = event.rawX.toInt()
+        val y = event.rawY.toInt()
+        val location = IntArray(2)
+
+        var found: PopupItem? = null
+
+        for (item in popupItems) {
+            item.view.getLocationOnScreen(location)
+
+            if (
+                x >= location[0] &&
+                x < location[0] + item.view.width &&
+                y >= location[1] &&
+                y < location[1] + item.view.height
+            ) {
+                found = item
+                break
+            }
+        }
+
+        if (found !== popupSelected) {
+            popupSelected?.view?.setBackgroundColor(0)
+            found?.view?.setBackgroundColor(HIGHLIGHT_COLOR)
+            popupSelected = found
+        }
+    }
+
+    private fun finishPopup(event: MotionEvent) {
+        cancelPopupTask()
+
+        if (popupWindow == null) return
+
+        updatePopupSelection(event)
+
+        val selected = popupSelected
+
+        dismissPopup()
+
+        if (selected != null) {
+            listener.onAlternateSelected(selected.output, selected.replaceBase)
+        }
+    }
+
+    private fun cancelPopupTask() {
+        popupTask?.let {
+            uiHandler.removeCallbacks(it)
+        }
+
+        popupTask = null
+    }
+
+    private fun dismissPopup() {
+        popupWindow?.dismiss()
+
+        popupWindow = null
+        popupItems = emptyList()
+        popupSelected = null
+    }
+
+    // ---------- مفتاح الإدخال ----------
 
     /**
      * مفتاح الإدخال:
@@ -457,8 +663,12 @@ class KeyboardView(
         const val REPEAT_DELAY_MS = 400L
         const val REPEAT_INTERVAL_MS = 50L
 
+        const val POPUP_ITEM_WIDTH_DP = 38
+        const val POPUP_ITEM_HEIGHT_DP = 44
+
         const val STATUS_COLOR = 0xFFB0B0B0.toInt()
         const val WARNING_COLOR = 0xFFFFC107.toInt()
         const val FUNCTION_COLOR = 0xFF505050.toInt()
+        const val HIGHLIGHT_COLOR = 0xFF2E7D32.toInt()
     }
 }
