@@ -1,115 +1,31 @@
-package com.arabicsmart.keyboard.keyboard.text
+package com.arabicsmart.keyboard.keyboard
 
-class UnicodeUtils {
-    companion object {
-        private const val ZWJ = 0x200D
-        private const val VARIATION_SELECTOR_16 = 0xFE0F
+class KeyPopup(val alternates: List<String>, val marks: List<String>)
 
-        /**
-         * دالة مساعدة للتحقق مما إذا كان الحرف يعتبر فاصلاً أو مسافة.
-         */
-        private fun isSeparator(c: Char): Boolean {
-            return c.isWhitespace()
-        }
+object KeyAlternates {
 
-        /**
-         * عدد وحدات UTF-16 التي يجب حذفها لإزالة "الحرف" الأخير قبل المؤشر.
-         * يحذف نقطة Unicode واحدة، وإن كانت جزءًا من رمز تعبيري مركّب
-         * (ZWJ أو درجة لون أو VS16) يحذف التسلسل كاملًا.
-         * علامات التشكيل العربية تُحذف وحدها.
-         */
-        fun lastDeleteLength(before: CharSequence): Int {
-            if (before.isEmpty()) return 0
+    // fatha, fathatan, damma, dammatan, kasra, kasratan, sukun, shadda
+    val MARKS = listOf(
+        "\u064E", "\u064B", "\u064F", "\u064C",
+        "\u0650", "\u064D", "\u0652", "\u0651"
+    )
 
-            var start = before.length -
-                Character.charCount(Character.codePointBefore(before, before.length))
+    private val ALTERNATES = mapOf(
+        // alef -> alef with hamza above, below, madda, wasla
+        "\u0627" to listOf("\u0623", "\u0625", "\u0622", "\u0671"),
+        // waw -> waw with hamza
+        "\u0648" to listOf("\u0624"),
+        // yeh -> yeh with hamza, alef maksura
+        "\u064A" to listOf("\u0626", "\u0649")
+    )
 
-            while (start > 0) {
-                val current = Character.codePointAt(before, start)
-
-                val prevStart = start -
-                    Character.charCount(Character.codePointBefore(before, start))
-
-                val previous = Character.codePointAt(before, prevStart)
-
-                val joinsBackward = current == ZWJ ||
-                    current == VARIATION_SELECTOR_16 ||
-                    current in 0x1F3FB..0x1F3FF ||
-                    previous == ZWJ
-
-                if (!joinsBackward) break
-
-                start = prevStart
-            }
-
-            return before.length - start
-        }
-
-        /**
-         * عدد وحدات UTF-16 اللازمة لحذف الوحدة الأخيرة قبل المؤشر.
-         *
-         * الوحدة هي كل مجموعة متصلة لا يفصلها فراغ:
-         * - الكلمة وعلامة الترقيم المتصلة بها وحدة واحدة.
-         * - علامة الترقيم المنفصلة بمسافة وحدة مستقلة.
-         * - علامات التشكيل تبقى ضمن الوحدة المتصلة بحروفها.
-         *
-         * يتجاوز الفراغات الموجودة مباشرة قبل المؤشر، ثم يحذف
-         * الوحدة السابقة لها دون حذف الفاصل الذي يسبق تلك الوحدة.
-         */
-        fun lastUnitDeleteLength(before: CharSequence): Int {
-            var i = before.length
-
-            // تجاوز الفراغات الموجودة عند نهاية النص قبل المؤشر.
-            while (i > 0 && isSeparator(before[i - 1])) {
-                i--
-            }
-
-            // إن كان النص كله فراغات، تُحذف الفراغات.
-            if (i == 0) {
-                return before.length
-            }
-
-            // الرجوع حتى بداية آخر وحدة متصلة.
-            while (i > 0 && !isSeparator(before[i - 1])) {
-                i--
-            }
-
-            // لا نحذف الفاصل الذي يسبق الوحدة.
-            return before.length - i
-        }
-
-        /**
-         * يحسب عدد وحدات UTF-16 المطلوب حذفها عند الحذف المطوّل.
-         *
-         * المسافة البيضاء هي الحد الفاصل الوحيد بين وحدات الحذف.
-         * لا تمييز بين الحروف وعلامات الترقيم.
-         *
-         * - المحارف المتصلة دون مسافة تُحذف كوحدة واحدة.
-         * - علامات الترقيم المتصلة بالكلمات تُحذف معها.
-         * - علامات الترقيم المنفصلة بمسافة تُحذف كوحدات مستقلة.
-         * - التشكيل يبقى متصلًا بحروفه.
-         * - تُحذف المسافات الواقعة بعد الوحدة الأخيرة معها،
-         *   وتُحافظ الخوارزمية على المسافة السابقة لها.
-         */
-        fun lastWordDeleteLength(before: String): Int {
-            if (before.isEmpty()) return 0
-
-            // تجاوز المسافات الواقعة في نهاية النص.
-            var end = before.length
-
-            while (end > 0 && before[end - 1].isWhitespace()) {
-                end--
-            }
-
-            // الرجوع إلى بداية آخر وحدة متصلة.
-            var start = end
-
-            while (start > 0 && !before[start - 1].isWhitespace()) {
-                start--
-            }
-
-            // الطول محسوب بوحدات UTF-16.
-            return before.length - start
-        }
+    /** محتوى قائمة الضغط المطوّل، أو null إن لم يكن المفتاح حرفًا عربيًا مفردًا. */
+    fun forKey(key: Key): KeyPopup? {
+        if (key.action != KeyAction.CHAR) return null
+        val output = key.output
+        if (output.length != 1) return null
+        val c = output[0]
+        if (c < '\u0621' || c > '\u064A') return null
+        return KeyPopup(ALTERNATES[output] ?: emptyList(), MARKS)
     }
 }
