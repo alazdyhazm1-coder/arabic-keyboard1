@@ -74,11 +74,36 @@ object UnicodeUtils {
     /**
      * اسم قديم أبقيناه للتوافق مع الاختبارات والاستدعاءات السابقة.
      */
-    fun lastWordDeleteLength(before: CharSequence): Int {
-        return lastUnitDeleteLength(before)
+    /**
+ * يحسب عدد وحدات UTF-16 المطلوب حذفها عند الحذف المطوّل.
+ *
+ * المسافة البيضاء هي الحد الفاصل الوحيد بين وحدات الحذف.
+ * لا تمييز بين الحروف وعلامات الترقيم.
+ *
+ * - المحارف المتصلة دون مسافة تُحذف كوحدة واحدة.
+ * - علامات الترقيم المتصلة بالكلمات تُحذف معها.
+ * - علامات الترقيم المنفصلة بمسافة تُحذف كوحدات مستقلة.
+ * - التشكيل يبقى متصلًا بحروفه.
+ * - تُحذف المسافات الواقعة بعد الوحدة الأخيرة معها،
+ *   وتُحافظ الخوارزمية على المسافة السابقة لها.
+ */
+fun lastWordDeleteLength(before: String): Int {
+    if (before.isEmpty()) return 0
+
+    // تجاوز المسافات الواقعة في نهاية النص.
+    var end = before.length
+
+    while (end > 0 && before[end - 1].isWhitespace()) {
+        end--
     }
 
-    private fun isSeparator(character: Char): Boolean {
-        return character.isWhitespace() || Character.isSpaceChar(character)
+    // الرجوع إلى بداية آخر وحدة متصلة.
+    var start = end
+
+    while (start > 0 && !before[start - 1].isWhitespace()) {
+        start--
     }
+
+    // الطول محسوب بوحدات UTF-16.
+    return before.length - start
 }
