@@ -107,6 +107,35 @@ class DeletionTest {
     }
 
     @Test
+    fun whitespaceDefinesLongDeleteUnitsIncludingPunctuation() {
+
+    fun remainingAfterDelete(text: String): String {
+        val length = UnicodeUtils.lastWordDeleteLength(text)
+        return text.substring(0, text.length - length)
+    }
+
+    assertEquals(
+        "مرحبًا ، كيف حالك\u0020",
+        remainingAfterDelete("مرحبًا ، كيف حالك ؟")
+    )
+
+    assertEquals(
+        "مرحبًا ، كيف\u0020",
+        remainingAfterDelete("مرحبًا ، كيف حالك؟")
+    )
+
+    assertEquals(
+        "مرحبًا بك\u0020",
+        remainingAfterDelete("مرحبًا بك ،")
+    )
+
+    assertEquals(
+        "مرحبًا\u0020",
+        remainingAfterDelete("مرحبًا بك،")
+    )
+}
+
+    @Test
     fun wordDeletionStartsOnlyAfterOneSecondOfHolding() {
         assertFalse(
             BackspacePolicy.useWordDelete(0L)
