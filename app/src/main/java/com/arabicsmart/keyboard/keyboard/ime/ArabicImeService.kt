@@ -172,6 +172,18 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
         clearStatusForKey()
         input.deleteBackward(wordMode)
     }
+    
+    /** اختيار بديل أو علامة تشكيل من قائمة الضغط المطوّل على حرف. */
+    override fun onAlternateSelected(text: String, replaceBase: Boolean) {
+        clearStatusForKey()
+
+        // الحرف الأصلي كُتب عند اللمس، فالبديل يستبدله والتشكيل يُضاف بعده
+        if (replaceBase) {
+            input.deleteBackward()
+        }
+
+        input.commit(text)
+    }
 
     private fun enterAction(): EnterAction =
         EnterPolicy.decide(
