@@ -9,147 +9,76 @@ import org.junit.Test
 
 class DeletionTest {
 
+    // marhaban (with tanween), kayf, haluk, bika, Arabic comma, Arabic question mark
+    private val hello = "\u0645\u0631\u062D\u0628\u064B\u0627"
+    private val kayf = "\u0643\u064A\u0641"
+    private val haluk = "\u062D\u0627\u0644\u0643"
+    private val bika = "\u0628\u0643"
+    private val comma = "\u060C"
+    private val question = "\u061F"
+
+    private fun remainingAfterUnitDelete(text: String): String {
+        val length = UnicodeUtils.lastUnitDeleteLength(text)
+        return text.substring(0, text.length - length)
+    }
+
     @Test
     fun unitDeletionPreservesTheSeparatorBeforeTheDeletedUnit() {
-        assertEquals(
-            5,
-            UnicodeUtils.lastUnitDeleteLength("hello world")
-        )
-
-        assertEquals(
-            7,
-            UnicodeUtils.lastUnitDeleteLength("hello world  ")
-        )
-
-        assertEquals(
-            1,
-            UnicodeUtils.lastUnitDeleteLength("a")
-        )
-
-        assertEquals(
-            0,
-            UnicodeUtils.lastUnitDeleteLength("")
-        )
-
-        assertEquals(
-            3,
-            UnicodeUtils.lastUnitDeleteLength("   ")
-        )
-
-        assertEquals(
-            1,
-            UnicodeUtils.lastUnitDeleteLength("a\nb")
-        )
+        assertEquals(5, UnicodeUtils.lastUnitDeleteLength("hello world"))
+        assertEquals(7, UnicodeUtils.lastUnitDeleteLength("hello world  "))
+        assertEquals(1, UnicodeUtils.lastUnitDeleteLength("a"))
+        assertEquals(0, UnicodeUtils.lastUnitDeleteLength(""))
+        assertEquals(3, UnicodeUtils.lastUnitDeleteLength("   "))
+        assertEquals(1, UnicodeUtils.lastUnitDeleteLength("a\nb"))
     }
 
     @Test
     fun punctuationSeparatedBySpacesIsAnIndependentUnit() {
         assertEquals(
-            1,
-            UnicodeUtils.lastUnitDeleteLength("مرحبًا ، كيف حالك ؟")
+            "$hello $comma $kayf $haluk ",
+            remainingAfterUnitDelete("$hello $comma $kayf $haluk $question")
         )
-
         assertEquals(
-            5,
-            UnicodeUtils.lastUnitDeleteLength("مرحبًا ، كيف حالك؟")
+            "$hello $comma $kayf ",
+            remainingAfterUnitDelete("$hello $comma $kayf $haluk$question")
         )
-
         assertEquals(
-            1,
-            UnicodeUtils.lastUnitDeleteLength("مرحبًا بك ،")
+            "$hello $bika ",
+            remainingAfterUnitDelete("$hello $bika $comma")
         )
-
         assertEquals(
-            3,
-            UnicodeUtils.lastUnitDeleteLength("مرحبًا بك،")
+            "$hello ",
+            remainingAfterUnitDelete("$hello $bika$comma")
         )
-
-        assertEquals(
-            2,
-            UnicodeUtils.lastUnitDeleteLength("hello !?")
-        )
-
-        assertEquals(
-            1,
-            UnicodeUtils.lastUnitDeleteLength("hello ! ?")
-        )
+        assertEquals(2, UnicodeUtils.lastUnitDeleteLength("hello !?"))
+        assertEquals(1, UnicodeUtils.lastUnitDeleteLength("hello ! ?"))
     }
 
-        @Test
+    @Test
     fun diacriticsRemainPartOfTheirConnectedUnit() {
-        assertEquals(
-            3,
-            UnicodeUtils.lastUnitDeleteLength("x \u0628\u064E\u0628")
-        )
-
-        // بَ: الحرف وعلامته وحدة واحدة، وطولها وحدتا UTF-16 لا وحدة واحدة
-        assertEquals(
-            2,
-            UnicodeUtils.lastUnitDeleteLength("x \u0628\u064E")
-        )
+        assertEquals(3, UnicodeUtils.lastUnitDeleteLength("x \u0628\u064E\u0628"))
+        // beh + fatha: one unit made of two UTF-16 units
+        assertEquals(2, UnicodeUtils.lastUnitDeleteLength("x \u0628\u064E"))
     }
-    
+
+    @Test
+    fun consecutiveEmojiWithoutSpacesFormOneUnit() {
+        assertEquals(4, UnicodeUtils.lastUnitDeleteLength("hi \uD83D\uDE00\uD83D\uDE00"))
+    }
+
     @Test
     fun shortDeletionKeepsExistingEmojiSequenceBehavior() {
         val family = "\uD83D\uDC68\u200D\uD83D\uDC69\u200D\uD83D\uDC67\u200D\uD83D\uDC66"
-        val thumbsUpWithSkinTone = "\uD83D\uDC4D\uD83C\uDFFD"
-
-        assertEquals(
-            family.length,
-            UnicodeUtils.lastDeleteLength("x $family")
-        )
-
-        assertEquals(
-            thumbsUpWithSkinTone.length,
-            UnicodeUtils.lastDeleteLength("x $thumbsUpWithSkinTone")
-        )
-    }
-
-    @Test
-    fun whitespaceDefinesLongDeleteUnitsIncludingPunctuation() {
-
-        fun remainingAfterDelete(text: String): String {
-            val length = UnicodeUtils.lastWordDeleteLength(text)
-            return text.substring(0, text.length - length)
-        }
-
-        assertEquals(
-            "مرحبًا ، كيف حالك\u0020",
-            remainingAfterDelete("مرحبًا ، كيف حالك ؟")
-        )
-
-        assertEquals(
-            "مرحبًا ، كيف\u0020",
-            remainingAfterDelete("مرحبًا ، كيف حالك؟")
-        )
-
-        assertEquals(
-            "مرحبًا بك\u0020",
-            remainingAfterDelete("مرحبًا بك ،")
-        )
-
-        assertEquals(
-            "مرحبًا\u0020",
-            remainingAfterDelete("مرحبًا بك،")
-        )
+        val thumbs = "\uD83D\uDC4D\uD83C\uDFFD"
+        assertEquals(family.length, UnicodeUtils.lastDeleteLength("x $family"))
+        assertEquals(thumbs.length, UnicodeUtils.lastDeleteLength("x $thumbs"))
     }
 
     @Test
     fun wordDeletionStartsOnlyAfterOneSecondOfHolding() {
-        assertFalse(
-            BackspacePolicy.useWordDelete(0L)
-        )
-
-        assertFalse(
-            BackspacePolicy.useWordDelete(999L)
-        )
-
-        assertTrue(
-            BackspacePolicy.useWordDelete(1000L)
-        )
-
-        assertTrue(
-            BackspacePolicy.useWordDelete(1200L)
-        )
+        assertFalse(BackspacePolicy.useWordDelete(0L))
+        assertFalse(BackspacePolicy.useWordDelete(999L))
+        assertTrue(BackspacePolicy.useWordDelete(1000L))
+        assertTrue(BackspacePolicy.useWordDelete(1200L))
     }
 }
