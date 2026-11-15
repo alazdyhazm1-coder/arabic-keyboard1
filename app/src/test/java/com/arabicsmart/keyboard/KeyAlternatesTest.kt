@@ -3,6 +3,7 @@ package com.arabicsmart.keyboard
 import com.arabicsmart.keyboard.keyboard.Key
 import com.arabicsmart.keyboard.keyboard.KeyAction
 import com.arabicsmart.keyboard.keyboard.KeyAlternates
+import com.arabicsmart.keyboard.keyboard.SymbolsLayout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
@@ -39,12 +40,36 @@ class KeyAlternatesTest {
     }
 
     @Test
+    fun punctuationKeysOfferTheOtherMarksAndNoDiacritics() {
+        val period = popup(".")!!
+        assertEquals(listOf("\u061F", "!", ":", "\u061B", "\u2026"), period.alternates)
+        assertTrue(period.marks.isEmpty())
+
+        assertEquals(
+            listOf("\u061B", "\u061F", "!", ":"),
+            popup("\u060C")!!.alternates
+        )
+        assertEquals(listOf(";", "?", "!", ":"), popup(",")!!.alternates)
+    }
+
+    @Test
     fun otherKeysHaveNoPopup() {
         assertNull(popup("a"))
         assertNull(popup("1"))
-        assertNull(popup("\u060C"))
+        assertNull(popup("\u061F"))
         assertNull(popup("\u0644\u0627"))
         assertNull(KeyAlternates.forKey(Key("\u21B5", KeyAction.ENTER)))
         assertNull(KeyAlternates.forKey(Key("\u232B", KeyAction.BACKSPACE)))
+    }
+
+    @Test
+    fun symbolsLayerHasTheCommonPunctuationOnOnePage() {
+        val outputs = SymbolsLayout.layout("ABC").rows.flatten().map { it.output }.toSet()
+        val required = listOf(
+            "\u060C", "\u061B", "\u061F", "!", ".", ":", "(", ")", "[", "]", "\""
+        )
+        for (mark in required) {
+            assertTrue(mark, mark in outputs)
+        }
     }
 }
