@@ -19,10 +19,23 @@ object KeyAlternates {
         "\u064A" to listOf("\u0626", "\u0649")
     )
 
-    /** محتوى قائمة الضغط المطوّل، أو null إن لم يكن المفتاح حرفًا عربيًا مفردًا. */
+    // period: question mark, exclamation, colon, Arabic semicolon, ellipsis
+    // Arabic comma: Arabic semicolon, Arabic question mark, exclamation, colon
+    // Latin comma: semicolon, question mark, exclamation, colon
+    private val PUNCTUATION = mapOf(
+        "." to listOf("\u061F", "!", ":", "\u061B", "\u2026"),
+        "\u060C" to listOf("\u061B", "\u061F", "!", ":"),
+        "," to listOf(";", "?", "!", ":")
+    )
+
+    /** محتوى قائمة الضغط المطوّل، أو null إن لم يكن للمفتاح قائمة. */
     fun forKey(key: Key): KeyPopup? {
         if (key.action != KeyAction.CHAR) return null
         val output = key.output
+
+        val punctuation = PUNCTUATION[output]
+        if (punctuation != null) return KeyPopup(punctuation, emptyList())
+
         if (output.length != 1) return null
         val c = output[0]
         if (c < '\u0621' || c > '\u064A') return null
