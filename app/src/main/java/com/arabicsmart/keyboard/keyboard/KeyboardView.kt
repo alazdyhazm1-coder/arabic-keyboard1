@@ -404,13 +404,15 @@ class KeyboardView(
             )
         }
 
-        column.addView(
-            buildPopupRow(
-                content.marks.map { Pair("\u0640" + it, it) },
-                false,
-                items
+        if (content.marks.isNotEmpty()) {
+            column.addView(
+                buildPopupRow(
+                    content.marks.map { Pair("\u0640" + it, it) },
+                    false,
+                    items
+                )
             )
-        )
+        }
 
         column.measure(
             View.MeasureSpec.UNSPECIFIED,
