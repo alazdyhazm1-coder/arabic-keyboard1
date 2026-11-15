@@ -394,11 +394,11 @@ class KeyboardView(
 
         val items = ArrayList<PopupItem>()
 
-        if (content.marks.isNotEmpty()) {
+        if (content.alternates.isNotEmpty()) {
             column.addView(
                 buildPopupRow(
-                    content.marks.map { Pair("\u0640" + it, it) },
-                    false,
+                    content.alternates.map { Pair(it, it) },
+                    true,
                     items
                 )
             )
