@@ -316,6 +316,7 @@ class KeyboardView(
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 v.alpha = 0.6f
+                tapFeedback(v)
                 listener.onKey(key)
 
                 if (key.action == KeyAction.BACKSPACE) {
@@ -545,7 +546,8 @@ class KeyboardView(
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 v.alpha = 0.6f
-
+                tapFeedback(v)
+                
                 longPressFired = false
                 enterCancelled = false
 
@@ -655,6 +657,20 @@ class KeyboardView(
         backspaceDownTime = 0L
     }
 
+        /** اهتزاز خفيف اختياري، يُفعَّل من شاشة إعدادات التطبيق. */
+    private fun tapFeedback(v: View) {
+        val prefs = context.getSharedPreferences(
+            com.arabicsmart.keyboard.ime.KeyboardPrefs.FILE,
+            Context.MODE_PRIVATE
+        )
+        if (!prefs.getBoolean(com.arabicsmart.keyboard.ime.KeyboardPrefs.HAPTICS, false)) return
+
+        v.performHapticFeedback(
+            HapticFeedbackConstants.KEYBOARD_TAP,
+            HapticFeedbackConstants.FLAG_IGNORE_GLOBAL_SETTING
+        )
+    }
+    
     private fun dp(value: Int): Int {
         return (value * resources.displayMetrics.density).toInt()
     }
