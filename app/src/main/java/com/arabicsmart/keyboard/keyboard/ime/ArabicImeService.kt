@@ -283,7 +283,7 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
             // لا نمسح السجل هنا: إن تجاهلت اللعبة الأمر،
             // تعيد ✓ إرسال النص نفسه.
             // يُمسح عند رؤية حقل فارغ أو تغير الحقل أو التطبيق.
-            refreshToolbar()
+            setStatus(Labels.SENT, false)
         } else {
             setStatus(Labels.SEND_FAILED, true)
         }
