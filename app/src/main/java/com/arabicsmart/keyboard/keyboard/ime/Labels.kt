@@ -34,7 +34,8 @@ object Labels {
         "\u0627\u0644\u062D\u0642\u0644 \u0644\u0627 \u064A\u0642\u0628\u0644 \u0633\u0637\u0631\u0627 \u062C\u062F\u064A\u062F\u0627"
    const val NEWLINE_UNVERIFIED =
     "\u062A\u0639\u0630\u0631 \u0627\u0644\u062A\u062D\u0642\u0642 \u0645\u0646 \u0625\u062F\u0631\u0627\u062C \u0627\u0644\u0633\u0637\u0631"
-
+   const val SENT = "\u062A\u0645 \u0627\u0644\u0625\u0631\u0633\u0627\u0644"
+ 
     fun strategy(s: Strategy): String = when (s) {
         Strategy.NATIVE_UNICODE -> "\u0639\u0627\u062F\u064A"
         Strategy.SHAPED_LOGICAL -> "\u0648\u0635\u0644"
