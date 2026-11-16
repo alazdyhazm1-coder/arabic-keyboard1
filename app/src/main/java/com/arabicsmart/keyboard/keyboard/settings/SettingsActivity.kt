@@ -8,8 +8,10 @@ import android.provider.Settings
 import android.view.Gravity
 import android.view.inputmethod.InputMethodManager
 import android.widget.Button
+import android.widget.CheckBox
 import android.widget.LinearLayout
 import android.widget.TextView
+import com.arabicsmart.keyboard.ime.KeyboardPrefs
 
 class SettingsActivity : Activity() {
 
@@ -29,19 +31,31 @@ class SettingsActivity : Activity() {
         root.addView(statusView)
 
         val enable = Button(this)
-        enable.text = "1) فتح إعدادات تفعيل اللوحة"
+        // 1) فتح إعدادات تفعيل اللوحة
+        enable.text = "1) \u0641\u062A\u062D \u0625\u0639\u062F\u0627\u062F\u0627\u062A \u062A\u0641\u0639\u064A\u0644 \u0627\u0644\u0644\u0648\u062D\u0629"
         enable.setOnClickListener {
             startActivity(Intent(Settings.ACTION_INPUT_METHOD_SETTINGS))
         }
         root.addView(enable)
 
         val pick = Button(this)
-        pick.text = "2) اختيار اللوحة"
+        // 2) اختيار اللوحة
+        pick.text = "2) \u0627\u062E\u062A\u064A\u0627\u0631 \u0627\u0644\u0644\u0648\u062D\u0629"
         pick.setOnClickListener {
             val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
             imm.showInputMethodPicker()
         }
         root.addView(pick)
+
+        val prefs = getSharedPreferences(KeyboardPrefs.FILE, Context.MODE_PRIVATE)
+        val haptics = CheckBox(this)
+        // اهتزاز المفاتيح
+        haptics.text = "\u0627\u0647\u062A\u0632\u0627\u0632 \u0627\u0644\u0645\u0641\u0627\u062A\u064A\u062D"
+        haptics.isChecked = prefs.getBoolean(KeyboardPrefs.HAPTICS, false)
+        haptics.setOnCheckedChangeListener { _, checked ->
+            prefs.edit().putBoolean(KeyboardPrefs.HAPTICS, checked).apply()
+        }
+        root.addView(haptics)
 
         setContentView(root)
     }
@@ -63,8 +77,13 @@ class SettingsActivity : Activity() {
         } catch (e: Exception) {
             "?"
         }
-        statusView.text = "الإصدار: $version\n" +
-            "التفعيل: " + (if (enabled) "مفعّلة" else "غير مفعّلة") + "\n" +
-            "الاختيار: " + (if (selected) "هي لوحتك الحالية" else "غير مختارة")
+        // الإصدار / التفعيل: مفعّلة أو غير مفعّلة / الاختيار: هي لوحتك الحالية أو غير مختارة
+        val enabledText =
+            if (enabled) "\u0645\u0641\u0639\u0651\u0644\u0629" else "\u063A\u064A\u0631 \u0645\u0641\u0639\u0651\u0644\u0629"
+        val selectedText =
+            if (selected) "\u0647\u064A \u0644\u0648\u062D\u062A\u0643 \u0627\u0644\u062D\u0627\u0644\u064A\u0629" else "\u063A\u064A\u0631 \u0645\u062E\u062A\u0627\u0631\u0629"
+        statusView.text = "\u0627\u0644\u0625\u0635\u062F\u0627\u0631: $version\n" +
+            "\u0627\u0644\u062A\u0641\u0639\u064A\u0644: $enabledText\n" +
+            "\u0627\u0644\u0627\u062E\u062A\u064A\u0627\u0631: $selectedText"
     }
 }
