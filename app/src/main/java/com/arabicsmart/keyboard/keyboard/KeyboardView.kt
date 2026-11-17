@@ -383,7 +383,17 @@ class KeyboardView(
     private fun textSlot(key: Key): ThemeSlot = when (key.action) {
         KeyAction.BACKSPACE -> ThemeSlot.BACKSPACE_ICON
         KeyAction.ENTER -> ThemeSlot.ENTER_ICON
-        else -> ThemeSlot.KEY_TEXT
+        KeyAction.SPACE -> ThemeSlot.SPACE_KEY_TEXT
+        KeyAction.SHOW_SYMBOLS,
+        KeyAction.SHOW_LETTERS,
+        KeyAction.SWITCH_LANGUAGE,
+        KeyAction.SHIFT -> ThemeSlot.FUNCTION_KEY_TEXT
+        KeyAction.CHAR ->
+            if (isPunctuation(key)) {
+                ThemeSlot.PUNCTUATION_KEY_TEXT
+            } else {
+                ThemeSlot.KEY_TEXT
+            }
     }
 
     /** مفتاح حرفي لا يحوي أي حرف أو رقم (فاصلة، نقطة، رموز...). */

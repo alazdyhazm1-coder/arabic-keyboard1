@@ -10,6 +10,9 @@ package com.arabicsmart.keyboard.keyboard
 enum class ThemeSlot(val key: String, val default: Int) {
     KEYBOARD_BG("keyboard_bg", 0xFF1E1E1E.toInt()),
     KEY_TEXT("key_text", 0xFFFFFFFF.toInt()),
+    SPACE_KEY_TEXT("space_key_text", 0xFFFFFFFF.toInt()),
+    FUNCTION_KEY_TEXT("function_key_text", 0xFFFFFFFF.toInt()),
+    PUNCTUATION_KEY_TEXT("punctuation_key_text", 0xFFFFFFFF.toInt()),
 
     LETTER_KEY_BG("letter_key_bg", 0xFF3A3A3A.toInt()),
     PUNCTUATION_KEY_BG("punctuation_key_bg", 0xFF3A3A3A.toInt()),
