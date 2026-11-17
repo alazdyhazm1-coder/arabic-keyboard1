@@ -153,6 +153,7 @@ class ThemeSettingsActivity : Activity() {
         override fun onStrategyClick() {}
         override fun onSendToggleClick() {}
         override fun onDirectionClick() {}
+        override fun onCursorMove(steps: Int) {}
         override fun onKeySizesChanged(sizes: KeySizes) {}
     }
 

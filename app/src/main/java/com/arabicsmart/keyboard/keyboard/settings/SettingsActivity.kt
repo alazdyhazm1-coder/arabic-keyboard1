@@ -57,6 +57,15 @@ class SettingsActivity : Activity() {
         }
         root.addView(haptics)
 
+        val spaceCursor = CheckBox(this)
+        // تحريك المؤشر بالسحب على زر المسافة
+        spaceCursor.text = "تحريك المؤشر بالسحب على زر المسافة"
+        spaceCursor.isChecked = prefs.getBoolean(KeyboardPrefs.SPACE_CURSOR, true)
+        spaceCursor.setOnCheckedChangeListener { _, checked ->
+            prefs.edit().putBoolean(KeyboardPrefs.SPACE_CURSOR, checked).apply()
+        }
+        root.addView(spaceCursor)
+
         val themeEntry = Button(this)
         // تخصيص المظهر
         themeEntry.text = "تخصيص المظهر"
