@@ -32,6 +32,7 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
     private lateinit var store: AppSettingsStore
     private lateinit var themeStore: ThemeStore
     private lateinit var layoutPrefs: LayoutPrefs
+    private lateinit var cursor: CursorMover
     private val session = TextProcessingSession()
 
     private var language = Language.ARABIC
@@ -61,6 +62,7 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
         store = AppSettingsStore(this)
         themeStore = ThemeStore(this)
         layoutPrefs = LayoutPrefs(this)
+        cursor = CursorMover { currentInputConnection }
     }
 
     override fun onCreateInputView(): View {
@@ -387,6 +389,10 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
 
         settings = settings.copy(strategy = next)
         saveAndRefresh()
+    }
+
+    override fun onCursorMove(steps: Int) {
+        cursor.move(steps)
     }
 
     override fun onKeySizesChanged(sizes: KeySizes) {
