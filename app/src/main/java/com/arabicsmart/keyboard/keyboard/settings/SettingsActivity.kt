@@ -57,6 +57,14 @@ class SettingsActivity : Activity() {
         }
         root.addView(haptics)
 
+        val themeEntry = Button(this)
+        // تخصيص المظهر
+        themeEntry.text = "تخصيص المظهر"
+        themeEntry.setOnClickListener {
+            startActivity(Intent(this, ThemeSettingsActivity::class.java))
+        }
+        root.addView(themeEntry)
+
         setContentView(root)
     }
 
