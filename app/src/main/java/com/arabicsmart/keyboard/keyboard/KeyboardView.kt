@@ -14,6 +14,7 @@ import android.view.ViewConfiguration
 import android.widget.LinearLayout
 import android.widget.PopupWindow
 import android.widget.TextView
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
 data class ToolbarState(
@@ -46,6 +47,9 @@ class KeyboardView(
         fun onStrategyClick()
         fun onSendToggleClick()
         fun onDirectionClick()
+
+        /** حركة المؤشر بالسحب على المسافة: موجب يمين، سالب يسار. */
+        fun onCursorMove(steps: Int)
 
         /** يُستدعى عند انتهاء السحب أو تغيير الحجم لحفظ القيمة. */
         fun onKeySizesChanged(sizes: KeySizes)
@@ -84,6 +88,12 @@ class KeyboardView(
     private var dragging = false
     private var dragStartY = 0f
     private var dragStartHeight = 0
+
+    private var spacePending = false
+    private var spaceDragging = false
+    private var spaceDownX = 0f
+    private var spaceAnchorX = 0f
+    private var spaceKey: Key? = null
 
     private val toolbarRow = LinearLayout(context)
     private val toolButtons = LinkedHashMap<String, TextView>()
@@ -607,10 +617,16 @@ class KeyboardView(
         event: MotionEvent,
         key: Key
     ) {
+        if (key.action == KeyAction.SPACE && spaceCursorEnabled()) {
+            handleSpaceTouch(v, event, key)
+            return
+        }
+
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 v.alpha = 0.6f
                 tapFeedback(v)
+                flushPendingSpace()
                 listener.onKey(key)
 
                 if (key.action == KeyAction.BACKSPACE) {
@@ -651,6 +667,84 @@ class KeyboardView(
                 cancelPopupTask()
                 dismissPopup()
             }
+        }
+    }
+
+    private fun spaceCursorEnabled(): Boolean =
+        context.getSharedPreferences(
+            com.arabicsmart.keyboard.ime.KeyboardPrefs.FILE,
+            Context.MODE_PRIVATE
+        ).getBoolean(com.arabicsmart.keyboard.ime.KeyboardPrefs.SPACE_CURSOR, true)
+
+    /**
+     * المسافة: الضغطة العادية تُدرج مسافة عند رفع الإصبع، والسحب الأفقي
+     * يحرك المؤشر دون إدراج شيء. إن لمس المستخدم مفتاحًا آخر قبل رفع إصبعه
+     * عن المسافة تُدرج المسافة أولًا ليبقى ترتيب الكتابة صحيحًا.
+     */
+    private fun handleSpaceTouch(
+        v: View,
+        event: MotionEvent,
+        key: Key
+    ) {
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                v.alpha = 0.6f
+                tapFeedback(v)
+
+                spacePending = true
+                spaceDragging = false
+                spaceKey = key
+                spaceDownX = event.rawX
+                spaceAnchorX = event.rawX
+            }
+
+            MotionEvent.ACTION_MOVE -> {
+                if (!spacePending) {
+                    return
+                }
+
+                if (!spaceDragging) {
+                    if (abs(event.rawX - spaceDownX) >= dp(SpaceDrag.SLOP_DP)) {
+                        spaceDragging = true
+                        spaceAnchorX = event.rawX
+                    }
+                } else {
+                    val stepPx = dp(SpaceDrag.STEP_DP).toFloat()
+                    val steps = SpaceDrag.steps(event.rawX - spaceAnchorX, stepPx)
+
+                    if (steps != 0) {
+                        spaceAnchorX += steps * stepPx
+                        listener.onCursorMove(steps)
+                    }
+                }
+            }
+
+            MotionEvent.ACTION_UP -> {
+                v.alpha = 1f
+
+                if (spacePending && !spaceDragging) {
+                    flushPendingSpace()
+                }
+
+                spacePending = false
+                spaceDragging = false
+            }
+
+            MotionEvent.ACTION_CANCEL -> {
+                v.alpha = 1f
+                spacePending = false
+                spaceDragging = false
+            }
+        }
+    }
+
+    /** يُدرج المسافة المعلّقة (إن وُجدت ولم يبدأ السحب) مرة واحدة فقط. */
+    private fun flushPendingSpace() {
+        val key = spaceKey
+
+        if (spacePending && !spaceDragging && key != null) {
+            spacePending = false
+            listener.onKey(key)
         }
     }
 
@@ -841,7 +935,8 @@ class KeyboardView(
             MotionEvent.ACTION_DOWN -> {
                 v.alpha = 0.6f
                 tapFeedback(v)
-                
+                flushPendingSpace()
+
                 longPressFired = false
                 enterCancelled = false
 
