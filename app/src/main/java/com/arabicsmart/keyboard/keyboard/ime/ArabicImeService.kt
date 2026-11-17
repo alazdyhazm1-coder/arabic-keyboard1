@@ -1,6 +1,9 @@
 
 package com.arabicsmart.keyboard.ime
 
+import android.content.res.Configuration
+import com.arabicsmart.keyboard.keyboard.KeySizes
+
 import android.inputmethodservice.InputMethodService
 import android.os.SystemClock
 import android.text.InputType
@@ -28,6 +31,7 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
     private lateinit var editor: FieldTextEditor
     private lateinit var store: AppSettingsStore
     private lateinit var themeStore: ThemeStore
+    private lateinit var layoutPrefs: LayoutPrefs
     private val session = TextProcessingSession()
 
     private var language = Language.ARABIC
@@ -56,11 +60,13 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
         editor = FieldTextEditor({ currentInputConnection })
         store = AppSettingsStore(this)
         themeStore = ThemeStore(this)
+        layoutPrefs = LayoutPrefs(this)
     }
 
     override fun onCreateInputView(): View {
         val view = KeyboardView(this, this)
         view.applyTheme(themeStore.load())
+        view.applySizes(layoutPrefs.load(resources.configuration.orientation))
         keyboardView = view
 
         render()
@@ -73,6 +79,7 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
         super.onStartInputView(info, restarting)
 
         keyboardView?.applyTheme(themeStore.load())
+        keyboardView?.applySizes(layoutPrefs.load(resources.configuration.orientation))
 
         val pkg = info?.packageName
         val fieldKey = pkg + ":" + (info?.fieldId ?: 0)
@@ -369,6 +376,28 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
         saveAndRefresh()
     }
 
+    override fun onDirectionClick() {
+        if (passwordField) return
+
+        val next = if (settings.strategy == Strategy.LEGACY_VISUAL_RTL) {
+            Strategy.NATIVE_UNICODE
+        } else {
+            Strategy.LEGACY_VISUAL_RTL
+        }
+
+        settings = settings.copy(strategy = next)
+        saveAndRefresh()
+    }
+
+    override fun onKeySizesChanged(sizes: KeySizes) {
+        layoutPrefs.save(resources.configuration.orientation, sizes)
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        keyboardView?.applySizes(layoutPrefs.load(newConfig.orientation))
+    }
+
     override fun onSendToggleClick() {
         if (passwordField) return
 
@@ -543,6 +572,7 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
                 modeLabel = Labels.MODE + settings.mode,
                 strategyLabel = Labels.strategy(settings.strategy),
                 sendLabel = Labels.send(settings.sendVerified),
+                directionActive = settings.strategy == Strategy.LEGACY_VISUAL_RTL,
                 status = text,
                 warning = statusWarning ||
                     (statusText == null && modeUnavailable)
