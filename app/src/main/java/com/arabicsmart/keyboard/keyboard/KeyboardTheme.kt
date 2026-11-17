@@ -35,6 +35,12 @@ object ToolIds {
     const val MODE = "mode"
     const val STRATEGY = "strategy"
     const val SEND = "send"
+
+    /**
+     * كل أزرار الأدوات المعروفة بترتيب ظهورها. شاشة المظهر تبني قائمتها منها،
+     * فيكفي أن يضيف أي زر جديد معرّفه هنا ليظهر فيها ويرث التنسيق العام.
+     */
+    val ALL: List<String> = listOf(UNDO, MODE, STRATEGY, SEND)
 }
 
 /** التنسيق العام لأزرار الأدوات؛ ترثه كل الأزرار ما لم يكن لها تخصيص. */
@@ -58,6 +64,12 @@ data class ToolButtonOverride(
     val textSizeSp: Float? = null,
     val disabledAlpha: Float? = null
 ) {
+    /** true إذا لم يغيّر هذا التخصيص أي قيمة (فلا حاجة لحفظه). */
+    fun isEmpty(): Boolean =
+        background == null && icon == null && selectedBackground == null &&
+            heightDp == null && cornerDp == null && textSizeSp == null &&
+            disabledAlpha == null
+
     fun applyTo(base: ToolButtonStyle): ToolButtonStyle = ToolButtonStyle(
         background = background ?: base.background,
         icon = icon ?: base.icon,
