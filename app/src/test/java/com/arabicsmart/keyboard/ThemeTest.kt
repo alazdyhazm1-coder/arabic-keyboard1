@@ -106,4 +106,16 @@ class ThemeTest {
             ToolIds.ALL
         )
     }
+
+    @Test
+    fun keyTextSlotsDefaultToWhiteAndAreIndependent() {
+        val t = KeyboardTheme(
+            colors = mapOf(ThemeSlot.SPACE_KEY_TEXT to 0xFF00FF00.toInt())
+        )
+
+        assertEquals(0xFF00FF00.toInt(), t.color(ThemeSlot.SPACE_KEY_TEXT))
+        assertEquals(0xFFFFFFFF.toInt(), t.color(ThemeSlot.FUNCTION_KEY_TEXT))
+        assertEquals(0xFFFFFFFF.toInt(), t.color(ThemeSlot.PUNCTUATION_KEY_TEXT))
+        assertEquals(0xFFFFFFFF.toInt(), t.color(ThemeSlot.KEY_TEXT))
+    }
 }
