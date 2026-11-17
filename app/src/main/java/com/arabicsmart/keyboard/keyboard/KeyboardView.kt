@@ -14,6 +14,7 @@ import android.view.ViewConfiguration
 import android.widget.LinearLayout
 import android.widget.PopupWindow
 import android.widget.TextView
+import kotlin.math.roundToInt
 
 data class ToolbarState(
     val undoEnabled: Boolean,
@@ -21,7 +22,8 @@ data class ToolbarState(
     val strategyLabel: String,
     val sendLabel: String,
     val status: String,
-    val warning: Boolean
+    val warning: Boolean,
+    val directionActive: Boolean = false
 )
 
 class KeyboardView(
@@ -43,6 +45,10 @@ class KeyboardView(
         fun onModeClick()
         fun onStrategyClick()
         fun onSendToggleClick()
+        fun onDirectionClick()
+
+        /** يُستدعى عند انتهاء السحب أو تغيير الحجم لحفظ القيمة. */
+        fun onKeySizesChanged(sizes: KeySizes)
     }
 
     private class PopupItem(
@@ -68,6 +74,16 @@ class KeyboardView(
     private var theme: KeyboardTheme = KeyboardTheme.DEFAULT
     private var currentLayout: KeyboardLayout? = null
     private var statusWarning = false
+    private var sizes: KeySizes = KeySizes.DEFAULT
+
+    private val handleView = LinearLayout(context)
+    private val handleBar = View(context)
+    private val toolsChip = TextView(context)
+    private val dropRow = LinearLayout(context)
+    private val resizeRow = LinearLayout(context)
+    private var dragging = false
+    private var dragStartY = 0f
+    private var dragStartHeight = 0
 
     private val toolbarRow = LinearLayout(context)
     private val toolButtons = LinkedHashMap<String, TextView>()
@@ -113,15 +129,19 @@ class KeyboardView(
     }
 
     private fun buildToolbar() {
+        buildHandle()
+
         toolbarRow.orientation = LinearLayout.HORIZONTAL
         toolbarRow.layoutDirection = View.LAYOUT_DIRECTION_LTR
 
         undoChip.text = "\u21B6"
+        toolsChip.text = "▾"
 
-        attachTool(ToolIds.UNDO, undoChip) { listener.onUndoClick() }
-        attachTool(ToolIds.MODE, modeChip) { listener.onModeClick() }
-        attachTool(ToolIds.STRATEGY, strategyChip) { listener.onStrategyClick() }
-        attachTool(ToolIds.SEND, sendChip) { listener.onSendToggleClick() }
+        attachToolTo(ToolIds.UNDO, undoChip, toolbarRow) { listener.onUndoClick() }
+        attachToolTo(ToolIds.MODE, modeChip, toolbarRow) { listener.onModeClick() }
+        attachToolTo(ToolIds.STRATEGY, strategyChip, toolbarRow) { listener.onStrategyClick() }
+        attachToolTo(ToolIds.SEND, sendChip, toolbarRow) { listener.onSendToggleClick() }
+        attachToolTo(ToolIds.TOOLS, toolsChip, toolbarRow) { toggleDropRow() }
 
         addView(
             toolbarRow,
@@ -130,6 +150,8 @@ class KeyboardView(
                 LinearLayout.LayoutParams.WRAP_CONTENT
             )
         )
+
+        buildDropRows()
 
         statusView.textSize = 11f
         statusView.setTextColor(theme.color(ThemeSlot.STATUS_TEXT))
@@ -145,6 +167,176 @@ class KeyboardView(
                 LinearLayout.LayoutParams.WRAP_CONTENT
             )
         )
+    }
+
+    /** الصف المنسدل (أدوات) وصف الحجم الذي يظهر تحته؛ كلاهما مخفي افتراضيًا. */
+    private fun buildDropRows() {
+        dropRow.orientation = LinearLayout.HORIZONTAL
+        dropRow.layoutDirection = View.LAYOUT_DIRECTION_LTR
+        dropRow.visibility = View.GONE
+
+        resizeRow.orientation = LinearLayout.HORIZONTAL
+        resizeRow.layoutDirection = View.LAYOUT_DIRECTION_LTR
+        resizeRow.visibility = View.GONE
+
+        addToolLabel(ToolIds.DIRECTION, "اتجاه الألعاب", dropRow) {
+            listener.onDirectionClick()
+        }
+        addToolLabel(ToolIds.RESIZE, "الحجم", dropRow) {
+            toggleResizeRow()
+        }
+
+        addToolLabel(SIZE_HEIGHT_DOWN, "ارتفاع −", resizeRow) {
+            changeSizes(sizes.withHeight(sizes.keyHeightDp - KeySizes.HEIGHT_STEP_DP))
+        }
+        addToolLabel(SIZE_HEIGHT_UP, "ارتفاع +", resizeRow) {
+            changeSizes(sizes.withHeight(sizes.keyHeightDp + KeySizes.HEIGHT_STEP_DP))
+        }
+        addToolLabel(SIZE_TEXT_DOWN, "خط −", resizeRow) {
+            changeSizes(sizes.withScale(sizes.textScale - KeySizes.SCALE_STEP))
+        }
+        addToolLabel(SIZE_TEXT_UP, "خط +", resizeRow) {
+            changeSizes(sizes.withScale(sizes.textScale + KeySizes.SCALE_STEP))
+        }
+        addToolLabel(SIZE_RESET, "افتراضي", resizeRow) {
+            changeSizes(KeySizes.DEFAULT)
+        }
+
+        addView(
+            dropRow,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        )
+        addView(
+            resizeRow,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        )
+    }
+
+    private fun addToolLabel(
+        id: String,
+        label: String,
+        parent: LinearLayout,
+        onClick: () -> Unit
+    ) {
+        val view = TextView(context)
+        view.text = label
+        attachToolTo(id, view, parent, onClick)
+    }
+
+    private fun toggleDropRow() {
+        val open = dropRow.visibility != View.VISIBLE
+        dropRow.visibility = if (open) View.VISIBLE else View.GONE
+
+        if (!open) {
+            resizeRow.visibility = View.GONE
+        }
+
+        syncToolSelection()
+    }
+
+    private fun toggleResizeRow() {
+        val open = resizeRow.visibility != View.VISIBLE
+        resizeRow.visibility = if (open) View.VISIBLE else View.GONE
+        syncToolSelection()
+    }
+
+    private fun syncToolSelection() {
+        setToolButtonState(ToolIds.TOOLS, true, dropRow.visibility == View.VISIBLE)
+        setToolButtonState(ToolIds.RESIZE, true, resizeRow.visibility == View.VISIBLE)
+    }
+
+    /** مقبض السحب في أعلى اللوحة: السحب للأعلى يرفع ارتفاع الصفوف. */
+    private fun buildHandle() {
+        handleView.gravity = Gravity.CENTER
+
+        val bar = GradientDrawable()
+        bar.setColor(0x80FFFFFF.toInt())
+        bar.cornerRadius = dp(2).toFloat()
+        handleBar.background = bar
+        handleView.addView(handleBar, LinearLayout.LayoutParams(dp(40), dp(4)))
+
+        handleView.setOnTouchListener { _, event ->
+            handleDrag(event)
+            true
+        }
+
+        addView(
+            handleView,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(16)
+            )
+        )
+    }
+
+    private fun handleDrag(event: MotionEvent) {
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                dragging = true
+                dragStartY = event.rawY
+                dragStartHeight = sizes.keyHeightDp
+            }
+
+            MotionEvent.ACTION_MOVE -> {
+                if (dragging) {
+                    // كل 4 dp من حركة الإصبع تقابلها 1 dp من ارتفاع الصف.
+                    val deltaDp = (dragStartY - event.rawY) / resources.displayMetrics.density / 4f
+                    val next = sizes.withHeight(dragStartHeight + deltaDp.roundToInt())
+
+                    if (next != sizes) {
+                        sizes = next
+                        relayoutKeys()
+                    }
+                }
+            }
+
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                if (dragging) {
+                    dragging = false
+                    listener.onKeySizesChanged(sizes)
+                }
+            }
+        }
+    }
+
+    /** يطبّق أحجامًا محفوظة دون إعادة حفظها (عند فتح اللوحة أو تدويرها). */
+    fun applySizes(next: KeySizes) {
+        if (next == sizes) {
+            return
+        }
+
+        sizes = next
+        relayoutKeys()
+    }
+
+    private fun changeSizes(next: KeySizes) {
+        sizes = next
+        relayoutKeys()
+        listener.onKeySizesChanged(sizes)
+    }
+
+    /** يعدّل ارتفاع الصفوف وحجم الحروف للمفاتيح الموجودة دون إعادة بنائها. */
+    private fun relayoutKeys() {
+        for (i in 0 until keysContainer.childCount) {
+            val line = keysContainer.getChildAt(i) as? LinearLayout ?: continue
+
+            for (j in 0 until line.childCount) {
+                val key = line.getChildAt(j) as? TextView ?: continue
+                val lp = key.layoutParams as? LinearLayout.LayoutParams ?: continue
+
+                lp.height = dp(sizes.keyHeightDp)
+                key.layoutParams = lp
+
+                val base = key.tag as? Float ?: continue
+                key.textSize = base * sizes.textScale
+            }
+        }
     }
 
     /**
@@ -169,6 +361,15 @@ class KeyboardView(
     }
 
     private fun attachTool(id: String, view: TextView, onClick: () -> Unit) {
+        attachToolTo(id, view, toolbarRow, onClick)
+    }
+
+    private fun attachToolTo(
+        id: String,
+        view: TextView,
+        parent: LinearLayout,
+        onClick: () -> Unit
+    ) {
         view.gravity = Gravity.CENTER
         view.isSingleLine = true
         view.setPadding(dp(2), 0, dp(2), 0)
@@ -183,7 +384,7 @@ class KeyboardView(
         )
 
         params.setMargins(dp(2), dp(2), dp(2), dp(2))
-        toolbarRow.addView(view, params)
+        parent.addView(view, params)
         toolButtons[id] = view
 
         applyToolStyle(id, view)
@@ -246,6 +447,7 @@ class KeyboardView(
 
     fun setToolbar(state: ToolbarState) {
         setToolButtonState(ToolIds.UNDO, state.undoEnabled)
+        setToolButtonState(ToolIds.DIRECTION, true, state.directionActive)
 
         modeChip.text = state.modeLabel
         strategyChip.text = state.strategyLabel
@@ -268,9 +470,11 @@ class KeyboardView(
 
     private fun applyEnterStyle(view: TextView) {
         val text = enterLabel ?: enterBaseLabel
+        val base = if (text.length > 2) 12f else 16f
 
         view.text = text
-        view.textSize = if (text.length > 2) 12f else 16f
+        view.tag = base
+        view.textSize = base * sizes.textScale
 
         val shape = GradientDrawable()
         shape.setColor(
@@ -307,7 +511,7 @@ class KeyboardView(
             for (key in row) {
                 val params = LinearLayout.LayoutParams(
                     0,
-                    dp(KEY_HEIGHT_DP),
+                    dp(sizes.keyHeightDp),
                     key.weight
                 )
 
@@ -332,12 +536,9 @@ class KeyboardView(
         view.text = key.label
         view.gravity = Gravity.CENTER
 
-        view.textSize =
-            if (key.isFunction || key.action == KeyAction.SPACE) {
-                16f
-            } else {
-                20f
-            }
+        val baseSp = if (key.isFunction || key.action == KeyAction.SPACE) 16f else 20f
+        view.tag = baseSp
+        view.textSize = baseSp * sizes.textScale
 
         view.setTextColor(theme.color(textSlot(key)))
 
@@ -769,10 +970,15 @@ class KeyboardView(
     }
 
     private companion object {
-        const val KEY_HEIGHT_DP = 48
 
         const val REPEAT_DELAY_MS = 400L
         const val REPEAT_INTERVAL_MS = 50L
+
+        const val SIZE_HEIGHT_DOWN = "size_height_down"
+        const val SIZE_HEIGHT_UP = "size_height_up"
+        const val SIZE_TEXT_DOWN = "size_text_down"
+        const val SIZE_TEXT_UP = "size_text_up"
+        const val SIZE_RESET = "size_reset"
 
         const val POPUP_ITEM_WIDTH_DP = 38
         const val POPUP_ITEM_HEIGHT_DP = 44
