@@ -6,6 +6,8 @@ import com.arabicsmart.keyboard.keyboard.ToolButtonOverride
 import com.arabicsmart.keyboard.keyboard.ToolButtonStyle
 import com.arabicsmart.keyboard.keyboard.ToolIds
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Assert.assertNotEquals
 import org.junit.Test
 
@@ -79,6 +81,29 @@ class ThemeTest {
         assertNotEquals(
             t.toolStyle(ToolIds.SEND).background,
             t.toolStyle(ToolIds.MODE).background
+        )
+    }
+
+    @Test
+    fun emptyOverrideIsDetected() {
+        assertTrue(ToolButtonOverride().isEmpty())
+        assertFalse(ToolButtonOverride(cornerDp = 8).isEmpty())
+    }
+
+    @Test
+    fun overrideWithOneFieldKeepsOtherBaseValues() {
+        val base = ToolButtonStyle(heightDp = 40, textSizeSp = 14f)
+        val resolved = ToolButtonOverride(heightDp = 50).applyTo(base)
+
+        assertEquals(50, resolved.heightDp)
+        assertEquals(14f, resolved.textSizeSp, 0f)
+    }
+
+    @Test
+    fun knownToolIdsAreListedOnceInOrder() {
+        assertEquals(
+            listOf(ToolIds.UNDO, ToolIds.MODE, ToolIds.STRATEGY, ToolIds.SEND),
+            ToolIds.ALL
         )
     }
 }
