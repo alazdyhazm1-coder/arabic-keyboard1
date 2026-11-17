@@ -65,6 +65,15 @@ class KeyboardView(
     private var popupItems: List<PopupItem> = emptyList()
     private var popupSelected: PopupItem? = null
 
+    private var theme: KeyboardTheme = KeyboardTheme.DEFAULT
+    private var currentLayout: KeyboardLayout? = null
+    private var statusWarning = false
+
+    private val toolbarRow = LinearLayout(context)
+    private val toolButtons = LinkedHashMap<String, TextView>()
+    private val toolDisabled = HashSet<String>()
+    private val toolSelected = HashSet<String>()
+
     private val undoChip = TextView(context)
     private val modeChip = TextView(context)
     private val strategyChip = TextView(context)
@@ -79,7 +88,7 @@ class KeyboardView(
 
     init {
         orientation = LinearLayout.VERTICAL
-        setBackgroundColor(0xFF1E1E1E.toInt())
+        setBackgroundColor(theme.color(ThemeSlot.KEYBOARD_BG))
         setPadding(dp(4), dp(6), dp(4), dp(6))
 
         buildToolbar()
@@ -104,50 +113,18 @@ class KeyboardView(
     }
 
     private fun buildToolbar() {
-        val bar = LinearLayout(context)
-        bar.orientation = LinearLayout.HORIZONTAL
-        bar.layoutDirection = View.LAYOUT_DIRECTION_LTR
-
-        val chips = listOf(
-            undoChip,
-            modeChip,
-            strategyChip,
-            sendChip
-        )
-
-        for (chip in chips) {
-            styleChip(chip)
-
-            val params = LinearLayout.LayoutParams(
-                0,
-                dp(36),
-                1f
-            )
-
-            params.setMargins(dp(2), dp(2), dp(2), dp(2))
-            bar.addView(chip, params)
-        }
+        toolbarRow.orientation = LinearLayout.HORIZONTAL
+        toolbarRow.layoutDirection = View.LAYOUT_DIRECTION_LTR
 
         undoChip.text = "\u21B6"
 
-        undoChip.setOnClickListener {
-            listener.onUndoClick()
-        }
-
-        modeChip.setOnClickListener {
-            listener.onModeClick()
-        }
-
-        strategyChip.setOnClickListener {
-            listener.onStrategyClick()
-        }
-
-        sendChip.setOnClickListener {
-            listener.onSendToggleClick()
-        }
+        attachTool(ToolIds.UNDO, undoChip) { listener.onUndoClick() }
+        attachTool(ToolIds.MODE, modeChip) { listener.onModeClick() }
+        attachTool(ToolIds.STRATEGY, strategyChip) { listener.onStrategyClick() }
+        attachTool(ToolIds.SEND, sendChip) { listener.onSendToggleClick() }
 
         addView(
-            bar,
+            toolbarRow,
             LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
@@ -155,7 +132,7 @@ class KeyboardView(
         )
 
         statusView.textSize = 11f
-        statusView.setTextColor(STATUS_COLOR)
+        statusView.setTextColor(theme.color(ThemeSlot.STATUS_TEXT))
         statusView.isSingleLine = true
         statusView.ellipsize = TextUtils.TruncateAt.END
         statusView.gravity = Gravity.CENTER
@@ -170,31 +147,113 @@ class KeyboardView(
         )
     }
 
-    private fun styleChip(chip: TextView) {
-        chip.gravity = Gravity.CENTER
-        chip.textSize = 12f
-        chip.isSingleLine = true
-        chip.setTextColor(0xFFFFFFFF.toInt())
-        chip.setPadding(dp(2), 0, dp(2), 0)
-
-        val shape = GradientDrawable()
-        shape.setColor(0xFF37474F.toInt())
-        shape.cornerRadius = dp(6).toFloat()
-
-        chip.background = shape
+    /**
+     * يضيف زرًا جديدًا إلى شريط الأدوات؛ يرث التنسيق العام للأدوات
+     * ويمكن تخصيصه بمعرّفه عبر KeyboardTheme.toolOverrides.
+     */
+    fun addToolButton(id: String, label: String, onClick: () -> Unit): TextView {
+        val view = TextView(context)
+        view.text = label
+        attachTool(id, view, onClick)
+        return view
     }
 
+    /** يحدد حالة التعطيل والتحديد لزر أدوات؛ يظهر أثرها حسب مظهر الزر. */
+    fun setToolButtonState(id: String, enabled: Boolean, selected: Boolean = false) {
+        if (enabled) toolDisabled.remove(id) else toolDisabled.add(id)
+        if (selected) toolSelected.add(id) else toolSelected.remove(id)
+
+        toolButtons[id]?.let {
+            applyToolStyle(id, it)
+        }
+    }
+
+    private fun attachTool(id: String, view: TextView, onClick: () -> Unit) {
+        view.gravity = Gravity.CENTER
+        view.isSingleLine = true
+        view.setPadding(dp(2), 0, dp(2), 0)
+        view.setOnClickListener {
+            onClick()
+        }
+
+        val params = LinearLayout.LayoutParams(
+            0,
+            dp(theme.toolStyle(id).heightDp),
+            1f
+        )
+
+        params.setMargins(dp(2), dp(2), dp(2), dp(2))
+        toolbarRow.addView(view, params)
+        toolButtons[id] = view
+
+        applyToolStyle(id, view)
+    }
+
+    private fun applyToolStyle(id: String, view: TextView) {
+        val style = theme.toolStyle(id)
+
+        view.textSize = style.textSizeSp
+        view.setTextColor(style.icon)
+
+        val shape = GradientDrawable()
+        shape.setColor(
+            if (id in toolSelected) style.selectedBackground else style.background
+        )
+        shape.cornerRadius = dp(style.cornerDp).toFloat()
+
+        view.background = shape
+        view.alpha = if (id in toolDisabled) style.disabledAlpha else 1f
+
+        val params = view.layoutParams
+
+        if (params != null) {
+            val height = dp(style.heightDp)
+
+            if (params.height != height) {
+                params.height = height
+                view.layoutParams = params
+            }
+        }
+    }
+
+    /**
+     * يطبّق مظهرًا جديدًا. لا يفعل شيئًا إذا كان المظهر مطابقًا للحالي،
+     * وإلا يعيد تلوين الواجهة وإعادة بناء صفوف المفاتيح بالتخطيط الحالي.
+     */
+    fun applyTheme(newTheme: KeyboardTheme) {
+        if (newTheme == theme) {
+            return
+        }
+
+        theme = newTheme
+
+        setBackgroundColor(theme.color(ThemeSlot.KEYBOARD_BG))
+        statusView.setTextColor(statusColor())
+
+        for ((id, view) in toolButtons) {
+            applyToolStyle(id, view)
+        }
+
+        currentLayout?.let {
+            show(it)
+        }
+    }
+
+    private fun statusColor(): Int =
+        theme.color(
+            if (statusWarning) ThemeSlot.WARNING_TEXT else ThemeSlot.STATUS_TEXT
+        )
+
     fun setToolbar(state: ToolbarState) {
-        undoChip.alpha = if (state.undoEnabled) 1f else 0.4f
+        setToolButtonState(ToolIds.UNDO, state.undoEnabled)
 
         modeChip.text = state.modeLabel
         strategyChip.text = state.strategyLabel
         sendChip.text = state.sendLabel
 
         statusView.text = state.status
-        statusView.setTextColor(
-            if (state.warning) WARNING_COLOR else STATUS_COLOR
-        )
+        statusWarning = state.warning
+        statusView.setTextColor(statusColor())
     }
 
     /** يغيّر شكل مفتاح الإدخال: label = null يعيد شكله الأصلي. */
@@ -215,14 +274,17 @@ class KeyboardView(
 
         val shape = GradientDrawable()
         shape.setColor(
-            if (enterColor != 0) enterColor else FUNCTION_COLOR
+            if (enterColor != 0) enterColor else theme.color(ThemeSlot.ENTER_KEY_BG)
         )
         shape.cornerRadius = dp(6).toFloat()
 
         view.background = shape
+        view.setTextColor(theme.color(ThemeSlot.ENTER_ICON))
     }
 
     fun show(layout: KeyboardLayout) {
+        currentLayout = layout
+
         stopRepeat()
         cancelEnterLongPress()
         cancelPopupTask()
@@ -277,12 +339,10 @@ class KeyboardView(
                 20f
             }
 
-        view.setTextColor(0xFFFFFFFF.toInt())
+        view.setTextColor(theme.color(textSlot(key)))
 
         val shape = GradientDrawable()
-        shape.setColor(
-            if (key.isFunction) FUNCTION_COLOR else 0xFF3A3A3A.toInt()
-        )
+        shape.setColor(theme.color(backgroundSlot(key)))
         shape.cornerRadius = dp(6).toFloat()
 
         view.background = shape
@@ -306,6 +366,29 @@ class KeyboardView(
 
         return view
     }
+
+    private fun backgroundSlot(key: Key): ThemeSlot = when (key.action) {
+        KeyAction.BACKSPACE -> ThemeSlot.BACKSPACE_KEY_BG
+        KeyAction.ENTER -> ThemeSlot.ENTER_KEY_BG
+        KeyAction.SPACE -> ThemeSlot.SPACE_KEY_BG
+        KeyAction.CHAR ->
+            if (isPunctuation(key)) {
+                ThemeSlot.PUNCTUATION_KEY_BG
+            } else {
+                ThemeSlot.LETTER_KEY_BG
+            }
+        else -> ThemeSlot.FUNCTION_KEY_BG
+    }
+
+    private fun textSlot(key: Key): ThemeSlot = when (key.action) {
+        KeyAction.BACKSPACE -> ThemeSlot.BACKSPACE_ICON
+        KeyAction.ENTER -> ThemeSlot.ENTER_ICON
+        else -> ThemeSlot.KEY_TEXT
+    }
+
+    /** مفتاح حرفي لا يحوي أي حرف أو رقم (فاصلة، نقطة، رموز...). */
+    private fun isPunctuation(key: Key): Boolean =
+        key.label.isNotEmpty() && key.label.none { it.isLetterOrDigit() }
 
     /** باقي المفاتيح: تعمل عند اللمس مباشرة. */
     private fun handleKeyTouch(
@@ -389,7 +472,7 @@ class KeyboardView(
         column.setPadding(dp(4), dp(4), dp(4), dp(4))
 
         val background = GradientDrawable()
-        background.setColor(0xFF263238.toInt())
+        background.setColor(theme.color(ThemeSlot.POPUP_BG))
         background.cornerRadius = dp(8).toFloat()
         column.background = background
 
@@ -455,7 +538,7 @@ class KeyboardView(
             view.text = entry.first
             view.gravity = Gravity.CENTER
             view.textSize = 22f
-            view.setTextColor(0xFFFFFFFF.toInt())
+            view.setTextColor(theme.color(ThemeSlot.POPUP_TEXT))
 
             row.addView(
                 view,
@@ -494,7 +577,7 @@ class KeyboardView(
 
         if (found !== popupSelected) {
             popupSelected?.view?.setBackgroundColor(0)
-            found?.view?.setBackgroundColor(HIGHLIGHT_COLOR)
+            found?.view?.setBackgroundColor(theme.color(ThemeSlot.POPUP_HIGHLIGHT))
             popupSelected = found
         }
     }
@@ -683,10 +766,5 @@ class KeyboardView(
 
         const val POPUP_ITEM_WIDTH_DP = 38
         const val POPUP_ITEM_HEIGHT_DP = 44
-
-        const val STATUS_COLOR = 0xFFB0B0B0.toInt()
-        const val WARNING_COLOR = 0xFFFFC107.toInt()
-        const val FUNCTION_COLOR = 0xFF505050.toInt()
-        const val HIGHLIGHT_COLOR = 0xFF2E7D32.toInt()
     }
 }
