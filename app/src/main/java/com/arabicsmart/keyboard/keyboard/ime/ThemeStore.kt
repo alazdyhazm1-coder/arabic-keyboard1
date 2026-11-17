@@ -103,6 +103,62 @@ class ThemeStore(context: Context) {
     private fun optFloat(key: String): Float? =
         if (prefs.contains(key)) prefs.getFloat(key, 0f) else null
 
+    /**
+     * يحفظ المظهر كاملًا في عملية واحدة: يمسح القديم ثم يكتب ما يخالف
+     * القيم الافتراضية فقط، فلا يبقى حفظ جزئي إن انقطعت العملية.
+     */
+    fun save(theme: KeyboardTheme) {
+        val editor = prefs.edit()
+        editor.clear()
+
+        for ((slot, value) in theme.colors) {
+            if (value != slot.default) {
+                editor.putInt(COLOR_PREFIX + slot.key, value)
+            }
+        }
+
+        val d = ToolButtonStyle()
+        val b = theme.toolBase
+
+        if (b.background != d.background) {
+            editor.putInt(TOOL_PREFIX + "background", b.background)
+        }
+        if (b.icon != d.icon) {
+            editor.putInt(TOOL_PREFIX + "icon", b.icon)
+        }
+        if (b.selectedBackground != d.selectedBackground) {
+            editor.putInt(TOOL_PREFIX + "selected_background", b.selectedBackground)
+        }
+        if (b.heightDp != d.heightDp) {
+            editor.putInt(TOOL_PREFIX + "height_dp", b.heightDp)
+        }
+        if (b.cornerDp != d.cornerDp) {
+            editor.putInt(TOOL_PREFIX + "corner_dp", b.cornerDp)
+        }
+        if (b.textSizeSp != d.textSizeSp) {
+            editor.putFloat(TOOL_PREFIX + "text_size_sp", b.textSizeSp)
+        }
+        if (b.disabledAlpha != d.disabledAlpha) {
+            editor.putFloat(TOOL_PREFIX + "disabled_alpha", b.disabledAlpha)
+        }
+
+        for ((id, o) in theme.toolOverrides) {
+            val p = "$OVERRIDE_PREFIX$id."
+
+            o.background?.let { editor.putInt(p + "background", it) }
+            o.icon?.let { editor.putInt(p + "icon", it) }
+            o.selectedBackground?.let {
+                editor.putInt(p + "selected_background", it)
+            }
+            o.heightDp?.let { editor.putInt(p + "height_dp", it) }
+            o.cornerDp?.let { editor.putInt(p + "corner_dp", it) }
+            o.textSizeSp?.let { editor.putFloat(p + "text_size_sp", it) }
+            o.disabledAlpha?.let { editor.putFloat(p + "disabled_alpha", it) }
+        }
+
+        editor.apply()
+    }
+
     fun setColor(slot: ThemeSlot, value: Int) {
         prefs.edit().putInt(COLOR_PREFIX + slot.key, value).apply()
     }
