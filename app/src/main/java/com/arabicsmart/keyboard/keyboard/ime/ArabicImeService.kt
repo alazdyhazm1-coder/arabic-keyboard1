@@ -27,6 +27,7 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
     private lateinit var input: InputConnectionManager
     private lateinit var editor: FieldTextEditor
     private lateinit var store: AppSettingsStore
+    private lateinit var themeStore: ThemeStore
     private val session = TextProcessingSession()
 
     private var language = Language.ARABIC
@@ -54,10 +55,12 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
 
         editor = FieldTextEditor({ currentInputConnection })
         store = AppSettingsStore(this)
+        themeStore = ThemeStore(this)
     }
 
     override fun onCreateInputView(): View {
         val view = KeyboardView(this, this)
+        view.applyTheme(themeStore.load())
         keyboardView = view
 
         render()
@@ -68,6 +71,8 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
 
     override fun onStartInputView(info: EditorInfo?, restarting: Boolean) {
         super.onStartInputView(info, restarting)
+
+        keyboardView?.applyTheme(themeStore.load())
 
         val pkg = info?.packageName
         val fieldKey = pkg + ":" + (info?.fieldId ?: 0)
