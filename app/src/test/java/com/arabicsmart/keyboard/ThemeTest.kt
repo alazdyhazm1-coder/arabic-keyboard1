@@ -102,7 +102,10 @@ class ThemeTest {
     @Test
     fun knownToolIdsAreListedOnceInOrder() {
         assertEquals(
-            listOf(ToolIds.UNDO, ToolIds.MODE, ToolIds.STRATEGY, ToolIds.SEND),
+            listOf(
+                ToolIds.UNDO, ToolIds.MODE, ToolIds.STRATEGY, ToolIds.SEND,
+                ToolIds.TOOLS, ToolIds.DIRECTION, ToolIds.RESIZE
+            ),
             ToolIds.ALL
         )
     }
