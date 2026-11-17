@@ -340,6 +340,11 @@ class ThemeSettingsActivity : Activity() {
             ThemeSlot.KEYBOARD_BG,
             ThemeSlot.KEY_TEXT
         ),
+        "نصوص الأزرار" to listOf(
+            ThemeSlot.SPACE_KEY_TEXT,
+            ThemeSlot.FUNCTION_KEY_TEXT,
+            ThemeSlot.PUNCTUATION_KEY_TEXT
+        ),
         "الأزرار" to listOf(
             ThemeSlot.LETTER_KEY_BG,
             ThemeSlot.PUNCTUATION_KEY_BG,
@@ -372,6 +377,9 @@ class ThemeSettingsActivity : Activity() {
         ThemeSlot.ENTER_KEY_BG -> "خلفية زر الإدخال"
         ThemeSlot.BACKSPACE_ICON -> "لون أيقونة الحذف"
         ThemeSlot.ENTER_ICON -> "لون أيقونة الإدخال"
+        ThemeSlot.SPACE_KEY_TEXT -> "لون نص زر المسافة"
+        ThemeSlot.FUNCTION_KEY_TEXT -> "لون نص أزرار الوظائف (123، EN...)"
+        ThemeSlot.PUNCTUATION_KEY_TEXT -> "لون نص أزرار الترقيم والرموز"
         ThemeSlot.STATUS_TEXT -> "لون نص سطر الحالة"
         ThemeSlot.WARNING_TEXT -> "لون نص التحذير"
         ThemeSlot.POPUP_BG -> "خلفية نافذة الضغط المطوّل"
