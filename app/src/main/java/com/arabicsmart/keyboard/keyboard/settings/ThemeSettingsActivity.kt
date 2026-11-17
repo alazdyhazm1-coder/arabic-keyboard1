@@ -25,6 +25,7 @@ import com.arabicsmart.keyboard.keyboard.Key
 import com.arabicsmart.keyboard.keyboard.KeyAction
 import com.arabicsmart.keyboard.keyboard.KeyboardLayout
 import com.arabicsmart.keyboard.keyboard.KeyboardTheme
+import com.arabicsmart.keyboard.keyboard.KeySizes
 import com.arabicsmart.keyboard.keyboard.KeyboardView
 import com.arabicsmart.keyboard.keyboard.ThemeSlot
 import com.arabicsmart.keyboard.keyboard.ToolButtonOverride
@@ -151,6 +152,8 @@ class ThemeSettingsActivity : Activity() {
         override fun onModeClick() {}
         override fun onStrategyClick() {}
         override fun onSendToggleClick() {}
+        override fun onDirectionClick() {}
+        override fun onKeySizesChanged(sizes: KeySizes) {}
     }
 
     private lateinit var store: ThemeStore
@@ -392,6 +395,9 @@ class ThemeSettingsActivity : Activity() {
         ToolIds.MODE -> "زر الوضع"
         ToolIds.STRATEGY -> "زر النمط"
         ToolIds.SEND -> "زر الإرسال"
+        ToolIds.TOOLS -> "زر فتح شريط الأدوات"
+        ToolIds.DIRECTION -> "زر اتجاه الألعاب"
+        ToolIds.RESIZE -> "زر الحجم"
         else -> id
     }
 
