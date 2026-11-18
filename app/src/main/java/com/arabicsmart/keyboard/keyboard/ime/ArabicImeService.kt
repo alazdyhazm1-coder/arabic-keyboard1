@@ -33,6 +33,7 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
     private lateinit var themeStore: ThemeStore
     private lateinit var layoutPrefs: LayoutPrefs
     private lateinit var cursor: CursorMover
+    private lateinit var pairing: AutoPairing
     private val session = TextProcessingSession()
 
     private var language = Language.ARABIC
@@ -63,6 +64,10 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
         themeStore = ThemeStore(this)
         layoutPrefs = LayoutPrefs(this)
         cursor = CursorMover { currentInputConnection }
+        pairing = AutoPairing(
+            InputConnectionPairEditor { currentInputConnection },
+            { SystemClock.uptimeMillis() }
+        )
     }
 
     override fun onCreateInputView(): View {
@@ -108,8 +113,48 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
         shifted = false
         symbols = false
 
+        updatePairing(info, true)
+
         render()
         refreshToolbar()
+    }
+
+    /** الأقواس تعمل فقط للتطبيق الذي فعّلها وفي حقول النص العادية. */
+    private fun updatePairing(info: EditorInfo?, newSession: Boolean) {
+        val eligible = settings.autoPairs &&
+            !passwordField &&
+            info != null &&
+            AutoPairing.eligibleField(info.inputType, passwordField)
+
+        if (newSession) {
+            pairing.startSession(
+                eligible,
+                info?.initialSelStart ?: -1,
+                info?.initialSelEnd ?: -1
+            )
+        } else {
+            pairing.setEligible(eligible)
+        }
+    }
+
+    override fun onUpdateSelection(
+        oldSelStart: Int,
+        oldSelEnd: Int,
+        newSelStart: Int,
+        newSelEnd: Int,
+        candidatesStart: Int,
+        candidatesEnd: Int
+    ) {
+        super.onUpdateSelection(
+            oldSelStart,
+            oldSelEnd,
+            newSelStart,
+            newSelEnd,
+            candidatesStart,
+            candidatesEnd
+        )
+
+        pairing.onSelectionUpdate(newSelStart, newSelEnd)
     }
 
     private fun clearHistory() {
@@ -133,7 +178,9 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
 
         when (key.action) {
             KeyAction.CHAR -> {
-                input.commit(key.output)
+                if (!pairing.onChar(key.output)) {
+                    input.commit(key.output)
+                }
 
                 if (language == Language.ENGLISH && shifted) {
                     shifted = false
@@ -141,12 +188,23 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
                 }
             }
 
-            KeyAction.SPACE -> input.commit(" ")
+            KeyAction.SPACE -> {
+                if (!pairing.onChar(" ")) {
+                    input.commit(" ")
+                }
+            }
 
             // الضغطة الأولى تحذف مجموعة محارف واحدة.
-            KeyAction.BACKSPACE -> input.deleteBackward()
+            KeyAction.BACKSPACE -> {
+                if (!pairing.onBackspace()) {
+                    input.deleteBackward()
+                }
+            }
 
-            KeyAction.ENTER -> onEnterPressed()
+            KeyAction.ENTER -> {
+                pairing.invalidate()
+                onEnterPressed()
+            }
 
             KeyAction.SHIFT -> {
                 shifted = !shifted
@@ -184,6 +242,7 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
      */
     override fun onBackspaceRepeat(wordMode: Boolean) {
         clearStatusForKey()
+        pairing.invalidate()
         input.deleteBackward(wordMode)
     }
     
@@ -193,10 +252,31 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
 
         // الحرف الأصلي كُتب عند اللمس، فالبديل يستبدله والتشكيل يُضاف بعده
         if (replaceBase) {
-            input.deleteBackward()
+            when (pairing.beforeReplaceBase()) {
+                // الحرف الأصلي أنشأ زوجًا لم يعد مؤكدًا: لا نغيّر شيئًا.
+                ReplaceDecision.CANCEL -> return
+
+                // حُذف الزوج كله؛ يُدرج البديل (وقد يُنشئ زوجه هو).
+                ReplaceDecision.PAIR_REMOVED -> {
+                    if (!pairing.onChar(text)) {
+                        input.commit(text)
+                    }
+
+                    return
+                }
+
+                ReplaceDecision.NORMAL -> {
+                    input.deleteBackward()
+                    input.commit(text)
+                    pairing.noteReplaced(1, text.length)
+                    return
+                }
+            }
         }
 
-        input.commit(text)
+        if (!pairing.onChar(text)) {
+            input.commit(text)
+        }
     }
 
     private fun enterAction(): EnterAction =
@@ -255,6 +335,7 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
      * محاولة إدراج سطر واحد، دون معالجة النص أو إرسال الرسالة.
      */
     override fun onEnterLongPress() {
+        pairing.invalidate()
         val info = currentInputEditorInfo
 
         if (
@@ -331,6 +412,7 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
     // ---------- شريط الأدوات ----------
 
     override fun onUndoClick() {
+        pairing.invalidate()
         val read = editor.read()
 
         if (read !is FieldTextEditor.Read.Ok) {
@@ -392,7 +474,16 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
     }
 
     override fun onCursorMove(steps: Int) {
+        pairing.invalidate()
         cursor.move(steps)
+    }
+
+    override fun onPairsClick() {
+        if (passwordField) return
+
+        settings = settings.copy(autoPairs = !settings.autoPairs)
+        updatePairing(currentInputEditorInfo, false)
+        saveAndRefresh()
     }
 
     override fun onKeySizesChanged(sizes: KeySizes) {
@@ -579,6 +670,7 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
                 strategyLabel = Labels.strategy(settings.strategy),
                 sendLabel = Labels.send(settings.sendVerified),
                 directionActive = settings.strategy == Strategy.LEGACY_VISUAL_RTL,
+                pairsActive = settings.autoPairs,
                 status = text,
                 warning = statusWarning ||
                     (statusText == null && modeUnavailable)
