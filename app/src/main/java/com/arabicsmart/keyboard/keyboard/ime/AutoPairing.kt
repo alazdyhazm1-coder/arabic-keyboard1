@@ -261,14 +261,24 @@ class AutoPairing(
             return
         }
 
+        if (expected.isNotEmpty()) {
+            // تحديثات المؤشر السابقة لم تصل بعد: لا يقين بالموضع، فلا نضع
+            // المؤشر بالتخمين ونُدرج رمز الفتح وحده.
+            plainInsert(c.toString())
+            return
+        }
+
         val position = selStart
         var ok = false
 
+        // لا نعتمد على موضع المؤشر المرتبط بـ commitText (بعض الحقول، ومنها
+        // تيليجرام، تتجاهل القيمة 0 وتضع المؤشر بعد الزوج). نُدرج الزوج كاملًا
+        // ثم نضع المؤشر بين الرمزين بموضع مطلق معروف.
         editor.batch {
-            ok = editor.commit(c.toString(), 1)
+            ok = editor.commit(c.toString() + closer.toString(), 1)
 
             if (ok) {
-                ok = editor.commit(closer.toString(), 0)
+                ok = editor.setSelection(position + 1, position + 1)
             }
         }
 
@@ -285,6 +295,10 @@ class AutoPairing(
         }
 
         pairs.add(Tracked(closer, position, position + 1))
+
+        // قد يصل التحديث مرة واحدة (بعد الدفعة) أو مرتين: بعد الإدراج (خلف الزوج)
+        // ثم بعد وضع المؤشر بين الرمزين. كلاهما متوقع.
+        expected.add(Expect(position + 2, clock()))
         moveCursorTo(position + 1)
         lastWasCreate = true
         deleteFrom = UNKNOWN
