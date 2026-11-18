@@ -16,6 +16,12 @@ private class FakeEditor : PairEditor {
     var end = 0
     var reportsSelection = true
     var failSelectedText = false
+
+    /** يحاكي حقولًا (مثل تيليجرام) تضع المؤشر بعد النص حتى مع newCursorPosition = 0. */
+    var cursorZeroActsLikeOne = false
+
+    /** يحاكي تطبيقًا يبلّغ عن كل تغيير داخل الدفعة، لا عن نتيجتها فقط. */
+    var reportEachChange = false
     var onUpdate: ((Int, Int) -> Unit)? = null
 
     private val pending = ArrayList<IntArray>()
@@ -23,7 +29,7 @@ private class FakeEditor : PairEditor {
     private var dirty = false
 
     private fun changed() {
-        if (batchDepth > 0) {
+        if (batchDepth > 0 && !reportEachChange) {
             dirty = true
         } else {
             report()
@@ -60,11 +66,14 @@ private class FakeEditor : PairEditor {
 
         this.text.replace(s, e, text)
 
+        val effective =
+            if (cursorZeroActsLikeOne && newCursorPosition <= 0) 1 else newCursorPosition
+
         val cursor =
-            if (newCursorPosition > 0) {
-                s + text.length + (newCursorPosition - 1)
+            if (effective > 0) {
+                s + text.length + (effective - 1)
             } else {
-                s + newCursorPosition
+                s + effective
             }
 
         start = cursor
@@ -173,6 +182,49 @@ class AutoPairingTest {
         assertEquals("()", r.text())
         assertEquals(1, r.fake.start)
         assertEquals(1, r.fake.end)
+    }
+
+    @Test
+    fun cursorStaysBetweenEvenWhenFieldIgnoresCursorPositionZero() {
+        val r = Rig()
+        r.fake.cursorZeroActsLikeOne = true
+
+        r.type("\"")
+        r.type("x")
+
+        // النص المكتوب يقع بين علامتي الاقتباس لا بعدهما.
+        assertEquals("\"x\"", r.text())
+        assertEquals(2, r.fake.start)
+    }
+
+    @Test
+    fun pairStaysTrackedWhenIntermediateAndFinalUpdatesBothArrive() {
+        val r = Rig()
+        r.fake.reportEachChange = true
+
+        r.type("(")
+        r.type(")")
+
+        assertEquals("()", r.text())
+        assertEquals(2, r.fake.start)
+    }
+
+    @Test
+    fun noPairIsCreatedWhileCursorUpdatesArePending() {
+        val r = Rig()
+
+        // "a" ثم "(" قبل وصول تحديث المؤشر: لا يقين بالموضع.
+        if (!r.pairing.onChar("a")) {
+            r.fake.commit("a", 1)
+        }
+
+        if (!r.pairing.onChar("(")) {
+            r.fake.commit("(", 1)
+        }
+
+        r.fake.flush()
+
+        assertEquals("a(", r.text())
     }
 
     @Test
