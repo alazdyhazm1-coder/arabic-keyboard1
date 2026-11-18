@@ -41,12 +41,13 @@ object ToolIds {
     const val TOOLS = "tools"
     const val DIRECTION = "direction"
     const val RESIZE = "resize"
+    const val PAIRS = "pairs"
 
     /**
      * كل أزرار الأدوات المعروفة بترتيب ظهورها. شاشة المظهر تبني قائمتها منها،
      * فيكفي أن يضيف أي زر جديد معرّفه هنا ليظهر فيها ويرث التنسيق العام.
      */
-    val ALL: List<String> = listOf(UNDO, MODE, STRATEGY, SEND, TOOLS, DIRECTION, RESIZE)
+    val ALL: List<String> = listOf(UNDO, MODE, STRATEGY, SEND, TOOLS, DIRECTION, PAIRS, RESIZE)
 }
 
 /** التنسيق العام لأزرار الأدوات؛ ترثه كل الأزرار ما لم يكن لها تخصيص. */

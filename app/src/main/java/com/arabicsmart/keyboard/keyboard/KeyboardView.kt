@@ -24,7 +24,8 @@ data class ToolbarState(
     val sendLabel: String,
     val status: String,
     val warning: Boolean,
-    val directionActive: Boolean = false
+    val directionActive: Boolean = false,
+    val pairsActive: Boolean = false
 )
 
 class KeyboardView(
@@ -47,6 +48,9 @@ class KeyboardView(
         fun onStrategyClick()
         fun onSendToggleClick()
         fun onDirectionClick()
+
+        /** تبديل الأقواس التلقائية للتطبيق الحالي. */
+        fun onPairsClick()
 
         /** حركة المؤشر بالسحب على المسافة: موجب يمين، سالب يسار. */
         fun onCursorMove(steps: Int)
@@ -191,6 +195,9 @@ class KeyboardView(
 
         addToolLabel(ToolIds.DIRECTION, "اتجاه الألعاب", dropRow) {
             listener.onDirectionClick()
+        }
+        addToolLabel(ToolIds.PAIRS, "أقواس", dropRow) {
+            listener.onPairsClick()
         }
         addToolLabel(ToolIds.RESIZE, "الحجم", dropRow) {
             toggleResizeRow()
@@ -458,6 +465,7 @@ class KeyboardView(
     fun setToolbar(state: ToolbarState) {
         setToolButtonState(ToolIds.UNDO, state.undoEnabled)
         setToolButtonState(ToolIds.DIRECTION, true, state.directionActive)
+        setToolButtonState(ToolIds.PAIRS, true, state.pairsActive)
 
         modeChip.text = state.modeLabel
         strategyChip.text = state.strategyLabel
