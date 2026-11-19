@@ -8,19 +8,20 @@ data class AppSettings(
     val mode: Int,
     val strategy: Strategy,
     val sendVerified: Boolean,
-    val autoPairs: Boolean = false
+    val autoPairs: Boolean = false,
+    val codeMode: Boolean = false
 )
 
 /**
- * ترميز إعدادات التطبيق كنص: "الوضع|النمط|تثبيت الإرسال|الأقواس".
- * القيمة القديمة ذات الأجزاء الثلاثة تُقرأ والأقواس فيها معطلة.
+ * ترميز إعدادات التطبيق كنص: "الوضع|النمط|تثبيت الإرسال|الأقواس|وضع المبرمج".
+ * القيم القديمة (3 أو 4 أجزاء) تُقرأ والحقول الناقصة فيها معطلة.
  */
 object AppSettingsCodec {
 
     fun parse(raw: String, default: AppSettings): AppSettings {
         val parts = raw.split("|")
 
-        if (parts.size != 3 && parts.size != 4) return default
+        if (parts.size < 3 || parts.size > 5) return default
 
         val mode = parts[0].toIntOrNull() ?: return default
 
@@ -30,20 +31,23 @@ object AppSettingsCodec {
             return default
         }
 
-        val pairs = parts.size == 4 && parts[3] == "1"
+        val pairs = parts.size >= 4 && parts[3] == "1"
+        val code = parts.size >= 5 && parts[4] == "1"
 
-        return AppSettings(mode.coerceIn(0, 2), strategy, parts[2] == "1", pairs)
+        return AppSettings(mode.coerceIn(0, 2), strategy, parts[2] == "1", pairs, code)
     }
 
     fun format(settings: AppSettings): String {
         val send = if (settings.sendVerified) "1" else "0"
         val pairs = if (settings.autoPairs) "1" else "0"
+        val code = if (settings.codeMode) "1" else "0"
 
-        return settings.mode.toString() + "|" + settings.strategy.name + "|" + send + "|" + pairs
+        return settings.mode.toString() + "|" + settings.strategy.name + "|" +
+            send + "|" + pairs + "|" + code
     }
 }
 
-/** يحفظ لكل تطبيق: الوضع والنمط وتثبيت الإرسال والأقواس التلقائية. لا يحفظ أي نص. */
+/** يحفظ لكل تطبيق: الوضع والنمط وتثبيت الإرسال والأقواس ووضع المبرمج. لا يحفظ أي نص. */
 class AppSettingsStore(context: Context) {
     private val prefs = context.getSharedPreferences("app_settings", Context.MODE_PRIVATE)
     private val registry = TargetAppProfileRegistry(TargetAppProfileRegistry.DEFAULTS)

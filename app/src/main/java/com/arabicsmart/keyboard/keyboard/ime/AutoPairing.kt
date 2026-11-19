@@ -57,6 +57,9 @@ class AutoPairing(
     private var enabled = false
     private var disabledForSession = false
 
+    /** في وضع المبرمج فقط تُزاوَج الفاصلة العليا \u0027 أيضًا. */
+    private var codeMode = false
+
     private var selStart = UNKNOWN
     private var selEnd = UNKNOWN
 
@@ -89,6 +92,10 @@ class AutoPairing(
         if (!eligible) {
             clearTracking()
         }
+    }
+
+    fun setCodeMode(on: Boolean) {
+        codeMode = on
     }
 
     /** هل الميزة فعالة الآن؟ */
@@ -199,7 +206,7 @@ class AutoPairing(
                 return true
             }
 
-            val closer = OPENERS[c]
+            val closer = OPENERS[c] ?: if (codeMode && c == '\'') '\'' else null
 
             if (closer != null) {
                 insertOpener(c, closer)

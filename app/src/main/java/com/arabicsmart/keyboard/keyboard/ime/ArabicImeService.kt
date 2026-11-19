@@ -14,6 +14,8 @@ import com.arabicsmart.keyboard.display.Strategy
 import com.arabicsmart.keyboard.display.TextProcessingCoordinator
 import com.arabicsmart.keyboard.display.TextProcessingSession
 import com.arabicsmart.keyboard.keyboard.ArabicLayout
+import com.arabicsmart.keyboard.keyboard.CodeLayout
+import com.arabicsmart.keyboard.keyboard.ShortcutKeys
 import com.arabicsmart.keyboard.keyboard.EnglishLayout
 import com.arabicsmart.keyboard.keyboard.Key
 import com.arabicsmart.keyboard.keyboard.KeyAction
@@ -34,6 +36,10 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
     private lateinit var layoutPrefs: LayoutPrefs
     private lateinit var cursor: CursorMover
     private lateinit var pairing: AutoPairing
+    private lateinit var shortcuts: EditShortcuts
+
+    /** Ctrl لمرة واحدة: يُستهلك مع المفتاح التالي. */
+    private var ctrlArmed = false
     private val session = TextProcessingSession()
 
     private var language = Language.ARABIC
@@ -68,6 +74,7 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
             InputConnectionPairEditor { currentInputConnection },
             { SystemClock.uptimeMillis() }
         )
+        shortcuts = EditShortcuts { currentInputConnection }
     }
 
     override fun onCreateInputView(): View {
@@ -112,7 +119,9 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
         statusWarning = false
         shifted = false
         symbols = false
+        ctrlArmed = false
 
+        pairing.setCodeMode(settings.codeMode)
         updatePairing(info, true)
 
         render()
@@ -176,13 +185,31 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
     override fun onKey(key: Key) {
         clearStatusForKey()
 
+        // Ctrl يُستهلك مع المفتاح التالي؛ تبديل الصفحة أو Shift لا يستهلكه.
+        if (ctrlArmed) {
+            when (key.action) {
+                KeyAction.CHAR,
+                KeyAction.CTRL,
+                KeyAction.SHIFT,
+                KeyAction.SHOW_SYMBOLS,
+                KeyAction.SHOW_LETTERS -> Unit
+
+                else -> {
+                    ctrlArmed = false
+                    renderLater()
+                }
+            }
+        }
+
         when (key.action) {
             KeyAction.CHAR -> {
-                if (!pairing.onChar(key.output)) {
+                if (ctrlArmed) {
+                    applyCtrlToChar(key.output)
+                } else if (!pairing.onChar(key.output)) {
                     input.commit(key.output)
                 }
 
-                if (language == Language.ENGLISH && shifted) {
+                if ((language == Language.ENGLISH || settings.codeMode) && shifted) {
                     shifted = false
                     renderLater()
                 }
@@ -212,6 +239,12 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
             }
 
             KeyAction.SWITCH_LANGUAGE -> {
+                // داخل وضع المبرمج هذا المفتاح يخرج من الوضع ولا يبدّل اللغة.
+                if (settings.codeMode) {
+                    exitCodeMode()
+                    return
+                }
+
                 language =
                     if (language == Language.ARABIC) {
                         Language.ENGLISH
@@ -232,6 +265,24 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
             KeyAction.SHOW_LETTERS -> {
                 symbols = false
                 renderLater()
+            }
+
+            KeyAction.TAB -> {
+                if (!pairing.onChar("\t")) {
+                    input.commit("\t")
+                }
+            }
+
+            KeyAction.CTRL -> {
+                // لا يُسلَّح Ctrl دون اتصال إدخال.
+                ctrlArmed = !ctrlArmed && currentInputConnection != null
+                renderLater()
+            }
+
+            // نتيجة الإرسال تعني قبول الطلب فقط لا تنفيذ التطبيق له.
+            KeyAction.SHORTCUT -> {
+                pairing.invalidate()
+                shortcuts.perform(key.output)
             }
         }
     }
@@ -288,6 +339,12 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
         )
 
     private fun onEnterPressed() {
+        // وضع المبرمج: سطر جديد دائمًا، دون إصلاح أو إرسال أو إجراء المحرر.
+        if (settings.codeMode) {
+            input.commit("\n")
+            return
+        }
+
         val action = enterAction()
 
         if (action == EnterAction.PLAIN_ENTER) {
@@ -336,6 +393,10 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
      */
     override fun onEnterLongPress() {
         pairing.invalidate()
+
+        // في وضع المبرمج الإدخال سطر جديد فقط؛ لا شيء للضغط المطوّل.
+        if (settings.codeMode) return
+
         val info = currentInputEditorInfo
 
         if (
@@ -476,6 +537,53 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
     override fun onCursorMove(steps: Int) {
         pairing.invalidate()
         cursor.move(steps)
+    }
+
+    override fun onCodeClick() {
+        if (passwordField) return
+
+        val next = !settings.codeMode
+
+        settings = settings.copy(codeMode = next)
+        shifted = false
+        symbols = false
+        ctrlArmed = false
+        pairing.setCodeMode(next)
+        saveAndRefresh()
+        render()
+    }
+
+    private fun exitCodeMode() {
+        settings = settings.copy(codeMode = false)
+        shifted = false
+        symbols = false
+        ctrlArmed = false
+        pairing.setCodeMode(false)
+        saveAndRefresh()
+        renderLater()
+    }
+
+    /** Ctrl + مفتاح حرفي: يُرسل اختصارًا إن كان للرمز مفتاح، وإلا يُستهلك Ctrl ويُدرج الرمز عاديًا. */
+    private fun applyCtrlToChar(text: String) {
+        ctrlArmed = false
+        renderLater()
+
+        if (currentInputConnection == null) return
+
+        val c = text.singleOrNull()
+        val code = if (c != null) ShortcutKeys.keyCodeFor(c) else null
+
+        if (c != null && code != null) {
+            pairing.invalidate()
+            shortcuts.sendCtrlCombo(code, ShortcutKeys.needsShift(c))
+        } else if (!pairing.onChar(text)) {
+            input.commit(text)
+        }
+    }
+
+    override fun onFinishInputView(finishingInput: Boolean) {
+        super.onFinishInputView(finishingInput)
+        ctrlArmed = false
     }
 
     override fun onPairsClick() {
@@ -671,11 +779,17 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
                 sendLabel = Labels.send(settings.sendVerified),
                 directionActive = settings.strategy == Strategy.LEGACY_VISUAL_RTL,
                 pairsActive = settings.autoPairs,
+                codeActive = settings.codeMode,
                 status = text,
                 warning = statusWarning ||
                     (statusText == null && modeUnavailable)
             )
         )
+
+        if (settings.codeMode) {
+            view.setEnterKey(null, 0)
+            return
+        }
 
         when (
             EnterPolicy.decide(
@@ -707,6 +821,10 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
         val view = keyboardView ?: return
 
         val layout = when {
+            settings.codeMode && symbols -> CodeLayout.symbols()
+
+            settings.codeMode -> CodeLayout.letters(shifted, ctrlArmed)
+
             symbols -> SymbolsLayout.layout(
                 if (language == Language.ARABIC) "\u0623\u0628" else "ABC"
             )
