@@ -489,4 +489,39 @@ class AutoPairingTest {
         // لا تخطٍّ بعد الإبطال: الإغلاق يُدرج كحرف عادي.
         assertEquals("(a))", r.text())
     }
+
+    @Test
+    fun apostropheIsPairedOnlyInCodeMode() {
+        val plain = Rig()
+        plain.type("'")
+        assertEquals("'", plain.text())
+
+        val code = Rig()
+        code.pairing.setCodeMode(true)
+        code.type("'")
+        assertEquals("''", code.text())
+        assertEquals(1, code.fake.start)
+    }
+
+    @Test
+    fun codeModeApostropheIsSkippedWhenClosing() {
+        val r = Rig()
+        r.pairing.setCodeMode(true)
+        r.type("'")
+        r.type("a")
+        r.type("'")
+
+        assertEquals("'a'", r.text())
+        assertEquals(3, r.fake.start)
+    }
+
+    @Test
+    fun leavingCodeModeStopsApostrophePairing() {
+        val r = Rig()
+        r.pairing.setCodeMode(true)
+        r.pairing.setCodeMode(false)
+        r.type("'")
+
+        assertEquals("'", r.text())
+    }
 }

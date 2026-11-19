@@ -104,7 +104,7 @@ class ThemeTest {
         assertEquals(
             listOf(
                 ToolIds.UNDO, ToolIds.MODE, ToolIds.STRATEGY, ToolIds.SEND,
-                ToolIds.TOOLS, ToolIds.DIRECTION, ToolIds.PAIRS, ToolIds.RESIZE
+                ToolIds.TOOLS, ToolIds.DIRECTION, ToolIds.PAIRS, ToolIds.CODE, ToolIds.RESIZE
             ),
             ToolIds.ALL
         )
