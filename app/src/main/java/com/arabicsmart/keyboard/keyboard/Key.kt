@@ -2,7 +2,8 @@ package com.arabicsmart.keyboard.keyboard
 
 enum class KeyAction {
     CHAR, SPACE, BACKSPACE, ENTER, SHIFT,
-    SWITCH_LANGUAGE, SHOW_SYMBOLS, SHOW_LETTERS
+    SWITCH_LANGUAGE, SHOW_SYMBOLS, SHOW_LETTERS,
+    TAB, CTRL, SHORTCUT
 }
 
 data class Key(

@@ -1,6 +1,13 @@
 package com.arabicsmart.keyboard.keyboard
 
-class KeyPopup(val alternates: List<String>, val marks: List<String>)
+class KeyPopup(
+    val alternates: List<String>,
+    val marks: List<String>,
+    /** نصوص العرض للبدائل التي لا تُرى (مثل الفراغات). */
+    val labels: Map<String, String> = emptyMap(),
+    /** (نص العرض، معرّف الاختصار) لعناصر تنفّذ اختصارًا لا إدراج نص. */
+    val shortcuts: List<Pair<String, String>> = emptyList()
+)
 
 object KeyAlternates {
 
@@ -33,7 +40,25 @@ object KeyAlternates {
     )
 
     /** محتوى قائمة الضغط المطوّل، أو null إن لم يكن للمفتاح قائمة. */
+    // Tab: الضغط المطوّل يستبدل محرف الجدولة بفراغات.
+    private val TAB_POPUP = KeyPopup(
+        listOf("    ", "  "),
+        emptyList(),
+        mapOf("    " to "4sp", "  " to "2sp")
+    )
+
+    // Undo: الضغط المطوّل يعرض Redo.
+    private val REDO_POPUP = KeyPopup(
+        emptyList(),
+        emptyList(),
+        emptyMap(),
+        listOf("Redo" to ShortcutKeys.REDO)
+    )
+
     fun forKey(key: Key): KeyPopup? {
+        if (key.action == KeyAction.TAB) return TAB_POPUP
+        if (key.action == KeyAction.SHORTCUT && key.output == ShortcutKeys.UNDO) return REDO_POPUP
+
         if (key.action != KeyAction.CHAR) return null
         val output = key.output
 

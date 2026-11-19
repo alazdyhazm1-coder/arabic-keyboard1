@@ -25,7 +25,8 @@ data class ToolbarState(
     val status: String,
     val warning: Boolean,
     val directionActive: Boolean = false,
-    val pairsActive: Boolean = false
+    val pairsActive: Boolean = false,
+    val codeActive: Boolean = false
 )
 
 class KeyboardView(
@@ -52,6 +53,9 @@ class KeyboardView(
         /** تبديل الأقواس التلقائية للتطبيق الحالي. */
         fun onPairsClick()
 
+        /** تبديل وضع المبرمج للتطبيق الحالي. */
+        fun onCodeClick()
+
         /** حركة المؤشر بالسحب على المسافة: موجب يمين، سالب يسار. */
         fun onCursorMove(steps: Int)
 
@@ -62,7 +66,8 @@ class KeyboardView(
     private class PopupItem(
         val view: TextView,
         val output: String,
-        val replaceBase: Boolean
+        val replaceBase: Boolean,
+        val shortcut: Boolean = false
     )
 
     private val uiHandler = Handler(Looper.getMainLooper())
@@ -198,6 +203,9 @@ class KeyboardView(
         }
         addToolLabel(ToolIds.PAIRS, "أقواس", dropRow) {
             listener.onPairsClick()
+        }
+        addToolLabel(ToolIds.CODE, "برمجة", dropRow) {
+            listener.onCodeClick()
         }
         addToolLabel(ToolIds.RESIZE, "الحجم", dropRow) {
             toggleResizeRow()
@@ -466,6 +474,7 @@ class KeyboardView(
         setToolButtonState(ToolIds.UNDO, state.undoEnabled)
         setToolButtonState(ToolIds.DIRECTION, true, state.directionActive)
         setToolButtonState(ToolIds.PAIRS, true, state.pairsActive)
+        setToolButtonState(ToolIds.CODE, true, state.codeActive)
 
         modeChip.text = state.modeLabel
         strategyChip.text = state.strategyLabel
@@ -554,7 +563,15 @@ class KeyboardView(
         view.text = key.label
         view.gravity = Gravity.CENTER
 
-        val baseSp = if (key.isFunction || key.action == KeyAction.SPACE) 16f else 20f
+        val baseSp = when {
+            key.action == KeyAction.TAB ||
+                key.action == KeyAction.CTRL ||
+                key.action == KeyAction.SHORTCUT -> 13f
+
+            key.isFunction || key.action == KeyAction.SPACE -> 16f
+
+            else -> 20f
+        }
         view.tag = baseSp
         view.textSize = baseSp * sizes.textScale
 
@@ -606,6 +623,9 @@ class KeyboardView(
         KeyAction.SHOW_SYMBOLS,
         KeyAction.SHOW_LETTERS,
         KeyAction.SWITCH_LANGUAGE,
+        KeyAction.TAB,
+        KeyAction.CTRL,
+        KeyAction.SHORTCUT,
         KeyAction.SHIFT -> ThemeSlot.FUNCTION_KEY_TEXT
         KeyAction.CHAR ->
             if (isPunctuation(key)) {
@@ -635,7 +655,11 @@ class KeyboardView(
                 v.alpha = 0.6f
                 tapFeedback(v)
                 flushPendingSpace()
-                listener.onKey(key)
+
+                // الاختصارات تُنفَّذ عند رفع الإصبع كي يمكن للضغط المطوّل إظهار Redo.
+                if (key.action != KeyAction.SHORTCUT) {
+                    listener.onKey(key)
+                }
 
                 if (key.action == KeyAction.BACKSPACE) {
                     startRepeat()
@@ -665,7 +689,18 @@ class KeyboardView(
             MotionEvent.ACTION_UP -> {
                 v.alpha = 1f
                 stopRepeat()
+
+                val popupShown = popupWindow != null
+
                 finishPopup(event)
+
+                if (
+                    key.action == KeyAction.SHORTCUT &&
+                    !popupShown &&
+                    isInside(v, event)
+                ) {
+                    listener.onKey(key)
+                }
             }
 
             MotionEvent.ACTION_CANCEL -> {
@@ -674,6 +709,42 @@ class KeyboardView(
                 stopRepeat()
                 cancelPopupTask()
                 dismissPopup()
+            }
+        }
+    }
+
+    /**
+     * الارتفاع المختار هو الأصل دائمًا ولا تُصغَّر المفاتيح لتعويض زيادة عدد الصفوف.
+     * إذا تجاوزت اللوحة 85% من ارتفاع الشاشة (مثل الوضع الأفقي بستة صفوف) فقط،
+     * يُخفَّض ارتفاع المفاتيح بالقدر اللازم لئلا تُقصّ أو يختفي الصف السفلي.
+     */
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        val desired = dp(sizes.keyHeightDp)
+        setKeyRowHeight(desired)
+
+        super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+
+        val rows = keysContainer.childCount
+        val limit = (resources.displayMetrics.heightPixels * MAX_HEIGHT_FRACTION).toInt()
+
+        if (rows > 0 && measuredHeight > limit) {
+            val perRow = Math.ceil((measuredHeight - limit) / rows.toDouble()).toInt()
+            val target = maxOf(dp(EMERGENCY_MIN_KEY_DP), desired - perRow)
+
+            if (target < desired) {
+                setKeyRowHeight(target)
+                super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+            }
+        }
+    }
+
+    private fun setKeyRowHeight(px: Int) {
+        for (i in 0 until keysContainer.childCount) {
+            val line = keysContainer.getChildAt(i) as? LinearLayout ?: continue
+
+            for (j in 0 until line.childCount) {
+                val params = line.getChildAt(j).layoutParams as? LinearLayout.LayoutParams ?: continue
+                params.height = px
             }
         }
     }
@@ -794,7 +865,7 @@ class KeyboardView(
         if (content.alternates.isNotEmpty()) {
             column.addView(
                 buildPopupRow(
-                    content.alternates.map { Pair(it, it) },
+                    content.alternates.map { Pair(content.labels[it] ?: it, it) },
                     true,
                     items
                 )
@@ -809,6 +880,10 @@ class KeyboardView(
                     items
                 )
             )
+        }
+
+        if (content.shortcuts.isNotEmpty()) {
+            column.addView(buildPopupRow(content.shortcuts, false, items, true))
         }
 
         column.measure(
@@ -841,27 +916,30 @@ class KeyboardView(
     private fun buildPopupRow(
         entries: List<Pair<String, String>>,
         replaceBase: Boolean,
-        sink: MutableList<PopupItem>
+        sink: MutableList<PopupItem>,
+        shortcut: Boolean = false
     ): LinearLayout {
         val row = LinearLayout(context)
         row.orientation = LinearLayout.HORIZONTAL
 
         for (entry in entries) {
+            val wide = shortcut || entry.first.length > 2
+
             val view = TextView(context)
             view.text = entry.first
             view.gravity = Gravity.CENTER
-            view.textSize = 22f
+            view.textSize = if (wide) 14f else 22f
             view.setTextColor(theme.color(ThemeSlot.POPUP_TEXT))
 
             row.addView(
                 view,
                 LinearLayout.LayoutParams(
-                    dp(POPUP_ITEM_WIDTH_DP),
+                    dp(if (wide) POPUP_WIDE_ITEM_WIDTH_DP else POPUP_ITEM_WIDTH_DP),
                     dp(POPUP_ITEM_HEIGHT_DP)
                 )
             )
 
-            sink.add(PopupItem(view, entry.second, replaceBase))
+            sink.add(PopupItem(view, entry.second, replaceBase, shortcut))
         }
 
         return row
@@ -907,7 +985,13 @@ class KeyboardView(
         dismissPopup()
 
         if (selected != null) {
-            listener.onAlternateSelected(selected.output, selected.replaceBase)
+            if (selected.shortcut) {
+                listener.onKey(
+                    Key(selected.view.text.toString(), KeyAction.SHORTCUT, selected.output)
+                )
+            } else {
+                listener.onAlternateSelected(selected.output, selected.replaceBase)
+            }
         }
     }
 
@@ -1084,6 +1168,11 @@ class KeyboardView(
         const val SIZE_RESET = "size_reset"
 
         const val POPUP_ITEM_WIDTH_DP = 38
+        const val POPUP_WIDE_ITEM_WIDTH_DP = 56
+
+        /** حد أقصى لارتفاع اللوحة من ارتفاع الشاشة، لمنع قصّ المفاتيح أو إخفاء الصف السفلي. */
+        const val MAX_HEIGHT_FRACTION = 0.85f
+        const val EMERGENCY_MIN_KEY_DP = 20
         const val POPUP_ITEM_HEIGHT_DP = 44
     }
 }
