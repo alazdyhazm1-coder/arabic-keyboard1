@@ -5,6 +5,8 @@ import android.content.res.Configuration
 import com.arabicsmart.keyboard.keyboard.KeySizes
 
 import android.inputmethodservice.InputMethodService
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import android.text.InputType
 import android.view.View
@@ -22,6 +24,11 @@ import com.arabicsmart.keyboard.keyboard.KeyAction
 import com.arabicsmart.keyboard.keyboard.KeyboardView
 import com.arabicsmart.keyboard.keyboard.SymbolsLayout
 import com.arabicsmart.keyboard.keyboard.ToolbarState
+import com.arabicsmart.keyboard.clip.ClipCapture
+import com.arabicsmart.keyboard.clip.ClipManager
+import com.arabicsmart.keyboard.clip.ClipMessages
+import com.arabicsmart.keyboard.clip.ClipPaster
+import com.arabicsmart.keyboard.clip.ClipboardPanel
 
 class ArabicImeService : InputMethodService(), KeyboardView.Listener {
 
@@ -40,6 +47,12 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
 
     /** Ctrl لمرة واحدة: يُستهلك مع المفتاح التالي. */
     private var ctrlArmed = false
+
+    // الحافظة: تُزاد قيمة الرمز مع كل جلسة إدخال، فيتوقف اللصق إن تغيّر الحقل.
+    private lateinit var clipManager: ClipManager
+    private lateinit var clipCapture: ClipCapture
+    private lateinit var clipPaster: ClipPaster
+    private var inputToken = 0
     private val session = TextProcessingSession()
 
     private var language = Language.ARABIC
@@ -75,6 +88,26 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
             { SystemClock.uptimeMillis() }
         )
         shortcuts = EditShortcuts { currentInputConnection }
+
+        clipManager = ClipManager.get(this)
+        clipManager.start()
+
+        clipCapture = ClipCapture(
+            this,
+            clipManager,
+            { passwordField },
+            { text, warning -> setStatus(text, warning) }
+        )
+        clipCapture.start()
+
+        clipPaster = ClipPaster(
+            Handler(Looper.getMainLooper()),
+            { currentInputConnection },
+            { inputToken },
+            { pairing.invalidate() },
+            { text, warning -> setStatus(text, warning) },
+            { active -> keyboardView?.setPasteActive(active) }
+        )
     }
 
     override fun onCreateInputView(): View {
@@ -123,6 +156,11 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
 
         pairing.setCodeMode(settings.codeMode)
         updatePairing(info, true)
+
+        inputToken++
+        keyboardView?.closePanel()
+        clipCapture.newSession()
+        clipCapture.checkNow()
 
         render()
         refreshToolbar()
@@ -584,6 +622,61 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
     override fun onFinishInputView(finishingInput: Boolean) {
         super.onFinishInputView(finishingInput)
         ctrlArmed = false
+        inputToken++
+    }
+
+    override fun onDestroy() {
+        clipPaster.stop()
+        clipCapture.stop()
+        super.onDestroy()
+    }
+
+    override fun onClipboardClick() {
+        val view = keyboardView ?: return
+
+        if (view.isPanelOpen()) {
+            view.closePanel()
+            return
+        }
+
+        if (passwordField) {
+            setStatus(ClipMessages.PASSWORD_BLOCKED, true)
+            return
+        }
+
+        val panel = ClipboardPanel(
+            this,
+            { view.currentTheme() },
+            clipManager,
+            object : ClipboardPanel.Callbacks {
+                override fun onBack() {
+                    view.closePanel()
+                }
+
+                override fun onPaste(id: Long) {
+                    // الرمز يُلتقط الآن عند ضغط المستخدم، قبل القراءة غير المتزامنة.
+                    val tokenAtClick = inputToken
+                    view.closePanel()
+                    pasteClip(id, tokenAtClick)
+                }
+            }
+        )
+
+        view.showPanel(panel.view)
+    }
+
+    private fun pasteClip(id: Long, tokenAtClick: Int) {
+        clipManager.run({ it.readText(id) }) { text ->
+            if (text == null) {
+                setStatus(ClipMessages.CLIP_MISSING, true)
+            } else {
+                clipPaster.paste(text, tokenAtClick)
+            }
+        }
+    }
+
+    override fun onStopPasteClick() {
+        clipPaster.stop()
     }
 
     override fun onPairsClick() {

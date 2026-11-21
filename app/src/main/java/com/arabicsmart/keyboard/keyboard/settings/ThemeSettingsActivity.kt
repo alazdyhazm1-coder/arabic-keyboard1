@@ -155,6 +155,8 @@ class ThemeSettingsActivity : Activity() {
         override fun onDirectionClick() {}
         override fun onPairsClick() {}
         override fun onCodeClick() {}
+        override fun onClipboardClick() {}
+        override fun onStopPasteClick() {}
         override fun onCursorMove(steps: Int) {}
         override fun onKeySizesChanged(sizes: KeySizes) {}
     }
@@ -402,6 +404,7 @@ class ThemeSettingsActivity : Activity() {
         ToolIds.DIRECTION -> "زر اتجاه الألعاب"
         ToolIds.PAIRS -> "زر الأقواس"
         ToolIds.CODE -> "زر وضع المبرمج"
+        ToolIds.CLIPBOARD -> "زر الحافظة"
         ToolIds.RESIZE -> "زر الحجم"
         else -> id
     }

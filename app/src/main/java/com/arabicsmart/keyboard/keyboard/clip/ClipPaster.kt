@@ -1,0 +1,122 @@
+package com.arabicsmart.keyboard.clip
+
+import android.os.Handler
+import android.view.inputmethod.InputConnection
+
+/**
+ * يلصق مقطعًا على كتل، كل كتلة في رسالة Handler منفصلة داخل beginBatchEdit/endBatchEdit
+ * فلا تتجمد اللوحة ولا يُتجاوز حد Binder. يتوقف عند تغيّر الحقل (رمز الجلسة وقت الضغط)
+ * أو رفض كتلة أو استثناء أو طلب المستخدم، ولا يعيد المحاولة، ولا يدّعي الاكتمال
+ * (انظر ClipMessages.pasteReport). لا تنتقل الاستثناءات إلى الخدمة.
+ */
+class ClipPaster(
+    private val handler: Handler,
+    private val connection: () -> InputConnection?,
+    private val token: () -> Int,
+    private val onStart: () -> Unit,
+    private val onReport: (String, Boolean) -> Unit,
+    private val onActive: (Boolean) -> Unit
+) {
+
+    private var session: PasteSession? = null
+
+    fun isPasting(): Boolean = session != null
+
+    /**
+     * [tokenAtClick] هو رمز الجلسة وقت ضغط المستخدم على المقطع (قبل قراءته في الخلفية).
+     * إن تغيّر الرمز أثناء القراءة لا يُرسل شيء.
+     */
+    fun paste(text: String, tokenAtClick: Int) {
+        if (session != null || text.isEmpty()) {
+            return
+        }
+
+        val plan = TextChunks.plan(text)
+
+        if (plan is TextChunks.ChunkPlan.ClusterTooLarge) {
+            onReport(ClipMessages.clusterTooLarge(plan.start, plan.length), true)
+            return
+        }
+
+        val chunks = (plan as TextChunks.ChunkPlan.Ready).chunks
+        val created = PasteSession.startIfCurrent(chunks, tokenAtClick, token())
+
+        if (created == null) {
+            onReport(ClipMessages.PASTE_CANCELLED_FIELD_CHANGED, true)
+            return
+        }
+
+        session = created
+        onStart()
+        onActive(true)
+
+        handler.post { step() }
+    }
+
+    fun stop() {
+        session?.stopByUser()
+    }
+
+    private fun step() {
+        val current = session ?: return
+
+        try {
+            if (current.state != PasteSession.State.RUNNING) {
+                finish(current)
+                return
+            }
+
+            val ic = connection()
+
+            if (ic == null) {
+                current.markFieldChanged()
+                finish(current)
+                return
+            }
+
+            val more = current.step(token()) { chunk -> commitChunk(ic, chunk) }
+
+            if (more) {
+                handler.post { step() }
+            } else {
+                finish(current)
+            }
+        } catch (e: Exception) {
+            // حماية أخيرة: لا ينهار شيء، ويتوقف اللصق دون إعادة محاولة.
+            current.markError()
+            finish(current)
+        }
+    }
+
+    private fun commitChunk(ic: InputConnection, chunk: String): Boolean {
+        ic.beginBatchEdit()
+
+        var accepted = false
+
+        try {
+            accepted = ic.commitText(chunk, 1)
+        } finally {
+            try {
+                ic.endBatchEdit()
+            } catch (e: Exception) {
+                // تعذر إنهاء الدفعة (غالبًا لأن الاتصال انتهى): لا نخفي الاستثناء الأصلي إن وُجد.
+            }
+        }
+
+        return accepted
+    }
+
+    private fun finish(finished: PasteSession) {
+        session = null
+
+        try {
+            onActive(false)
+            onReport(
+                ClipMessages.pasteReport(finished),
+                finished.state != PasteSession.State.COMPLETED
+            )
+        } catch (e: Exception) {
+            // لا شيء: التقرير للمستخدم فقط.
+        }
+    }
+}

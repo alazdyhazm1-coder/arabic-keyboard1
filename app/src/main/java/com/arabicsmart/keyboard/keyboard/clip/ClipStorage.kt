@@ -1,0 +1,40 @@
+package com.arabicsmart.keyboard.clip
+
+/** واجهة تخزين البيانات الوصفية (SQLite في الإنتاج، وتنفيذ في الذاكرة في الاختبارات). */
+interface ClipStorage {
+    fun count(): Int
+    fun totalBytes(): Long
+    fun all(): List<ClipMeta>
+    fun get(id: Long): ClipMeta?
+    fun findByHash(hash: String): ClipMeta?
+    fun insert(row: NewRow): Long
+    fun touch(id: Long, now: Long)
+    fun setPinned(id: Long, pinned: Boolean, pinPos: Int)
+    fun setPinPositions(positions: List<Pair<Long, Int>>)
+    fun delete(id: Long)
+    fun deleteAll()
+    fun <T> inTransaction(block: () -> T): T
+}
+
+/** واجهة ملفات نصوص المقاطع (ملف UTF-8 لكل مقطع). */
+interface ClipBodies {
+    fun newFinalName(): String
+
+    /** يكتب النص إلى ملف مؤقت ويضمن وصوله للقرص، ويعيد اسم الملف المؤقت. */
+    fun writeTemp(text: String): String
+
+    /** إعادة تسمية ذرية من المؤقت إلى الاسم النهائي. */
+    fun commitTemp(tempName: String, finalName: String)
+
+    fun deleteBody(name: String)
+    fun deleteTemp(name: String)
+    fun readText(name: String): String?
+
+    /** null عند تعذر قراءة المجلد (فلا تُنفَّذ مصالحة على بيانات ناقصة). */
+    fun listFiles(): List<ClipReconciler.FileInfo>?
+
+    /** حجم المسودات والملفات المؤقتة (خارج الحصة). */
+    fun extraBytes(): Long
+
+    fun deleteAllFiles()
+}

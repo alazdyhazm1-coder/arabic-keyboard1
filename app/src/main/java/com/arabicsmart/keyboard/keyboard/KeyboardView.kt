@@ -56,6 +56,12 @@ class KeyboardView(
         /** تبديل وضع المبرمج للتطبيق الحالي. */
         fun onCodeClick()
 
+        /** فتح لوحة الحافظة أو إغلاقها. */
+        fun onClipboardClick()
+
+        /** إيقاف لصق مجزأ جارٍ. */
+        fun onStopPasteClick()
+
         /** حركة المؤشر بالسحب على المسافة: موجب يمين، سالب يسار. */
         fun onCursorMove(steps: Int)
 
@@ -94,6 +100,9 @@ class KeyboardView(
     private val toolsChip = TextView(context)
     private val dropRow = LinearLayout(context)
     private val resizeRow = LinearLayout(context)
+    private val dropRow2 = LinearLayout(context)
+    private val stopPasteChip = TextView(context)
+    private var panelView: View? = null
     private var dragging = false
     private var dragStartY = 0f
     private var dragStartHeight = 0
@@ -161,6 +170,9 @@ class KeyboardView(
         attachToolTo(ToolIds.STRATEGY, strategyChip, toolbarRow) { listener.onStrategyClick() }
         attachToolTo(ToolIds.SEND, sendChip, toolbarRow) { listener.onSendToggleClick() }
         attachToolTo(ToolIds.TOOLS, toolsChip, toolbarRow) { toggleDropRow() }
+        attachToolTo(ToolIds.STOP_PASTE, stopPasteChip, toolbarRow) { listener.onStopPasteClick() }
+        stopPasteChip.text = "إيقاف اللصق"
+        stopPasteChip.visibility = View.GONE
 
         addView(
             toolbarRow,
@@ -197,6 +209,14 @@ class KeyboardView(
         resizeRow.orientation = LinearLayout.HORIZONTAL
         resizeRow.layoutDirection = View.LAYOUT_DIRECTION_LTR
         resizeRow.visibility = View.GONE
+
+        dropRow2.orientation = LinearLayout.HORIZONTAL
+        dropRow2.layoutDirection = View.LAYOUT_DIRECTION_LTR
+        dropRow2.visibility = View.GONE
+
+        addToolLabel(ToolIds.CLIPBOARD, "الحافظة", dropRow2) {
+            listener.onClipboardClick()
+        }
 
         addToolLabel(ToolIds.DIRECTION, "اتجاه الألعاب", dropRow) {
             listener.onDirectionClick()
@@ -235,6 +255,13 @@ class KeyboardView(
             )
         )
         addView(
+            dropRow2,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        )
+        addView(
             resizeRow,
             LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
@@ -254,9 +281,49 @@ class KeyboardView(
         attachToolTo(id, view, parent, onClick)
     }
 
+    /** يستبدل منطقة المفاتيح بلوحة (الحافظة) بارتفاع أربعة صفوف على الأقل. */
+    fun showPanel(panel: View) {
+        closePanel()
+        stopRepeat()
+        cancelPopupTask()
+        dismissPopup()
+
+        keysContainer.visibility = View.GONE
+
+        val height = maxOf(dp(220), dp(sizes.keyHeightDp + 6) * 4)
+
+        addView(
+            panel,
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, height)
+        )
+
+        panelView = panel
+        setToolButtonState(ToolIds.CLIPBOARD, true, true)
+    }
+
+    fun closePanel() {
+        panelView?.let {
+            removeView(it)
+        }
+
+        panelView = null
+        keysContainer.visibility = View.VISIBLE
+        setToolButtonState(ToolIds.CLIPBOARD, true, false)
+    }
+
+    fun isPanelOpen(): Boolean = panelView != null
+
+    fun currentTheme(): KeyboardTheme = theme
+
+    /** يُظهر زر «إيقاف اللصق» في الشريط العلوي أثناء لصق مجزأ. */
+    fun setPasteActive(active: Boolean) {
+        stopPasteChip.visibility = if (active) View.VISIBLE else View.GONE
+    }
+
     private fun toggleDropRow() {
         val open = dropRow.visibility != View.VISIBLE
         dropRow.visibility = if (open) View.VISIBLE else View.GONE
+        dropRow2.visibility = if (open) View.VISIBLE else View.GONE
 
         if (!open) {
             resizeRow.visibility = View.GONE

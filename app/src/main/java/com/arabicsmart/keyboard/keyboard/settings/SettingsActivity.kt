@@ -1,6 +1,7 @@
 package com.arabicsmart.keyboard.settings
 
 import android.app.Activity
+import android.app.AlertDialog
 import android.content.Context
 import android.content.Intent
 import android.os.Bundle
@@ -11,6 +12,10 @@ import android.widget.Button
 import android.widget.CheckBox
 import android.widget.LinearLayout
 import android.widget.TextView
+import android.widget.Toast
+import com.arabicsmart.keyboard.clip.ClipManager
+import com.arabicsmart.keyboard.clip.ClipMessages
+import com.arabicsmart.keyboard.clip.ClipPaths
 import com.arabicsmart.keyboard.ime.KeyboardPrefs
 
 class SettingsActivity : Activity() {
@@ -73,6 +78,70 @@ class SettingsActivity : Activity() {
             startActivity(Intent(this, ThemeSettingsActivity::class.java))
         }
         root.addView(themeEntry)
+
+        // ---- الحافظة ----
+        val clipManager = ClipManager.get(this)
+        clipManager.start()
+
+        val clipHeader = TextView(this)
+        clipHeader.text = "الحافظة"
+        clipHeader.textSize = 16f
+        clipHeader.setPadding(0, 32, 0, 8)
+        root.addView(clipHeader)
+
+        val clipCapture = CheckBox(this)
+        clipCapture.text = "حفظ مقاطع الحافظة (معطّل افتراضيًا)"
+        clipCapture.isChecked = clipManager.settings.enabled
+        clipCapture.setOnCheckedChangeListener { button, checked ->
+            if (checked && !clipManager.settings.enabled) {
+                // لا يُفعَّل الالتقاط قبل الموافقة على نص الإفصاح.
+                button.isChecked = false
+
+                AlertDialog.Builder(this)
+                    .setTitle("تفعيل حفظ المقاطع؟")
+                    .setMessage(ClipMessages.DISCLOSURE)
+                    .setPositiveButton("تفعيل") { _, _ ->
+                        clipManager.settings.enabled = true
+                        clipManager.settings.paused = false
+                        button.isChecked = true
+                    }
+                    .setNegativeButton("إلغاء", null)
+                    .show()
+            } else if (!checked) {
+                clipManager.settings.enabled = false
+                clipManager.settings.paused = false
+            }
+        }
+        root.addView(clipCapture)
+
+        val clipDiagnostics = TextView(this)
+        clipDiagnostics.textSize = 11f
+
+        val clearClip = Button(this)
+        clearClip.text = "مسح كل محتوى الحافظة"
+        clearClip.setOnClickListener {
+            AlertDialog.Builder(this)
+                .setTitle("مسح كل محتوى الحافظة؟")
+                .setMessage(
+                    "تُحذف كل المقاطع (بما فيها المثبتة) والمسودات والملفات المؤقتة، " +
+                        "ولا يمكن التراجع."
+                )
+                .setPositiveButton("مسح") { _, _ ->
+                    clipManager.run({ it.clearAll() }) {
+                        Toast.makeText(this, "تم مسح محتوى الحافظة.", Toast.LENGTH_SHORT).show()
+                        clipDiagnostics.text = ClipPaths.diagnostics(this)
+                    }
+                }
+                .setNegativeButton("إلغاء", null)
+                .show()
+        }
+        root.addView(clearClip)
+
+        // تقرير مسارات فقط (بلا محتوى) لتأكيد أن القاعدة داخل مجلد no_backup.
+        root.addView(clipDiagnostics)
+        clipManager.run({ it.snapshot() }) {
+            clipDiagnostics.text = ClipPaths.diagnostics(this)
+        }
 
         setContentView(root)
     }

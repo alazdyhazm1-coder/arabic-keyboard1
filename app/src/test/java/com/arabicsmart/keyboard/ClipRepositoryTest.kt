@@ -1,0 +1,355 @@
+package com.arabicsmart.keyboard
+
+import com.arabicsmart.keyboard.clip.ClipBodies
+import com.arabicsmart.keyboard.clip.ClipLimits
+import com.arabicsmart.keyboard.clip.ClipMeta
+import com.arabicsmart.keyboard.clip.ClipReconciler
+import com.arabicsmart.keyboard.clip.ClipRepository
+import com.arabicsmart.keyboard.clip.ClipStorage
+import com.arabicsmart.keyboard.clip.NewRow
+import com.arabicsmart.keyboard.clip.SaveResult
+import java.io.IOException
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+private class FakeStorage(private val events: MutableList<String>) : ClipStorage {
+    val rows = ArrayList<ClipMeta>()
+    val hashes = HashMap<Long, String>()
+    var nextId = 1L
+    var failInsert = false
+
+    override fun count(): Int = rows.size
+    override fun totalBytes(): Long = rows.sumOf { it.byteCount }
+    override fun all(): List<ClipMeta> = rows.toList()
+    override fun get(id: Long): ClipMeta? = rows.firstOrNull { it.id == id }
+
+    override fun findByHash(hash: String): ClipMeta? {
+        val id = hashes.entries.firstOrNull { it.value == hash }?.key ?: return null
+        return get(id)
+    }
+
+    override fun insert(row: NewRow): Long {
+        events.add("insert")
+
+        if (failInsert) {
+            throw IllegalStateException("insert failed")
+        }
+
+        val id = nextId++
+
+        rows.add(
+            ClipMeta(
+                id, row.createdAt, row.updatedAt, false, 0, row.lineCount,
+                row.charCount, row.byteCount, row.preview, row.bodyFile
+            )
+        )
+        hashes[id] = row.hash
+
+        return id
+    }
+
+    private fun replace(id: Long, change: (ClipMeta) -> ClipMeta) {
+        val i = rows.indexOfFirst { it.id == id }
+        if (i >= 0) rows[i] = change(rows[i])
+    }
+
+    override fun touch(id: Long, now: Long) = replace(id) { it.copy(updatedAt = now) }
+
+    override fun setPinned(id: Long, pinned: Boolean, pinPos: Int) =
+        replace(id) { it.copy(pinned = pinned, pinPos = pinPos) }
+
+    override fun setPinPositions(positions: List<Pair<Long, Int>>) {
+        for ((id, pos) in positions) replace(id) { it.copy(pinPos = pos) }
+    }
+
+    override fun delete(id: Long) {
+        rows.removeAll { it.id == id }
+        hashes.remove(id)
+    }
+
+    override fun deleteAll() {
+        rows.clear()
+        hashes.clear()
+    }
+
+    override fun <T> inTransaction(block: () -> T): T = block()
+}
+
+private class FakeBodies(private val events: MutableList<String>) : ClipBodies {
+    val bodies = LinkedHashMap<String, String>()
+    val temps = LinkedHashMap<String, String>()
+    var counter = 0
+    var failWrite = false
+    var failCommit = false
+    var listNull = false
+    var extra = 0L
+
+    override fun newFinalName(): String = "c${counter++}.txt"
+
+    override fun writeTemp(text: String): String {
+        events.add("writeTemp")
+
+        if (failWrite) {
+            throw IOException("write failed")
+        }
+
+        val name = "t${counter++}.tmp"
+        temps[name] = text
+
+        return name
+    }
+
+    override fun commitTemp(tempName: String, finalName: String) {
+        events.add("commit")
+
+        if (failCommit) {
+            throw IOException("rename failed")
+        }
+
+        bodies[finalName] = temps.remove(tempName)!!
+    }
+
+    override fun deleteBody(name: String) {
+        bodies.remove(name)
+    }
+
+    override fun deleteTemp(name: String) {
+        temps.remove(name)
+    }
+
+    override fun readText(name: String): String? = bodies[name]
+
+    override fun listFiles(): List<ClipReconciler.FileInfo>? {
+        if (listNull) return null
+
+        return bodies.keys.map { ClipReconciler.FileInfo(it, 0L, false) } +
+            temps.keys.map { ClipReconciler.FileInfo(it, 0L, true) }
+    }
+
+    override fun extraBytes(): Long = extra
+
+    override fun deleteAllFiles() {
+        bodies.clear()
+        temps.clear()
+    }
+}
+
+class ClipRepositoryTest {
+
+    private val events = ArrayList<String>()
+    private val storage = FakeStorage(events)
+    private val bodies = FakeBodies(events)
+    private var now = 1_000_000L
+
+    private val repo = ClipRepository(
+        storage,
+        bodies,
+        { text -> "h:" + text },
+        { now }
+    )
+
+    @Test
+    fun savingStoresTextMetadataAndFile() {
+        val result = repo.save("hello\nworld")
+
+        assertTrue(result is SaveResult.Saved)
+
+        val id = (result as SaveResult.Saved).id
+        val meta = storage.get(id)!!
+
+        assertEquals(2, meta.lineCount)
+        assertEquals(11, meta.charCount)
+        assertEquals(11L, meta.byteCount)
+        assertEquals("hello world", meta.preview)
+        assertEquals("hello\nworld", repo.readText(id))
+    }
+
+    @Test
+    fun saveOrderIsTempThenRenameThenRecord() {
+        repo.save("x")
+
+        assertEquals(listOf("writeTemp", "commit", "insert"), events)
+    }
+
+    @Test
+    fun failureBeforeRenameLeavesNothingBehind() {
+        bodies.failWrite = true
+
+        assertTrue(repo.save("x") is SaveResult.Failed)
+        assertEquals(0, storage.rows.size)
+        assertTrue(bodies.bodies.isEmpty() && bodies.temps.isEmpty())
+    }
+
+    @Test
+    fun failedRenameDeletesTheTempFileAndAddsNoRecord() {
+        bodies.failCommit = true
+
+        assertTrue(repo.save("x") is SaveResult.Failed)
+        assertEquals(0, storage.rows.size)
+        assertTrue(bodies.temps.isEmpty())
+        assertTrue(bodies.bodies.isEmpty())
+    }
+
+    @Test
+    fun failedTransactionDeletesTheFinalFile() {
+        storage.failInsert = true
+
+        assertTrue(repo.save("x") is SaveResult.Failed)
+        assertEquals(0, storage.rows.size)
+        assertTrue(bodies.bodies.isEmpty())
+        assertTrue(bodies.temps.isEmpty())
+    }
+
+    @Test
+    fun duplicateRaisesUnpinnedClipWithoutAddingAnother() {
+        val first = repo.save("same") as SaveResult.Saved
+        repo.save("other")
+        now += 5_000
+
+        val again = repo.save("same")
+
+        assertTrue(again is SaveResult.Duplicate)
+        assertEquals(2, storage.rows.size)
+        assertEquals(now, storage.get(first.id)!!.updatedAt)
+    }
+
+    @Test
+    fun duplicateOfPinnedClipKeepsItsPlace() {
+        val first = repo.save("same") as SaveResult.Saved
+        repo.setPinned(first.id, true)
+        val before = storage.get(first.id)!!.updatedAt
+        now += 5_000
+
+        repo.save("same")
+
+        assertEquals(before, storage.get(first.id)!!.updatedAt)
+    }
+
+    @Test
+    fun overLineLimitIsRejectedWithoutTouchingAnything() {
+        val result = repo.save("\n".repeat(10_000))
+
+        assertEquals(SaveResult.Rejected(ClipLimits.Violation.TOO_MANY_LINES), result)
+        assertTrue(events.isEmpty())
+    }
+
+    @Test
+    fun the301stClipIsRejectedAndNothingIsDeleted() {
+        val ids = (1..300).map { (repo.save("clip $it") as SaveResult.Saved).id }
+
+        val result = repo.save("one more")
+
+        assertEquals(SaveResult.Rejected(ClipLimits.Violation.TOO_MANY_CLIPS), result)
+        assertEquals(300, storage.rows.size)
+        assertEquals(ids, storage.rows.map { it.id })
+        assertEquals(300, bodies.bodies.size)
+    }
+
+    @Test
+    fun storageCapRejectsWithoutDeleting() {
+        storage.insert(
+            NewRow(0, 0, 1, 1, ClipLimits.MAX_TOTAL_BYTES - 5, "big", "p", "big.txt")
+        )
+        bodies.bodies["big.txt"] = "x"
+
+        val result = repo.save("123456")
+
+        assertEquals(SaveResult.Rejected(ClipLimits.Violation.STORAGE_FULL), result)
+        assertEquals(1, storage.rows.size)
+        assertTrue(repo.save("12345") is SaveResult.Saved)
+    }
+
+    @Test
+    fun snapshotKeepsQuotaSpaceAndExtraSpaceApart() {
+        repo.save("abc")
+        bodies.extra = 1234L
+
+        val snap = repo.snapshot()
+
+        assertEquals(3L, snap.usedBytes)
+        assertEquals(1234L, snap.extraBytes)
+    }
+
+    @Test
+    fun pinningAndMovingPinnedClips() {
+        val a = (repo.save("a") as SaveResult.Saved).id
+        val b = (repo.save("b") as SaveResult.Saved).id
+        val c = (repo.save("c") as SaveResult.Saved).id
+
+        repo.setPinned(a, true)
+        repo.setPinned(b, true)
+
+        assertEquals(listOf(a, b, c), repo.snapshot().items.map { it.id })
+
+        assertTrue(repo.movePinned(b, true))
+        assertEquals(listOf(b, a, c), repo.snapshot().items.map { it.id })
+
+        assertFalse(repo.movePinned(b, true))
+        assertFalse(repo.movePinned(c, true))
+
+        repo.setPinned(a, false)
+        assertEquals(1, repo.snapshot().pinnedCount)
+    }
+
+    @Test
+    fun deleteRemovesRecordAndFile() {
+        val id = (repo.save("gone") as SaveResult.Saved).id
+
+        repo.delete(id)
+
+        assertNull(storage.get(id))
+        assertTrue(bodies.bodies.isEmpty())
+    }
+
+    @Test
+    fun deleteUnpinnedKeepsPinnedClips() {
+        val a = (repo.save("a") as SaveResult.Saved).id
+        repo.save("b")
+        repo.save("c")
+        repo.setPinned(a, true)
+
+        assertEquals(2, repo.deleteUnpinned())
+        assertEquals(listOf(a), storage.rows.map { it.id })
+        assertEquals(1, bodies.bodies.size)
+    }
+
+    @Test
+    fun clearAllRemovesEverythingIncludingPinned() {
+        val a = (repo.save("a") as SaveResult.Saved).id
+        repo.setPinned(a, true)
+
+        repo.clearAll()
+
+        assertTrue(storage.rows.isEmpty())
+        assertTrue(bodies.bodies.isEmpty())
+    }
+
+    @Test
+    fun reconcileRemovesOrphansOnBothSides() {
+        val kept = (repo.save("kept") as SaveResult.Saved).id
+
+        storage.insert(NewRow(0, 0, 1, 1, 1, "h-missing", "p", "missing.txt"))
+        bodies.bodies["orphan.txt"] = "x"
+        bodies.temps["stale.tmp"] = "y"
+
+        repo.reconcile()
+
+        assertEquals(listOf(kept), storage.rows.map { it.id })
+        assertFalse(bodies.bodies.containsKey("orphan.txt"))
+        assertTrue(bodies.temps.isEmpty())
+    }
+
+    @Test
+    fun reconcileDoesNothingWhenTheFolderCannotBeListed() {
+        repo.save("kept")
+        storage.insert(NewRow(0, 0, 1, 1, 1, "h-missing", "p", "missing.txt"))
+        bodies.listNull = true
+
+        repo.reconcile()
+
+        assertEquals(2, storage.rows.size)
+    }
+}
