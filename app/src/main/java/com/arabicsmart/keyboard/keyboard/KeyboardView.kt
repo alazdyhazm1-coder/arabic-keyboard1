@@ -288,9 +288,15 @@ class KeyboardView(
         cancelPopupTask()
         dismissPopup()
 
-        keysContainer.visibility = View.GONE
+        // يُقرأ الارتفاع الفعلي قبل إخفاء منطقة المفاتيح، فتحل اللوحة محلها دون تغيير الارتفاع الكلي.
+        val height = PanelHeight.compute(
+            keysContainer.height,
+            currentLayout?.rows?.size ?: 4,
+            dp(sizes.keyHeightDp),
+            dp(6)
+        )
 
-        val height = maxOf(dp(220), dp(sizes.keyHeightDp + 6) * 4)
+        keysContainer.visibility = View.GONE
 
         addView(
             panel,

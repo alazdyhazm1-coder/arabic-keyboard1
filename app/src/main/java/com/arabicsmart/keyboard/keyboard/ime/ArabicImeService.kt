@@ -62,6 +62,9 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
     private var currentPackage: String? = null
     private var currentFieldKey: String? = null
     private var passwordField = false
+
+    // حالة جلسة الإدخال لبوابة الالتقاط: تبدأ في onStartInput وتنتهي في onFinishInput.
+    private val captureSession = com.arabicsmart.keyboard.clip.CaptureSession()
     private var settings = AppSettings(0, Strategy.NATIVE_UNICODE, false)
 
     private var statusText: String? = null
@@ -95,7 +98,7 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
         clipCapture = ClipCapture(
             this,
             clipManager,
-            { passwordField },
+            { captureSession.action() },
             { text, warning -> setStatus(text, warning) }
         )
         clipCapture.start()
@@ -120,6 +123,22 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
         refreshToolbar()
 
         return view
+    }
+
+    override fun onStartInput(attribute: EditorInfo?, restarting: Boolean) {
+        super.onStartInput(attribute, restarting)
+
+        // تُحدَّث الحالة في بداية الجلسة، قبل أي محاولة التقاط.
+        captureSession.start(attribute?.inputType)
+        passwordField = isPasswordField(attribute)
+    }
+
+    override fun onFinishInput() {
+        // انتهت الجلسة: لا يستخدم مستمع الحافظة سياقًا قديمًا، ويتوقف أي لصق جارٍ.
+        captureSession.finish()
+        inputToken++
+
+        super.onFinishInput()
     }
 
     override fun onStartInputView(info: EditorInfo?, restarting: Boolean) {
@@ -935,20 +954,7 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
     private fun isPasswordField(info: EditorInfo?): Boolean {
         if (info == null) return false
 
-        val cls = info.inputType and InputType.TYPE_MASK_CLASS
-        val variation = info.inputType and InputType.TYPE_MASK_VARIATION
-
-        return when (cls) {
-            InputType.TYPE_CLASS_TEXT ->
-                variation == InputType.TYPE_TEXT_VARIATION_PASSWORD ||
-                    variation == InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD ||
-                    variation == InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD
-
-            InputType.TYPE_CLASS_NUMBER ->
-                variation == InputType.TYPE_NUMBER_VARIATION_PASSWORD
-
-            else -> false
-        }
+        return com.arabicsmart.keyboard.clip.CaptureGate.isPasswordInputType(info.inputType)
     }
 
     private companion object {

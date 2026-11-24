@@ -28,6 +28,13 @@ class PasteSession(
     var sent: Int = 0
         private set
 
+    /**
+     * عند STOPPED_ERROR: هل نتيجة الكتلة التالية غير مؤكدة (قد تكون أُدرجت أو لم تُدرج)؟
+     * false تعني أن الخطأ وقع قبل أي محاولة إدراج لها.
+     */
+    var uncertainChunk: Boolean = false
+        private set
+
     val total: Int get() = chunks.size
 
     /** ينفذ كتلة واحدة. يعيد true إن بقي ما يُرسل. أي استثناء من [commit] يوقف الجلسة. */
@@ -48,8 +55,14 @@ class PasteSession(
 
         val accepted = try {
             commit(chunks[sent])
-        } catch (e: Exception) {
+        } catch (e: ChunkNotSentException) {
             state = State.STOPPED_ERROR
+            uncertainChunk = false
+            return false
+        } catch (e: Exception) {
+            // أي استثناء آخر من المنفِّذ: لا نعرف إن أُدرجت الكتلة، فنعدّها غير مؤكدة.
+            state = State.STOPPED_ERROR
+            uncertainChunk = true
             return false
         }
 

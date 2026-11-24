@@ -1,5 +1,7 @@
 package com.arabicsmart.keyboard
 
+import com.arabicsmart.keyboard.clip.ChunkNotSentException
+import com.arabicsmart.keyboard.clip.ChunkUncertainException
 import com.arabicsmart.keyboard.clip.ClipLimits
 import com.arabicsmart.keyboard.clip.ClipMessages
 import com.arabicsmart.keyboard.clip.PasteSession
@@ -123,5 +125,30 @@ class ClipMessagesTest {
     @Test
     fun cancelledPasteMessageSaysNothingWasPasted() {
         assertTrue(ClipMessages.PASTE_CANCELLED_FIELD_CHANGED.contains("لم يُلصق شيء"))
+    }
+
+    @Test
+    fun uncertainErrorSaysTheNextChunkIsUnconfirmed() {
+        val s = session()
+        s.step(1) { true }
+        s.step(1) { throw ChunkUncertainException(null) }
+
+        val report = ClipMessages.pasteReport(s)
+
+        assertTrue(report, report.contains("غير مؤكدة"))
+        assertTrue(report, report.contains("1 كتلة من 3"))
+        assertFalse(report, report.contains("كل الكتل"))
+    }
+
+    @Test
+    fun notSentErrorSaysItStoppedBeforeTheNextChunk() {
+        val s = session()
+        s.step(1) { true }
+        s.step(1) { throw ChunkNotSentException(null) }
+
+        val report = ClipMessages.pasteReport(s)
+
+        assertTrue(report, report.contains("قبل إرسال الكتلة التالية"))
+        assertFalse(report, report.contains("غير مؤكدة"))
     }
 }

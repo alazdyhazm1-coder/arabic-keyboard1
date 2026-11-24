@@ -74,7 +74,7 @@ class ClipPaster(
                 return
             }
 
-            val more = current.step(token()) { chunk -> commitChunk(ic, chunk) }
+            val more = current.step(token()) { chunk -> ChunkCommitter.commit(ic, chunk) }
 
             if (more) {
                 handler.post { step() }
@@ -86,24 +86,6 @@ class ClipPaster(
             current.markError()
             finish(current)
         }
-    }
-
-    private fun commitChunk(ic: InputConnection, chunk: String): Boolean {
-        ic.beginBatchEdit()
-
-        var accepted = false
-
-        try {
-            accepted = ic.commitText(chunk, 1)
-        } finally {
-            try {
-                ic.endBatchEdit()
-            } catch (e: Exception) {
-                // تعذر إنهاء الدفعة (غالبًا لأن الاتصال انتهى): لا نخفي الاستثناء الأصلي إن وُجد.
-            }
-        }
-
-        return accepted
     }
 
     private fun finish(finished: PasteSession) {

@@ -110,10 +110,81 @@ class UnicodeTextTest {
         assertEquals(2, UnicodeText.nextBoundaryAfter(text, 0))
     }
 
+    // استُبدل اختبار «ضغط المسافات» القديم: المتطلب تغيّر صراحة، فالمعاينة لا تضغط المسافات
+    // ولا الأسطر (مهمة في الأكواد)، وتُختبر الآن بقاؤها كما هي.
     @Test
-    fun previewCollapsesWhitespace() {
-        assertEquals("a b", UnicodeText.preview("  a \n\n b  "))
+    fun previewKeepsInnerSpacesTabsAndNewlines() {
+        val text = "a    b\tc\n\nd"
+
+        assertEquals(text, UnicodeText.preview(text))
         assertEquals("short", UnicodeText.preview("short"))
+    }
+
+    @Test
+    fun previewKeepsIndentationAndBlankLinesOfCode() {
+        val code = "def f(x):\n    if x:\n\n        return 1\n    return 0\n"
+
+        assertEquals(code, UnicodeText.preview(code))
+    }
+
+    @Test
+    fun previewKeepsShortLeadingWhitespace() {
+        assertEquals("   x", UnicodeText.preview("   x"))
+        assertEquals(" ".repeat(100) + "x", UnicodeText.preview(" ".repeat(100) + "x"))
+    }
+
+    @Test
+    fun hugeLeadingBlankLinesAreSkippedWithAMarker() {
+        val text = " ".repeat(5_000) + "\n".repeat(50) + "def f():\n    pass"
+
+        assertEquals("\u2026def f():\n    pass", UnicodeText.preview(text))
+    }
+
+    @Test
+    fun hugeLeadingSpacesOnTheContentLineKeepOnlyTheLastHundred() {
+        assertEquals(
+            "\u2026" + " ".repeat(100) + "x = 1",
+            UnicodeText.preview(" ".repeat(500) + "x = 1")
+        )
+    }
+
+    @Test
+    fun previewIsNotEmptyWhenContentFollowsAHugePrefix() {
+        assertEquals("\u2026content", UnicodeText.preview("\n".repeat(10_000) + "content"))
+    }
+
+    @Test
+    fun previewNormalisesCrlfAndCrToLfOnly() {
+        assertEquals("a\nb\nc", UnicodeText.preview("a\r\nb\rc"))
+    }
+
+    @Test
+    fun previewCutRespectsWhitespaceAndClusters() {
+        val text = " ".repeat(10) + "a".repeat(190) + family
+
+        assertEquals(" ".repeat(10) + "a".repeat(190) + "\u2026", UnicodeText.preview(text))
+    }
+
+    @Test
+    fun previewOfOnlyWhitespaceIsEmpty() {
+        assertEquals("", UnicodeText.preview("   \n\t "))
+    }
+
+    @Test
+    fun previewNeverSplitsASurrogatePairWhenSkippingOrCutting() {
+        val emoji = "\uD83D\uDE00"
+        val p = UnicodeText.preview(" ".repeat(300) + emoji.repeat(300))
+
+        assertTrue(p.startsWith("\u2026"))
+        assertTrue(p.endsWith("\u2026"))
+
+        val body = p.substring(1, p.length - 1)
+        val emojiPart = body.trimStart(' ')
+
+        // البادئة المتبقية 100 فراغ فقط، والباقي أزواج بدائل كاملة لا يُشطر أي منها.
+        assertEquals(100, body.length - emojiPart.length)
+        assertEquals(0, emojiPart.length % 2)
+        assertTrue(emojiPart.chunked(2).all { it == emoji })
     }
 
     @Test
@@ -135,5 +206,39 @@ class UnicodeTextTest {
         val p = UnicodeText.preview("a".repeat(199) + baaWithFatha)
 
         assertEquals("a".repeat(199) + "\u2026", p)
+    }
+
+    private val ri = "\uD83C\uDDE6"
+
+    @Test
+    fun regionalIndicatorParityIsExactBeyond256() {
+        val run = ri.repeat(301)
+
+        for (k in listOf(1, 2, 127, 128, 255, 256, 257, 258, 299, 300)) {
+            assertEquals("k=$k", k % 2 == 0, UnicodeText.isBoundary(run, 2 * k))
+        }
+    }
+
+    @Test
+    fun parityIsRelativeToTheStartOfEachRun() {
+        val text = "x" + ri.repeat(5) + "y" + ri.repeat(4)
+
+        assertFalse(UnicodeText.isBoundary(text, 1 + 2 * 1))
+        assertTrue(UnicodeText.isBoundary(text, 1 + 2 * 2))
+        assertFalse(UnicodeText.isBoundary(text, 1 + 2 * 3))
+        assertTrue(UnicodeText.isBoundary(text, 1 + 2 * 4))
+        assertTrue(UnicodeText.isBoundary(text, 1 + 2 * 5))
+
+        assertFalse(UnicodeText.isBoundary(text, 12 + 2 * 1))
+        assertTrue(UnicodeText.isBoundary(text, 12 + 2 * 2))
+        assertFalse(UnicodeText.isBoundary(text, 12 + 2 * 3))
+    }
+
+    @Test
+    fun veryLongRunKeepsExactParity() {
+        val run = ri.repeat(100_001)
+
+        assertFalse(UnicodeText.isBoundary(run, 2 * 99_999))
+        assertTrue(UnicodeText.isBoundary(run, 2 * 100_000))
     }
 }

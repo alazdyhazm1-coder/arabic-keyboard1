@@ -11,7 +11,7 @@ import android.content.Context
 class ClipCapture(
     context: Context,
     private val manager: ClipManager,
-    private val passwordProvider: () -> Boolean,
+    private val gate: () -> CaptureGate.Action,
     private val onStatus: (String, Boolean) -> Unit
 ) {
 
@@ -41,8 +41,21 @@ class ClipCapture(
     fun checkNow() {
         val settings = manager.settings
 
-        if (!settings.enabled || settings.paused || passwordProvider()) {
+        if (!settings.enabled || settings.paused) {
             return
+        }
+
+        // البوابة تُحسب من جلسة الإدخال الحالية: بلا جلسة صالحة أو بحقل غير معروف لا نقرأ شيئًا،
+        // وفي حقل حساس لا نقرأ المحتوى ونتجاهل هذا المقطع نهائيًا.
+        when (gate()) {
+            CaptureGate.Action.DEFER -> return
+
+            CaptureGate.Action.SKIP -> {
+                markSkipped()
+                return
+            }
+
+            CaptureGate.Action.CAPTURE -> Unit
         }
 
         val clip: ClipData = try {
@@ -103,6 +116,19 @@ class ClipCapture(
             ClipMessages.captureStatus(result, shownViolations)?.let {
                 onStatus(it, true)
             }
+        }
+    }
+
+    /** يسجّل طابع المقطع الحالي كمتجاهَل دون قراءة محتواه (الوصف فقط). */
+    private fun markSkipped() {
+        val timestamp = try {
+            clipboard.primaryClipDescription?.timestamp ?: 0L
+        } catch (e: Exception) {
+            0L
+        }
+
+        if (timestamp != 0L) {
+            manager.settings.lastClipTimestamp = timestamp
         }
     }
 

@@ -131,4 +131,41 @@ class TextChunksTest {
 
         assertEquals(listOf(20_000, 20_001), chunks.map { it.length })
     }
+
+    private val ri = "\uD83C\uDDE6"
+
+    @Test
+    fun chunksNeverSplitAFlagEvenInVeryLongRuns() {
+        val text = "\uD83C\uDDF8\uD83C\uDDE6".repeat(20_000)
+        val chunks = split(text)
+        var offset = 0
+
+        for (chunk in chunks) {
+            offset += chunk.length
+            assertEquals("offset $offset", 0, offset % 4)
+        }
+
+        assertEquals(text, chunks.joinToString(""))
+    }
+
+    @Test
+    fun oddRunAfterALetterKeepsParityRelativeToTheRun() {
+        val text = "a" + ri.repeat(70_001)
+        val chunks = split(text)
+        var offset = 0
+
+        for (chunk in chunks.dropLast(1)) {
+            offset += chunk.length
+            assertEquals("offset $offset", 0, (offset - 1) % 4)
+        }
+
+        assertEquals(text, chunks.joinToString(""))
+    }
+
+    @Test
+    fun whitespaceHeavyTextRoundTripsExactlyThroughChunks() {
+        val text = "    def f():\n\n        return 1\r\n\t\t  \n".repeat(5_000)
+
+        assertEquals(text, split(text).joinToString(""))
+    }
 }

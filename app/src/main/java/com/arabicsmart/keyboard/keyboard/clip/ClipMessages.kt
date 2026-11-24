@@ -84,7 +84,14 @@ object ClipMessages {
             "توقف اللصق لأن التطبيق رفض كتلة: أُرسلت ${session.sent} كتلة من ${session.total}."
 
         PasteSession.State.STOPPED_ERROR ->
-            "توقف اللصق بسبب خطأ: أُرسلت ${session.sent} كتلة من ${session.total}."
+            if (session.uncertainChunk) {
+                "توقف اللصق بسبب خطأ: أُرسلت ${session.sent} كتلة من ${session.total} " +
+                    "بتأكيد النظام، والكتلة التالية غير مؤكدة (قد تكون أُدرجت أو لم تُدرج)؛ " +
+                    "راجع النص قبل المتابعة."
+            } else {
+                "توقف اللصق بسبب خطأ قبل إرسال الكتلة التالية: " +
+                    "أُرسلت ${session.sent} كتلة من ${session.total}."
+            }
 
         PasteSession.State.STOPPED_BY_USER ->
             "أوقفتَ اللصق: أُرسلت ${session.sent} كتلة من ${session.total}."

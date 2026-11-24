@@ -8,6 +8,7 @@ import com.arabicsmart.keyboard.clip.ClipRepository
 import com.arabicsmart.keyboard.clip.ClipStorage
 import com.arabicsmart.keyboard.clip.NewRow
 import com.arabicsmart.keyboard.clip.SaveResult
+import com.arabicsmart.keyboard.clip.TextChunks
 import java.io.IOException
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -163,7 +164,8 @@ class ClipRepositoryTest {
         assertEquals(2, meta.lineCount)
         assertEquals(11, meta.charCount)
         assertEquals(11L, meta.byteCount)
-        assertEquals("hello world", meta.preview)
+        // المعاينة لا تضغط الأسطر بعد الآن (المتطلب تغيّر صراحة في R3).
+        assertEquals("hello\nworld", meta.preview)
         assertEquals("hello\nworld", repo.readText(id))
     }
 
@@ -351,5 +353,27 @@ class ClipRepositoryTest {
         repo.reconcile()
 
         assertEquals(2, storage.rows.size)
+    }
+
+    @Test
+    fun storedAndPastedTextKeepsEveryWhitespaceExactly() {
+        val text = "   \n\n    def f():\n        return 1\r\n\t\t  \n"
+        val id = (repo.save(text) as SaveResult.Saved).id
+
+        assertEquals(text, repo.readText(id))
+
+        val plan = TextChunks.plan(repo.readText(id)!!)
+
+        assertTrue(plan is TextChunks.ChunkPlan.Ready)
+        assertEquals(text, (plan as TextChunks.ChunkPlan.Ready).chunks.joinToString(""))
+    }
+
+    @Test
+    fun previewOfAHugeBlankPrefixIsMarkedAndTheTextIsUntouched() {
+        val text = "\n".repeat(2_000) + "x = 1\n    y = 2"
+        val id = (repo.save(text) as SaveResult.Saved).id
+
+        assertEquals("\u2026x = 1\n    y = 2", storage.get(id)!!.preview)
+        assertEquals(text, repo.readText(id))
     }
 }

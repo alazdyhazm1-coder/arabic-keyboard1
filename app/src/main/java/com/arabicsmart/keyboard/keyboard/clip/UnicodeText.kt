@@ -121,10 +121,13 @@ object UnicodeText {
     }
 
     private fun regionalIndicatorsBefore(text: CharSequence, index: Int): Int {
+        // عدّ كامل للرموز الإقليمية المتتالية قبل الموضع بلا سقف: الفردية والزوجية هما
+        // ما يحدد صحة الحد. التكلفة متناسبة مع طول السلسلة المتصلة، ولا تُستدعى إلا عند
+        // موضع بين رمزين إقليميين (المواضع داخل أزواج البدائل تُرفض قبل العدّ).
         var count = 0
         var i = index
 
-        while (i > 0 && count < MAX_SCAN * 4) {
+        while (i > 0) {
             val cp = Character.codePointBefore(text, i)
 
             if (!isRegionalIndicator(cp)) {
@@ -246,49 +249,65 @@ object UnicodeText {
     // المعاينة
     // ------------------------------------------------------------------
 
-    private fun collapseWhitespace(text: String): String {
-        val out = StringBuilder()
-        var pendingSpace = false
+    /** أطول بادئة بيضاء تُعرض كما هي في المعاينة؛ ما زاد عنها يُتجاوز (للمعاينة فقط). */
+    private const val PREVIEW_LEADING_LIMIT = 100
 
-        for (ch in text) {
-            if (Character.isWhitespace(ch) || Character.isSpaceChar(ch)) {
-                pendingSpace = out.isNotEmpty()
-            } else {
-                if (pendingSpace) {
-                    out.append(' ')
-                    pendingSpace = false
-                }
-
-                out.append(ch)
-            }
-        }
-
-        return out.toString()
-    }
+    private fun isBlankChar(c: Char): Boolean =
+        Character.isWhitespace(c) || Character.isSpaceChar(c)
 
     /**
-     * معاينة قصيرة للقائمة: تُضغط الفراغات، وتُقطع عند [maxCodePoints] نقطة
-     * على حدّ مجموعة حروف كاملة (لا في وسط رمز تعبيري ولا تسلسل تشكيل).
+     * معاينة قصيرة للقائمة، حتى [maxCodePoints] نقطة Unicode، ولا تغيّر النص المخزّن ولا الملصوق.
+     *
+     * - لا تُضغط المسافات ولا تُدمج الأسطر: المسافات الداخلية والبادئة والأسطر الفارغة
+     *   تبقى كما هي (مهمة في الأكواد مثل Python). فقط فواصل الأسطر CRLF وCR تُوحَّد إلى LF
+     *   في المعاينة وحدها كي تُعرض صحيحة.
+     * - إن بدأ النص ببادئة بيضاء أطول من [PREVIEW_LEADING_LIMIT] يُتجاوز الجزء الزائد منها
+     *   (بحد أقصى حتى بداية سطر المحتوى أو آخر 100 فراغ منها) وتُوضع «…» في أول المعاينة
+     *   للدلالة على الجزء المتجاوز، فلا تكون المعاينة فارغة وهناك محتوى.
+     * - يُقطع الطول عند حد مجموعة حروف كاملة (لا في وسط زوج بدائل ولا رمز تعبيري ولا تشكيل)
+     *   وتُلحق «…» إن حدث اقتطاع.
      */
     fun preview(text: String, maxCodePoints: Int = 200): String {
-        var head = text
+        var first = 0
 
-        if (text.length > 4000) {
-            val cut = boundaryAtOrBefore(text, 4000, 1)
-            head = text.substring(0, if (cut > 0) cut else 4000)
+        while (first < text.length && isBlankChar(text[first])) {
+            first++
         }
 
-        val collapsed = collapseWhitespace(head)
-
-        if (codePointCount(collapsed) <= maxCodePoints) {
-            return collapsed
+        if (first >= text.length) {
+            return ""
         }
 
-        var end = collapsed.offsetByCodePoints(0, maxCodePoints)
-        val boundary = boundaryAtOrBefore(collapsed, end, 1)
+        var start = 0
+        var skipped = false
 
-        end = if (boundary > 0) boundary else nextBoundaryAfter(collapsed, 0)
+        if (first > PREVIEW_LEADING_LIMIT) {
+            var lineStart = first
 
-        return collapsed.substring(0, end) + "\u2026"
+            while (lineStart > 0 && text[lineStart - 1] != '\n' && text[lineStart - 1] != '\r') {
+                lineStart--
+            }
+
+            start = maxOf(lineStart, first - PREVIEW_LEADING_LIMIT)
+            skipped = true
+        }
+
+        var end = text.length
+        var truncated = false
+
+        if (text.codePointCount(start, text.length) > maxCodePoints) {
+            end = text.offsetByCodePoints(start, maxCodePoints)
+
+            val boundary = boundaryAtOrBefore(text, end, start + 1)
+
+            end = if (boundary > start) boundary else nextBoundaryAfter(text, start)
+            truncated = true
+        }
+
+        val slice = text.substring(start, end)
+            .replace("\r\n", "\n")
+            .replace('\r', '\n')
+
+        return (if (skipped) "\u2026" else "") + slice + (if (truncated) "\u2026" else "")
     }
 }

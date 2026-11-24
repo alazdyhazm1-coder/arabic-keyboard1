@@ -1,5 +1,7 @@
 package com.arabicsmart.keyboard
 
+import com.arabicsmart.keyboard.clip.ChunkNotSentException
+import com.arabicsmart.keyboard.clip.ChunkUncertainException
 import com.arabicsmart.keyboard.clip.PasteSession
 import com.arabicsmart.keyboard.clip.PasteSession.State
 import org.junit.Assert.assertEquals
@@ -134,5 +136,29 @@ class PasteSessionTest {
         assertFalse(s.step(6) { true })
         assertEquals(State.STOPPED_FIELD_CHANGED, s.state)
         assertEquals(0, s.sent)
+    }
+
+    @Test
+    fun notSentErrorIsNotUncertainAndSendsNothing() {
+        val s = PasteSession(listOf("a", "b"), 1)
+
+        assertFalse(s.step(1) { throw ChunkNotSentException(null) })
+
+        assertEquals(State.STOPPED_ERROR, s.state)
+        assertFalse(s.uncertainChunk)
+        assertEquals(0, s.sent)
+    }
+
+    @Test
+    fun uncertainErrorKeepsTheConfirmedCountAndMarksUncertainty() {
+        val s = PasteSession(listOf("a", "b", "c"), 1)
+
+        assertTrue(s.step(1) { true })
+        assertFalse(s.step(1) { throw ChunkUncertainException(null) })
+        assertFalse(s.step(1) { true })
+
+        assertEquals(State.STOPPED_ERROR, s.state)
+        assertTrue(s.uncertainChunk)
+        assertEquals(1, s.sent)
     }
 }
