@@ -37,4 +37,10 @@ interface ClipBodies {
     fun extraBytes(): Long
 
     fun deleteAllFiles()
+
+    /**
+     * مصدر بايتات بقراءة نطاقية لجسم المقطع (7.2)، أو null إن لم يوجد. يغلقه المستدعي.
+     * الافتراضي null كي لا تتأثر التنفيذات الوهمية في الاختبارات؛ [readText] لمسار اللصق كما هو.
+     */
+    fun openSource(name: String): ClipByteSource? = null
 }

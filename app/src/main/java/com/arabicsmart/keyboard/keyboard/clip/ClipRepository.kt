@@ -90,6 +90,14 @@ class ClipRepository(
         return bodies.readText(meta.bodyFile)
     }
 
+    fun meta(id: Long): ClipMeta? = storage.get(id)
+
+    /** مصدر بايتات جسم المقطع للعارض (قراءة نطاقية/تدفقية)؛ null إن لم يوجد. يغلقه المستدعي. */
+    fun openBody(id: Long): ClipByteSource? {
+        val meta = storage.get(id) ?: return null
+        return bodies.openSource(meta.bodyFile)
+    }
+
     fun setPinned(id: Long, pinned: Boolean): Boolean {
         val all = storage.all()
         val meta = all.firstOrNull { it.id == id } ?: return false

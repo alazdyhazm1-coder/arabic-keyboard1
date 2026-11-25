@@ -1,6 +1,7 @@
 
 package com.arabicsmart.keyboard.ime
 
+import android.content.Intent
 import android.content.res.Configuration
 import com.arabicsmart.keyboard.keyboard.KeySizes
 
@@ -29,6 +30,11 @@ import com.arabicsmart.keyboard.clip.ClipManager
 import com.arabicsmart.keyboard.clip.ClipMessages
 import com.arabicsmart.keyboard.clip.ClipPaster
 import com.arabicsmart.keyboard.clip.ClipboardPanel
+import com.arabicsmart.keyboard.clip.ClipViewerPanel
+import com.arabicsmart.keyboard.clip.ShareFiles
+import com.arabicsmart.keyboard.clip.ShareReturn
+import com.arabicsmart.keyboard.clip.ViewerState
+import java.io.File
 
 class ArabicImeService : InputMethodService(), KeyboardView.Listener {
 
@@ -52,6 +58,10 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
     private lateinit var clipManager: ClipManager
     private lateinit var clipCapture: ClipCapture
     private lateinit var clipPaster: ClipPaster
+    private lateinit var shareFiles: ShareFiles
+    private var viewerPanel: ClipViewerPanel? = null
+    private val shareReturn = ShareReturn()
+    private var shareFieldKey: String? = null
     private var inputToken = 0
     private val session = TextProcessingSession()
 
@@ -95,6 +105,10 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
         clipManager = ClipManager.get(this)
         clipManager.start()
 
+        // تنظيف ملفات المشاركة الأقدم من 24 ساعة عند بدء الخدمة (في خيط الحافظة).
+        shareFiles = ShareFiles(File(cacheDir, ShareFiles.DIR_NAME)) { System.currentTimeMillis() }
+        clipManager.run({ shareFiles.cleanup() }, { })
+
         clipCapture = ClipCapture(
             this,
             clipManager,
@@ -117,6 +131,7 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
         val view = KeyboardView(this, this)
         view.applyTheme(themeStore.load())
         view.applySizes(layoutPrefs.load(resources.configuration.orientation))
+        disposeViewer()
         keyboardView = view
 
         render()
@@ -177,12 +192,32 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
         updatePairing(info, true)
 
         inputToken++
-        keyboardView?.closePanel()
+        closeClipPanels()
         clipCapture.newSession()
         clipCapture.checkNow()
 
         render()
         refreshToolbar()
+
+        // العودة من نافذة المشاركة: مشروطة بمشاركة معلّقة وبسياق الإدخال نفسه وضمن المدة.
+        // تُستهلك الحالة في أول بدء إدخال بعد المشاركة، فلا تظهر في سياق لاحق.
+        val key = pkg + ":" + (info?.fieldId ?: 0) + ":" + (info?.inputType ?: 0)
+        shareFieldKey = key
+
+        val restoreState: ViewerState? = if (passwordField) {
+            shareReturn.cancel()
+            null
+        } else {
+            shareReturn.consume(key, SystemClock.elapsedRealtime())
+        }
+
+        if (restoreState != null) {
+            keyboardView?.post {
+                if (!passwordField && shareFieldKey == key) {
+                    openViewer(restoreState.clipId, restoreState)
+                }
+            }
+        }
     }
 
     /** الأقواس تعمل فقط للتطبيق الذي فعّلها وفي حقول النص العادية. */
@@ -645,6 +680,7 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
     }
 
     override fun onDestroy() {
+        disposeViewer()
         clipPaster.stop()
         clipCapture.stop()
         super.onDestroy()
@@ -654,7 +690,7 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
         val view = keyboardView ?: return
 
         if (view.isPanelOpen()) {
-            view.closePanel()
+            closeClipPanels()
             return
         }
 
@@ -663,24 +699,93 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
             return
         }
 
+        showClipList()
+    }
+
+    private fun showClipList() {
+        val view = keyboardView ?: return
+
+        disposeViewer()
+
         val panel = ClipboardPanel(
             this,
             { view.currentTheme() },
             clipManager,
             object : ClipboardPanel.Callbacks {
                 override fun onBack() {
-                    view.closePanel()
+                    closeClipPanels()
                 }
 
                 override fun onPaste(id: Long) {
                     // الرمز يُلتقط الآن عند ضغط المستخدم، قبل القراءة غير المتزامنة.
                     val tokenAtClick = inputToken
-                    view.closePanel()
+                    closeClipPanels()
                     pasteClip(id, tokenAtClick)
+                }
+
+                override fun onView(id: Long) {
+                    openViewer(id, null)
                 }
             }
         )
 
+        view.showPanel(panel.view)
+    }
+
+    /** يُغلق أي لوحة حافظة (قائمة أو عارض) ويُلغي عمليات العارض الجارية. */
+    private fun closeClipPanels() {
+        disposeViewer()
+        keyboardView?.closePanel()
+    }
+
+    private fun disposeViewer() {
+        viewerPanel?.dispose()
+        viewerPanel = null
+    }
+
+    private fun openViewer(id: Long, restore: ViewerState?) {
+        val view = keyboardView ?: return
+
+        if (passwordField) {
+            setStatus(ClipMessages.PASSWORD_BLOCKED, true)
+            return
+        }
+
+        disposeViewer()
+
+        val panel = ClipViewerPanel(
+            this,
+            { view.currentTheme() },
+            clipManager,
+            id,
+            restore,
+            object : ClipViewerPanel.Callbacks {
+                override fun onBack() {
+                    showClipList()
+                }
+
+                override fun onStatus(text: String, warning: Boolean) {
+                    setStatus(text, warning)
+                }
+
+                override fun onShare(intent: Intent, state: ViewerState): Boolean {
+                    val key = shareFieldKey ?: return false
+
+                    // تُسجَّل الحالة قبل الإطلاق وتُلغى عند فشله؛ تبقى في الذاكرة فقط.
+                    shareReturn.begin(key, state, SystemClock.elapsedRealtime())
+
+                    return try {
+                        startActivity(intent)
+                        true
+                    } catch (e: Exception) {
+                        shareReturn.cancel()
+                        false
+                    }
+                }
+            }
+        )
+
+        viewerPanel = panel
         view.showPanel(panel.view)
     }
 

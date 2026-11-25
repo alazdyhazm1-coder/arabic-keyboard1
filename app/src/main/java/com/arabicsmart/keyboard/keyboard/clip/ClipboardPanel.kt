@@ -34,6 +34,7 @@ class ClipboardPanel(
     interface Callbacks {
         fun onBack()
         fun onPaste(id: Long)
+        fun onView(id: Long)
     }
 
     val view = LinearLayout(context)
@@ -591,6 +592,9 @@ class ClipboardPanel(
             delete.background = rounded(DANGER_COLOR)
         }
 
+        val open = button("عرض") { callbacks.onView(meta.id) }
+
+        row.addView(open, weighted(open))
         row.addView(pin, weighted(pin))
         row.addView(delete, weighted(delete))
 

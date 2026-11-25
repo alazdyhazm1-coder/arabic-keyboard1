@@ -78,6 +78,16 @@ class ClipBodyFiles(private val root: File) : ClipBodies {
         }
     }
 
+    override fun openSource(name: String): ClipByteSource? {
+        val file = File(bodiesDir, name)
+
+        return try {
+            if (file.isFile) FileByteSource(file) else null
+        } catch (e: Exception) {
+            null
+        }
+    }
+
     override fun listFiles(): List<ClipReconciler.FileInfo>? {
         val bodies = bodiesDir.listFiles() ?: return null
         val temps = tmpDir.listFiles() ?: return null
