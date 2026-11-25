@@ -8,7 +8,7 @@ import java.util.Properties
  * كي لا تُستعاد حالة «الالتقاط مفعّل» على جهاز جديد دون المرور بنص الإفصاح.
  * القيم الافتراضية: الالتقاط معطّل وغير موقوف.
  */
-class ClipSettings(private val file: File) {
+class ClipSettings(private val file: File) : CaptureSettings {
 
     private val props = Properties()
     private var loaded = false
@@ -51,20 +51,26 @@ class ClipSettings(private val file: File) {
         persist()
     }
 
-    var enabled: Boolean
+    override var enabled: Boolean
         get() = getString(KEY_ENABLED) == "1"
         set(value) = put(KEY_ENABLED, if (value) "1" else "0")
 
-    var paused: Boolean
+    override var paused: Boolean
         get() = getString(KEY_PAUSED) == "1"
         set(value) = put(KEY_PAUSED, if (value) "1" else "0")
 
     /** طابع آخر مقطع نظام عولج، كي لا يُلتقط المقطع نفسه ثانية بعد حذفه. */
-    var lastClipTimestamp: Long
+    override var lastClipTimestamp: Long
         get() = getString(KEY_TIMESTAMP)?.toLongOrNull() ?: 0L
         set(value) = put(KEY_TIMESTAMP, value.toString())
 
+    /** طابع آخر مقطع تُجوهل عمدًا؛ منفصل عن lastClipTimestamp المخصص لنتائج الحفظ النهائية. */
+    override var lastSkippedTimestamp: Long
+        get() = getString(KEY_SKIPPED)?.toLongOrNull() ?: 0L
+        set(value) = put(KEY_SKIPPED, value.toString())
+
     companion object {
+        private const val KEY_SKIPPED = "last_skipped_timestamp"
         private const val KEY_ENABLED = "enabled"
         private const val KEY_PAUSED = "paused"
         private const val KEY_TIMESTAMP = "last_clip_timestamp"

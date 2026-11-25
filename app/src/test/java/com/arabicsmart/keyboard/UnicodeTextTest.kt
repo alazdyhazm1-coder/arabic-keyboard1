@@ -241,4 +241,91 @@ class UnicodeTextTest {
         assertFalse(UnicodeText.isBoundary(run, 2 * 99_999))
         assertTrue(UnicodeText.isBoundary(run, 2 * 100_000))
     }
+
+    @Test
+    fun veryLongBlankPrefixBeyondMaxBackIsSkippedWithAMarker() {
+        assertEquals(
+            "\u2026" + " ".repeat(100) + "x",
+            UnicodeText.preview(" ".repeat(10_000) + "x")
+        )
+    }
+
+    @Test
+    fun longPrefixFollowedByAHugeClusterStillShowsUsefulContent() {
+        val text = " ".repeat(10_000) + "a" + "\u064E".repeat(70_000) + " tail"
+
+        assertEquals(
+            "\u2026" + " ".repeat(100) + UnicodeText.OVERSIZED_MARK + " tail",
+            UnicodeText.preview(text)
+        )
+    }
+
+    @Test
+    fun clusterBeyond4096UnitsIsRepresentedByAMarkerNotSplit() {
+        assertEquals(
+            UnicodeText.OVERSIZED_MARK + "end",
+            UnicodeText.preview("a" + "\u064E".repeat(5_000) + "end")
+        )
+    }
+
+    @Test
+    fun aHugeClusterAloneGivesTheMarkerNotABlankPreview() {
+        val p = UnicodeText.preview("b" + "\u064E".repeat(10_000))
+
+        assertEquals(UnicodeText.OVERSIZED_MARK, p)
+        assertTrue(p.isNotBlank())
+    }
+
+    @Test
+    fun clusterWithinTheLimitIsShownWholeOrNotAtAll() {
+        val cluster = "\u0628" + "\u064E".repeat(10)
+
+        assertEquals("a".repeat(100) + cluster, UnicodeText.preview("a".repeat(100) + cluster))
+        assertEquals("a".repeat(195) + "\u2026", UnicodeText.preview("a".repeat(195) + cluster))
+    }
+
+    @Test
+    fun zwjSkinToneAndFlagsAtTheCutAreNotSplit() {
+        assertEquals("a".repeat(199) + "\u2026", UnicodeText.preview("a".repeat(199) + flagSa + "b"))
+        assertEquals(
+            "a".repeat(198) + flagSa + "\u2026",
+            UnicodeText.preview("a".repeat(198) + flagSa + "b")
+        )
+        assertEquals(
+            "a".repeat(199) + "\u2026",
+            UnicodeText.preview("a".repeat(199) + thumbsMedium + "b")
+        )
+        assertEquals("a".repeat(199) + "\u2026", UnicodeText.preview("a".repeat(199) + family))
+    }
+
+    @Test
+    fun surrogatePairsAndDiacriticsInsideALargeClusterBelowTheLimitStayWhole() {
+        val cluster = "\uD83D\uDE00" + "\u064E".repeat(10)
+
+        assertEquals(cluster + "x", UnicodeText.preview(cluster + "x"))
+    }
+
+    @Test
+    fun previewMemoryIsBoundedForPathologicalInput() {
+        assertEquals(
+            UnicodeText.OVERSIZED_MARK,
+            UnicodeText.preview("a" + "\u064E".repeat(500_000))
+        )
+
+        val many = UnicodeText.preview(("a" + "\u064E".repeat(100)).repeat(300))
+
+        assertTrue(many.length <= 1_000)
+    }
+
+    @Test
+    fun longFlagRunPreviewIsExactAndFast() {
+        assertEquals(ri.repeat(200) + "\u2026", UnicodeText.preview(ri.repeat(200_000)))
+    }
+
+    @Test
+    fun codeFormattingAndTabsStillSurviveTheClusterWalk() {
+        val code = "\tdef f():\n\t\treturn  1\n\n"
+
+        assertEquals(code, UnicodeText.preview(code))
+    }
 }

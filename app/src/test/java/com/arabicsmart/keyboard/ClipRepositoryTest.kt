@@ -376,4 +376,18 @@ class ClipRepositoryTest {
         assertEquals("\u2026x = 1\n    y = 2", storage.get(id)!!.preview)
         assertEquals(text, repo.readText(id))
     }
+
+    @Test
+    fun hugeClusterTextIsStoredAndPastedUntouchedWhilePreviewIsBounded() {
+        val text = "a" + "\u064E".repeat(5_000) + " end"
+        val id = (repo.save(text) as SaveResult.Saved).id
+
+        assertEquals(text, repo.readText(id))
+        assertEquals("\u005B\u2026\u005D end", storage.get(id)!!.preview)
+
+        val plan = TextChunks.plan(repo.readText(id)!!)
+
+        assertTrue(plan is TextChunks.ChunkPlan.Ready)
+        assertEquals(text, (plan as TextChunks.ChunkPlan.Ready).chunks.joinToString(""))
+    }
 }

@@ -48,4 +48,22 @@ class ClipSettingsTest {
 
         assertFalse(s.enabled)
     }
+
+    @Test
+    fun skippedTimestampIsSeparateFromTheCapturedOne() {
+        val file = File(tmp.root, "clips/settings.properties")
+        val first = ClipSettings(file)
+
+        first.lastSkippedTimestamp = 77L
+
+        val second = ClipSettings(file)
+
+        assertEquals(77L, second.lastSkippedTimestamp)
+        assertEquals(0L, second.lastClipTimestamp)
+
+        second.lastClipTimestamp = 5L
+
+        assertEquals(77L, ClipSettings(file).lastSkippedTimestamp)
+        assertEquals(5L, ClipSettings(file).lastClipTimestamp)
+    }
 }

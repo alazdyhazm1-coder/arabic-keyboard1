@@ -48,6 +48,21 @@ object CaptureGate {
         )
     }
 
+    enum class Step { DEFER, MARK_SKIPPED, READ_AND_SAVE }
+
+    /**
+     * ترتيب معالجة إشعار الحافظة: جلسة الإدخال وحساسيتها أولًا، ثم إعدادات التفعيل، ثم القراءة الفعلية.
+     * - DEFER: لا جلسة صالحة أو حقل غير معروف: لا قراءة ولا تسجيل، وتُعالَج الإشعارات عند جلسة صالحة.
+     * - MARK_SKIPPED: حقل حساس، أو التقاط معطّل/موقوف: لا قراءة للمحتوى، ويُسجَّل طابع المقطع فقط
+     *   (بيانات وصفية) كي لا يُلتقط لاحقًا في حقل عادي أو بعد التفعيل/الاستئناف.
+     * - READ_AND_SAVE: حقل عادي والالتقاط مفعّل: تُقرأ الحافظة وتُحفظ.
+     */
+    fun step(action: Action, enabled: Boolean, paused: Boolean): Step = when (action) {
+        Action.DEFER -> Step.DEFER
+        Action.SKIP -> Step.MARK_SKIPPED
+        Action.CAPTURE -> if (enabled && !paused) Step.READ_AND_SAVE else Step.MARK_SKIPPED
+    }
+
     fun action(state: SessionState): Action = when {
         !state.valid || !state.known -> Action.DEFER
         state.sensitive -> Action.SKIP

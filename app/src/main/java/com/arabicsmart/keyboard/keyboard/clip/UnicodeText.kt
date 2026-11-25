@@ -162,7 +162,14 @@ object UnicodeText {
     }
 
     /** هل الفاصل عند [index] (بين المحرف قبله والمحرف عنده) حدّ مجموعة حروف؟ */
-    fun isBoundary(text: CharSequence, index: Int): Boolean {
+    fun isBoundary(text: CharSequence, index: Int): Boolean = isBoundaryWith(text, index, -1)
+
+    /**
+     * كـ[isBoundary] مع عدد الرموز الإقليمية المتتالية قبل [index] جاهزًا في [riBefore]
+     * (-1 يعني: احسبه عند الحاجة). يستعمله المسير التدريجي للمعاينة كي لا يعيد العدّ الكامل
+     * عند كل موضع في سلاسل الأعلام الطويلة.
+     */
+    private fun isBoundaryWith(text: CharSequence, index: Int, riBefore: Int): Boolean {
         val n = text.length
 
         if (index <= 0 || index >= n) {
@@ -199,10 +206,61 @@ object UnicodeText {
 
         if (isRegionalIndicator(prev) && isRegionalIndicator(next)) {
             // داخل الزوج (عدد فردي قبل الفاصل) لا حدّ، وبعد زوج كامل حدّ.
-            return regionalIndicatorsBefore(text, index) % 2 == 0
+            val count = if (riBefore >= 0) riBefore else regionalIndicatorsBefore(text, index)
+
+            return count % 2 == 0
         }
 
         return true
+    }
+
+    /**
+     * نهاية مجموعة الحروف التي تبدأ عند [pos] (وهو حدّ)، أو -1 إن زاد عدد نقاطها عن
+     * [maxCodePoints]. [riBefore] عدد الرموز الإقليمية المتتالية قبل [pos].
+     */
+    private fun clusterEnd(text: CharSequence, pos: Int, riBefore: Int, maxCodePoints: Int): Int {
+        val n = text.length
+        val first = Character.codePointAt(text, pos)
+        var i = pos + Character.charCount(first)
+        var cps = 1
+        var ri = if (isRegionalIndicator(first)) riBefore + 1 else 0
+
+        while (i < n) {
+            if (isBoundaryWith(text, i, ri)) {
+                return i
+            }
+
+            val cp = Character.codePointAt(text, i)
+
+            ri = if (isRegionalIndicator(cp)) ri + 1 else 0
+            i += Character.charCount(cp)
+            cps++
+
+            if (cps > maxCodePoints) {
+                return -1
+            }
+        }
+
+        return n
+    }
+
+    /** عدد الرموز الإقليمية المتتالية قبل [end] بعد معالجة المجموعة [pos, end). */
+    private fun riAfter(text: CharSequence, pos: Int, end: Int, riBefore: Int): Int {
+        var count = 0
+        var i = end
+
+        while (i > pos) {
+            val cp = Character.codePointBefore(text, i)
+
+            if (!isRegionalIndicator(cp)) {
+                return count
+            }
+
+            count++
+            i -= Character.charCount(cp)
+        }
+
+        return riBefore + count
     }
 
     /**
@@ -252,6 +310,12 @@ object UnicodeText {
     /** أطول بادئة بيضاء تُعرض كما هي في المعاينة؛ ما زاد عنها يُتجاوز (للمعاينة فقط). */
     private const val PREVIEW_LEADING_LIMIT = 100
 
+    /** أكبر مجموعة حروف (بنقاط Unicode) تُعرض كاملة في المعاينة؛ الأكبر منها تُمثَّل بعلامة. */
+    private const val PREVIEW_CLUSTER_LIMIT = 32
+
+    /** علامة تمثّل مجموعة حروف ضخمة لا تُشطر ولا تُعرض كاملة في المعاينة. */
+    const val OVERSIZED_MARK = "[\u2026]"
+
     private fun isBlankChar(c: Char): Boolean =
         Character.isWhitespace(c) || Character.isSpaceChar(c)
 
@@ -262,10 +326,12 @@ object UnicodeText {
      *   تبقى كما هي (مهمة في الأكواد مثل Python). فقط فواصل الأسطر CRLF وCR تُوحَّد إلى LF
      *   في المعاينة وحدها كي تُعرض صحيحة.
      * - إن بدأ النص ببادئة بيضاء أطول من [PREVIEW_LEADING_LIMIT] يُتجاوز الجزء الزائد منها
-     *   (بحد أقصى حتى بداية سطر المحتوى أو آخر 100 فراغ منها) وتُوضع «…» في أول المعاينة
-     *   للدلالة على الجزء المتجاوز، فلا تكون المعاينة فارغة وهناك محتوى.
-     * - يُقطع الطول عند حد مجموعة حروف كاملة (لا في وسط زوج بدائل ولا رمز تعبيري ولا تشكيل)
-     *   وتُلحق «…» إن حدث اقتطاع.
+     *   (حتى بداية سطر المحتوى أو آخر 100 فراغ منها) وتُوضع «…» في أول المعاينة.
+     * - تُبنى المعاينة مجموعةً مجموعةً (بحدود المجموعات المعتمدة، وهي ليست تطبيقًا كاملًا لـUAX 29):
+     *   لا تُشطر مجموعة، وتتوقف المعاينة قبل أول مجموعة لا تتسع لما تبقى من الميزانية وتُلحق «…».
+     * - المجموعة الأكبر من [PREVIEW_CLUSTER_LIMIT] نقطة (مثل حرف تتبعه آلاف علامات التشكيل)
+     *   لا تُشطر ولا تُوسَّع بلا حد: تُمثَّل بالعلامة [OVERSIZED_MARK] ويُتخطى جسمها بمسح خطي واحد،
+     *   فتظهر بعدها بقية المحتوى المفيد. الذاكرة محدودة دائمًا بحجم المعاينة.
      */
     fun preview(text: String, maxCodePoints: Int = 200): String {
         var first = 0
@@ -292,19 +358,41 @@ object UnicodeText {
             skipped = true
         }
 
-        var end = text.length
+        val out = StringBuilder()
+        var pos = start
+        var budget = maxCodePoints
+        var ri = if (start > 0) regionalIndicatorsBefore(text, start) else 0
         var truncated = false
 
-        if (text.codePointCount(start, text.length) > maxCodePoints) {
-            end = text.offsetByCodePoints(start, maxCodePoints)
+        while (pos < text.length) {
+            if (budget <= 0) {
+                truncated = true
+                break
+            }
 
-            val boundary = boundaryAtOrBefore(text, end, start + 1)
+            val end = clusterEnd(text, pos, ri, PREVIEW_CLUSTER_LIMIT)
 
-            end = if (boundary > start) boundary else nextBoundaryAfter(text, start)
-            truncated = true
+            if (end >= 0) {
+                val cps = text.codePointCount(pos, end)
+
+                if (cps > budget) {
+                    truncated = true
+                    break
+                }
+
+                out.append(text, pos, end)
+                budget -= cps
+                ri = riAfter(text, pos, end, ri)
+                pos = end
+            } else {
+                out.append(OVERSIZED_MARK)
+                budget -= 1
+                pos = clusterEnd(text, pos, ri, Int.MAX_VALUE)
+                ri = 0
+            }
         }
 
-        val slice = text.substring(start, end)
+        val slice = out.toString()
             .replace("\r\n", "\n")
             .replace('\r', '\n')
 

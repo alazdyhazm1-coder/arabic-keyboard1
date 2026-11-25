@@ -18,7 +18,9 @@ private class FakeIc(
     private val failBeginAt: Int = 0,
     private val failCommitAt: Int = 0,
     private val failEndAt: Int = 0,
-    private val commitResult: Boolean = true
+    private val commitResult: Boolean = true,
+    private val beginFalseAt: Int = 0,
+    private val endFalseAt: Int = 0
 ) {
     val log = ArrayList<String>()
     private var begins = 0
@@ -35,7 +37,7 @@ private class FakeIc(
                 "beginBatchEdit" -> {
                     begins++
                     if (begins == failBeginAt) throw IllegalStateException("begin")
-                    true
+                    begins != beginFalseAt
                 }
 
                 "commitText" -> {
@@ -47,7 +49,7 @@ private class FakeIc(
                 "endBatchEdit" -> {
                     ends++
                     if (ends == failEndAt) throw IllegalStateException("end")
-                    true
+                    ends != endFalseAt
                 }
 
                 else -> null
@@ -165,5 +167,114 @@ class ChunkCommitterTest {
         assertEquals(3, session.sent)
         assertEquals(3, ic.count("beginBatchEdit"))
         assertEquals(3, ic.count("endBatchEdit"))
+    }
+
+    @Test
+    fun beginReturningFalseSendsNothingAndDoesNotEndTheBatch() {
+        val ic = FakeIc(beginFalseAt = 1)
+
+        val e = assertThrows(ChunkNotSentException::class.java) {
+            ChunkCommitter.commit(ic.connection, "x")
+        }
+
+        assertEquals("beginBatchEdit returned false", e.cause?.message)
+        assertEquals(listOf("beginBatchEdit"), ic.log)
+    }
+
+    @Test
+    fun endReturningFalseMakesTheChunkUncertain() {
+        val ic = FakeIc(endFalseAt = 1)
+
+        val e = assertThrows(ChunkUncertainException::class.java) {
+            ChunkCommitter.commit(ic.connection, "x")
+        }
+
+        assertEquals("endBatchEdit returned false", e.cause?.message)
+        assertEquals(listOf("beginBatchEdit", "commitText", "endBatchEdit"), ic.log)
+    }
+
+    @Test
+    fun endReturningFalseAfterARejectedCommitStillFails() {
+        val ic = FakeIc(commitResult = false, endFalseAt = 1)
+
+        assertThrows(ChunkUncertainException::class.java) {
+            ChunkCommitter.commit(ic.connection, "x")
+        }
+    }
+
+    @Test
+    fun beginReturningFalseOnTheFirstChunkStopsTheSessionWithNoCommit() {
+        val ic = FakeIc(beginFalseAt = 1)
+        val session = PasteSession(listOf("a", "b", "c"), 1)
+
+        while (session.step(1) { ChunkCommitter.commit(ic.connection, it) }) {
+            // يتوقف عند أول خطأ
+        }
+
+        assertEquals(PasteSession.State.STOPPED_ERROR, session.state)
+        assertFalse(session.uncertainChunk)
+        assertEquals(0, session.sent)
+        assertEquals(0, ic.count("commitText"))
+        assertEquals(0, ic.count("endBatchEdit"))
+    }
+
+    @Test
+    fun endReturningFalseOnTheSecondChunkStopsTheSessionAndNeverCompletes() {
+        val ic = FakeIc(endFalseAt = 2)
+        val session = PasteSession(listOf("a", "b", "c"), 1)
+
+        while (session.step(1) { ChunkCommitter.commit(ic.connection, it) }) {
+            // يتوقف عند أول خطأ
+        }
+
+        assertEquals(PasteSession.State.STOPPED_ERROR, session.state)
+        assertTrue(session.uncertainChunk)
+        assertEquals(1, session.sent)
+        assertEquals(2, ic.count("commitText"))
+        assertFalse(session.step(1) { true })
+        assertEquals(1, session.sent)
+    }
+
+    @Test
+    fun callOrderIsBeginCommitEndForEveryChunk() {
+        val ic = FakeIc()
+        val session = PasteSession(listOf("a", "b", "c"), 1)
+
+        while (session.step(1) { ChunkCommitter.commit(ic.connection, it) }) {
+            // يكتمل
+        }
+
+        assertEquals(
+            listOf(
+                "beginBatchEdit", "commitText", "endBatchEdit",
+                "beginBatchEdit", "commitText", "endBatchEdit",
+                "beginBatchEdit", "commitText", "endBatchEdit"
+            ),
+            ic.log
+        )
+    }
+
+    @Test
+    fun theBatchIsEndedExactlyOnceWhenCommitThrows() {
+        val ic = FakeIc(failCommitAt = 1)
+
+        assertThrows(ChunkUncertainException::class.java) {
+            ChunkCommitter.commit(ic.connection, "x")
+        }
+
+        assertEquals(1, ic.count("beginBatchEdit"))
+        assertEquals(1, ic.count("endBatchEdit"))
+    }
+
+    @Test
+    fun failureMessagesNeverContainTheChunkText() {
+        val ic = FakeIc(failCommitAt = 1)
+
+        val e = assertThrows(ChunkUncertainException::class.java) {
+            ChunkCommitter.commit(ic.connection, "SECRET-TEXT")
+        }
+
+        assertFalse((e.message ?: "").contains("SECRET"))
+        assertFalse((e.cause?.message ?: "").contains("SECRET"))
     }
 }
