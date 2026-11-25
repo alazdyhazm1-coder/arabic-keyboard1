@@ -39,7 +39,7 @@ private class FakeSource : ClipSource {
     }
 }
 
-private class Rig {
+private class CaptureFlowRig {
     val settings = FakeSettings()
     val source = FakeSource()
     var action = Action.CAPTURE
@@ -70,7 +70,7 @@ class CaptureFlowTest {
 
     @Test
     fun passwordFieldNotificationMarksSkippedAndNeverReadsContent() {
-        val r = Rig()
+        val r = CaptureFlowRig()
         r.action = Action.SKIP
 
         r.flow.check()
@@ -84,7 +84,7 @@ class CaptureFlowTest {
     @Test
     fun passwordFieldIsStillSkippedWhenCaptureIsDisabledOrPaused() {
         for (mode in listOf("disabled", "paused")) {
-            val r = Rig()
+            val r = CaptureFlowRig()
             r.action = Action.SKIP
 
             if (mode == "disabled") r.settings.enabled = false else r.settings.paused = true
@@ -100,7 +100,7 @@ class CaptureFlowTest {
     @Test
     fun normalFieldWithCaptureDisabledOrPausedSavesNothingAndReadsNothing() {
         for (mode in listOf("disabled", "paused")) {
-            val r = Rig()
+            val r = CaptureFlowRig()
 
             if (mode == "disabled") r.settings.enabled = false else r.settings.paused = true
 
@@ -113,7 +113,7 @@ class CaptureFlowTest {
 
     @Test
     fun aClipCopiedWhilePausedIsNotCapturedAfterResuming() {
-        val r = Rig()
+        val r = CaptureFlowRig()
         r.settings.paused = true
         r.flow.check()
 
@@ -131,7 +131,7 @@ class CaptureFlowTest {
 
     @Test
     fun movingFromAPasswordFieldToANormalFieldDoesNotCaptureTheOldClip() {
-        val r = Rig()
+        val r = CaptureFlowRig()
 
         r.action = Action.SKIP
         r.flow.check()
@@ -146,7 +146,7 @@ class CaptureFlowTest {
 
     @Test
     fun newClipsAreStillCapturedInNormalFieldsAfterThePasswordFieldClip() {
-        val r = Rig()
+        val r = CaptureFlowRig()
 
         r.action = Action.SKIP
         r.flow.check()
@@ -163,7 +163,7 @@ class CaptureFlowTest {
 
     @Test
     fun deferNeverReadsAndNeverMarksAndIsProcessedLaterWithAValidSession() {
-        val r = Rig()
+        val r = CaptureFlowRig()
         r.action = Action.DEFER
 
         r.flow.check()
@@ -181,7 +181,7 @@ class CaptureFlowTest {
 
     @Test
     fun normalFieldCapturesAndRecordsTheTimestampAfterASuccessfulSave() {
-        val r = Rig()
+        val r = CaptureFlowRig()
 
         r.flow.check()
 
@@ -192,7 +192,7 @@ class CaptureFlowTest {
 
     @Test
     fun failedSaveDoesNotRecordTheTimestampAndIsRetried() {
-        val r = Rig()
+        val r = CaptureFlowRig()
         r.result = SaveResult.Failed
 
         r.flow.check()
@@ -209,7 +209,7 @@ class CaptureFlowTest {
 
     @Test
     fun aNullResultIsReportedAndRetriedLikeAFailure() {
-        val r = Rig()
+        val r = CaptureFlowRig()
         r.result = null
 
         r.flow.check()
@@ -224,7 +224,7 @@ class CaptureFlowTest {
 
     @Test
     fun rejectedByALimitIsFinalAndReportedOncePerSession() {
-        val r = Rig()
+        val r = CaptureFlowRig()
         r.result = SaveResult.Rejected(ClipLimits.Violation.TOO_MANY_CLIPS)
 
         r.flow.check()
@@ -243,7 +243,7 @@ class CaptureFlowTest {
 
     @Test
     fun aClipWhoseSaveIsInFlightIsNotSavedTwice() {
-        val r = Rig()
+        val r = CaptureFlowRig()
         r.hold = true
 
         r.flow.check()
@@ -260,7 +260,7 @@ class CaptureFlowTest {
 
     @Test
     fun alreadyCapturedClipIsNotReadAgain() {
-        val r = Rig()
+        val r = CaptureFlowRig()
 
         r.flow.check()
         r.flow.check()
@@ -271,7 +271,7 @@ class CaptureFlowTest {
 
     @Test
     fun policySkipsAreRecordedAsSkippedNotAsCaptured() {
-        val sensitive = Rig()
+        val sensitive = CaptureFlowRig()
         sensitive.source.sensitive = true
         sensitive.source.text = null
         sensitive.flow.check()
@@ -280,14 +280,14 @@ class CaptureFlowTest {
         assertEquals(0L, sensitive.settings.lastClipTimestamp)
         assertTrue(sensitive.saved.isEmpty())
 
-        val own = Rig()
+        val own = CaptureFlowRig()
         own.source.own = true
         own.flow.check()
 
         assertEquals(100L, own.settings.lastSkippedTimestamp)
         assertTrue(own.saved.isEmpty())
 
-        val blank = Rig()
+        val blank = CaptureFlowRig()
         blank.source.text = "   "
         blank.flow.check()
 
