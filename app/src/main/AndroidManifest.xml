@@ -14,6 +14,12 @@
             </intent-filter>
         </activity>
 
+        <!-- شاشة تعديل عنصر الحافظة: Activity عادية مستقلة (ليست Dialog ولا شفافة). -->
+        <activity
+            android:name=".settings.ClipEditActivity"
+            android:exported="false"
+            android:windowSoftInputMode="adjustResize" />
+
         <activity
             android:name=".settings.ThemeSettingsActivity"
             android:exported="false"

@@ -12,6 +12,13 @@ interface ClipStorage {
     fun setPinned(id: Long, pinned: Boolean, pinPos: Int)
     fun setPinPositions(positions: List<Pair<Long, Int>>)
     fun delete(id: Long)
+
+    /**
+     * يستبدل محتوى مقطع قائم دون المساس بالمعرّف ولا تاريخ الإنشاء ولا تاريخ التحديث ولا
+     * التثبيت ولا موضعه. يعيد false إن لم يوجد المقطع.
+     */
+    fun updateContent(id: Long, update: ContentUpdate): Boolean
+
     fun deleteAll()
     fun <T> inTransaction(block: () -> T): T
 }

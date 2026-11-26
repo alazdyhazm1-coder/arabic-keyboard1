@@ -4,6 +4,7 @@ import android.content.Context
 import android.os.Handler
 import android.os.Looper
 import java.io.File
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
 
 /**
@@ -25,6 +26,29 @@ class ClipManager private constructor(context: Context) {
     private var repo: ClipRepository? = null
 
     val settings = ClipSettings(File(ClipPaths.root(appContext), "settings.properties"))
+
+    // مراقبو تغيّر بيانات الحافظة (تُستدعى على الخيط الرئيسي).
+    private val changeListeners = CopyOnWriteArrayList<() -> Unit>()
+
+    fun addChangeListener(listener: () -> Unit) {
+        changeListeners.add(listener)
+    }
+
+    fun removeChangeListener(listener: () -> Unit) {
+        changeListeners.remove(listener)
+    }
+
+    /**
+     * يُبلِّغ المراقبين بأن بيانات الحافظة تغيّرت من خارج لوحتها (مثل شاشة التعديل المستقلة).
+     * تنشر على الخيط الرئيسي؛ لا يستدعي أي خدمة مباشرة، فتعمل الشاشة دون خدمة لوحة المفاتيح.
+     */
+    fun notifyChanged() {
+        main.post {
+            for (listener in changeListeners) {
+                listener()
+            }
+        }
+    }
 
     private fun repository(): ClipRepository {
         repo?.let { return it }

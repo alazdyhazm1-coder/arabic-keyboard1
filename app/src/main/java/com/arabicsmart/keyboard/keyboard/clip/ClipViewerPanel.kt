@@ -33,7 +33,8 @@ class ClipViewerPanel(
     private val manager: ClipManager,
     private val clipId: Long,
     restore: ViewerState?,
-    private val callbacks: Callbacks
+    private val callbacks: Callbacks,
+    private val confirmShareOnOpen: Boolean = false
 ) {
 
     interface Callbacks {
@@ -406,6 +407,12 @@ class ClipViewerPanel(
                 )
 
                 beginFirstBatch(outcome.index)
+
+                // «مشاركة» من بطاقة العنصر: يُعاد استخدام مسار المشاركة نفسه (تأكيد وخصوصية)
+                // دون مسار موازٍ؛ يظهر التأكيد المضمّن فور جاهزية العارض.
+                if (confirmShareOnOpen) {
+                    onShareClick()
+                }
             }
 
             is OpenOutcome.TooManyLines -> failOpen(ViewerMessages.TOO_MANY_LINES)

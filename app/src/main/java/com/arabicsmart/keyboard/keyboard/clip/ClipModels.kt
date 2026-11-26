@@ -26,6 +26,26 @@ data class NewRow(
     val bodyFile: String
 )
 
+/**
+ * تحديث محتوى مقطع قائم (تعديل النص): كل الأعمدة المرتبطة بالنص فقط. لا تتضمن المعرّف ولا
+ * تاريخ الإنشاء ولا تاريخ التحديث (مفتاح الترتيب) ولا التثبيت ولا موضع التثبيت.
+ */
+data class ContentUpdate(
+    val lineCount: Int,
+    val charCount: Int,
+    val byteCount: Long,
+    val hash: String,
+    val preview: String,
+    val bodyFile: String
+)
+
+sealed class UpdateResult {
+    data class Updated(val id: Long) : UpdateResult()
+    object NotFound : UpdateResult()
+    data class Rejected(val violation: ClipLimits.Violation) : UpdateResult()
+    object Failed : UpdateResult()
+}
+
 sealed class SaveResult {
     data class Saved(val id: Long) : SaveResult()
     data class Duplicate(val id: Long) : SaveResult()

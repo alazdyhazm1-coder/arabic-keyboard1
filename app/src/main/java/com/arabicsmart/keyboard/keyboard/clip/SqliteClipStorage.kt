@@ -118,6 +118,19 @@ class SqliteClipStorage(dbFile: File) : ClipStorage {
         }
     }
 
+    override fun updateContent(id: Long, update: ContentUpdate): Boolean {
+        // أعمدة النص فقط: الهوية وتاريخا الإنشاء والتحديث والتثبيت وموضعه تبقى كما هي.
+        val values = ContentValues()
+        values.put("line_count", update.lineCount)
+        values.put("char_count", update.charCount)
+        values.put("byte_count", update.byteCount)
+        values.put("content_hash", update.hash)
+        values.put("preview", update.preview)
+        values.put("body_file", update.bodyFile)
+
+        return db.update("clips", values, "id = ?", arrayOf(id.toString())) > 0
+    }
+
     override fun delete(id: Long) {
         db.delete("clips", "id = ?", arrayOf(id.toString()))
     }

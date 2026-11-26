@@ -74,6 +74,73 @@ class ClipRepository(
         }
     }
 
+    /**
+     * تعديل نص مقطع قائم بالمعرّف نفسه (شاشة التعديل): تُطبَّق الحدود القائمة نفسها (أسطر ونقاط
+     * Unicode وحصة التخزين مع احتساب حجم النص المستبدَل). يُكتب الجسم الجديد بتسلسل الحفظ الذري
+     * في ملف جديد، ثم يُحدَّث السجل في معاملة واحدة (النص والإحصاءات والمعاينة والتجزئة واسم
+     * الملف فقط؛ المعرّف وتاريخ الإنشاء وتاريخ التحديث والتثبيت وموضعه كما هي، فيبقى ترتيبه)،
+     * ثم يُحذف الجسم القديم. إن فشل شيء قبل المعاملة يبقى النص القديم سليمًا.
+     * لا يُقصّ النص ولا يُغيَّر. تطابق نص مع مقطع آخر لا يُرفض (مسألة مفتوحة بانتظار قرار).
+     */
+    fun updateText(id: Long, text: String): UpdateResult {
+        val meta = storage.get(id) ?: return UpdateResult.NotFound
+        val stats = ClipLimits.statsOf(text)
+
+        ClipLimits.checkPerClip(stats)?.let {
+            return UpdateResult.Rejected(it)
+        }
+
+        ClipLimits.checkCapacity(
+            stats,
+            storage.count(),
+            storage.totalBytes(),
+            false,
+            meta.byteCount
+        )?.let {
+            return UpdateResult.Rejected(it)
+        }
+
+        var temp: String? = null
+        var finalName: String? = null
+
+        try {
+            val hash = hasher(text)
+            val tempName = bodies.writeTemp(text)
+            temp = tempName
+
+            val target = bodies.newFinalName()
+            finalName = target
+
+            bodies.commitTemp(tempName, target)
+            temp = null
+
+            val update = ContentUpdate(
+                lineCount = stats.lines,
+                charCount = stats.codePoints,
+                byteCount = stats.bytes,
+                hash = hash,
+                preview = UnicodeText.preview(text),
+                bodyFile = target
+            )
+
+            val updated = storage.inTransaction { storage.updateContent(id, update) }
+
+            if (!updated) {
+                quietly { bodies.deleteBody(target) }
+                return UpdateResult.NotFound
+            }
+
+            quietly { bodies.deleteBody(meta.bodyFile) }
+
+            return UpdateResult.Updated(id)
+        } catch (e: Exception) {
+            temp?.let { quietly { bodies.deleteTemp(it) } }
+            finalName?.let { quietly { bodies.deleteBody(it) } }
+
+            return UpdateResult.Failed
+        }
+    }
+
     fun snapshot(): ClipSnapshot {
         val items = ClipOrdering.sorted(storage.all())
 

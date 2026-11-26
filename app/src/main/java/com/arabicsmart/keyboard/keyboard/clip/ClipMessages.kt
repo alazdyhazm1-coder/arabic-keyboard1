@@ -7,6 +7,7 @@ object ClipMessages {
 
     const val PASSWORD_BLOCKED = "الحافظة معطّلة في حقول كلمات المرور."
     const val CLIP_MISSING = "تعذر قراءة نص المقطع."
+    const val EDIT_OPEN_FAILED = "تعذر فتح شاشة التعديل."
     const val EMPTY_LIST = "لا توجد مقاطع محفوظة بعد."
     const val EMPTY_LIST_DISABLED = "لا توجد مقاطع. فعّل الالتقاط لحفظ ما تنسخه."
     const val SAVE_FAILED = "تعذر حفظ المقطع."

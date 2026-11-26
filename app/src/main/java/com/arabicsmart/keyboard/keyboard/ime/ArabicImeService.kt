@@ -31,6 +31,7 @@ import com.arabicsmart.keyboard.clip.ClipMessages
 import com.arabicsmart.keyboard.clip.ClipPaster
 import com.arabicsmart.keyboard.clip.ClipboardPanel
 import com.arabicsmart.keyboard.clip.ClipUiMode
+import com.arabicsmart.keyboard.settings.ClipEditActivity
 import com.arabicsmart.keyboard.clip.ClipUiTransitions
 import com.arabicsmart.keyboard.clip.ClipViewerPanel
 import com.arabicsmart.keyboard.clip.ViewerOverlay
@@ -747,6 +748,15 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
                     openViewer(id, null)
                 }
 
+                override fun onEdit(id: Long) {
+                    openEditScreen(id)
+                }
+
+                override fun onShare(id: Long) {
+                    // المشاركة من البطاقة تعيد استخدام مسار العارض (تأكيد وخصوصية) دون مسار موازٍ.
+                    openViewer(id, null, true)
+                }
+
                 override fun onResume(state: ViewerState) {
                     openViewer(state.clipId, state)
                 }
@@ -792,7 +802,19 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
         viewerPanel = null
     }
 
-    private fun openViewer(id: Long, restore: ViewerState?) {
+    /**
+     * يفتح شاشة التعديل المستقلة: المعرّف فقط في الـIntent، ولا يمرّر نصًا. بعد الإطلاق لا
+     * علاقة للخدمة بالتحرير ولا بالحفظ.
+     */
+    private fun openEditScreen(id: Long) {
+        try {
+            startActivity(ClipEditActivity.intent(this, id).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        } catch (e: Exception) {
+            setStatus(ClipMessages.EDIT_OPEN_FAILED, true)
+        }
+    }
+
+    private fun openViewer(id: Long, restore: ViewerState?, confirmShare: Boolean = false) {
         val view = keyboardView ?: return
 
         if (passwordField) {
@@ -833,7 +855,8 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
                         false
                     }
                 }
-            }
+            },
+            confirmShare
         )
 
         viewerPanel = panel

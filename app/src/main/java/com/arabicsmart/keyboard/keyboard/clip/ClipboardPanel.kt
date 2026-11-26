@@ -12,9 +12,12 @@ import android.view.ViewGroup
 import android.widget.BaseAdapter
 import android.widget.CheckBox
 import android.widget.FrameLayout
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ListView
+import android.widget.ScrollView
 import android.widget.TextView
+import com.arabicsmart.keyboard.R
 import com.arabicsmart.keyboard.keyboard.KeyboardTheme
 import com.arabicsmart.keyboard.keyboard.ThemeSlot
 import com.arabicsmart.keyboard.keyboard.ToolIds
@@ -37,11 +40,20 @@ class ClipboardPanel(
         fun onPaste(id: Long)
         fun onView(id: Long)
 
+        /** القلم في بطاقة العنصر: فتح شاشة التعديل المستقلة. */
+        fun onEdit(id: Long)
+
+        /** المشاركة من بطاقة العنصر: تُنفَّذ عبر مسار المشاركة القائم في العارض. */
+        fun onShare(id: Long)
+
         /** يطلب المستخدم صراحةً العودة إلى العارض المحفوظ قبل المشاركة. */
         fun onResume(state: ViewerState)
     }
 
-    val view = LinearLayout(context)
+    /** جذر اللوحة: يحمل المحتوى وطبقة البطاقة المنبثقة فوقه (داخل نافذة لوحة المفاتيح نفسها). */
+    val view = FrameLayout(context)
+
+    private val content = LinearLayout(context)
 
     private val main = Handler(Looper.getMainLooper())
     private val theme: KeyboardTheme get() = themeProvider()
@@ -55,6 +67,24 @@ class ClipboardPanel(
     private val selected = HashSet<Long>()
 
     private val adapter = ItemsAdapter()
+
+    // بطاقة العنصر المنبثقة (طبقة داخل اللوحة، ليست Dialog ولا نافذة مستقلة).
+    private var cardLayer: FrameLayout? = null
+    private var cardClipId = NONE
+    private var cardBody: TextView? = null
+    private var cardHint: TextView? = null
+    private var cardPinButton: ImageView? = null
+    private var cardDeleteButton: ImageView? = null
+    private var cardDeleteArmed = false
+
+    // يُسجَّل عند ارتباط اللوحة بالنافذة ويُلغى عند فصلها (تحديث القائمة بعد تعديل خارجي).
+    private val changeListener: () -> Unit = {
+        reload()
+
+        if (cardLayer != null) {
+            loadCardText()
+        }
+    }
 
     private lateinit var manageButton: TextView
     private lateinit var captureButton: TextView
@@ -163,20 +193,20 @@ class ClipboardPanel(
     // ------------------------------------------------------------------
 
     private fun build() {
-        view.orientation = LinearLayout.VERTICAL
-        view.layoutDirection = View.LAYOUT_DIRECTION_RTL
-        view.setBackgroundColor(color(ThemeSlot.KEYBOARD_BG))
-        view.setPadding(dp(4), dp(2), dp(4), dp(2))
+        content.orientation = LinearLayout.VERTICAL
+        content.layoutDirection = View.LAYOUT_DIRECTION_RTL
+        content.setBackgroundColor(color(ThemeSlot.KEYBOARD_BG))
+        content.setPadding(dp(4), dp(2), dp(4), dp(2))
 
-        view.addView(buildTopBar())
+        content.addView(buildTopBar())
 
         disclosureCard = buildDisclosure()
-        view.addView(disclosureCard)
+        content.addView(disclosureCard)
 
         resumeCard = buildResumeCard()
-        view.addView(resumeCard)
+        content.addView(resumeCard)
 
-        view.addView(buildStatusBlock())
+        content.addView(buildStatusBlock())
 
         val frame = FrameLayout(context)
 
@@ -204,10 +234,28 @@ class ClipboardPanel(
             )
         )
 
-        view.addView(frame, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+        content.addView(frame, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
 
         manageBar = buildManageBar()
-        view.addView(manageBar)
+        content.addView(manageBar)
+
+        view.addView(
+            content,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        )
+
+        view.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
+            override fun onViewAttachedToWindow(v: View) {
+                manager.addChangeListener(changeListener)
+            }
+
+            override fun onViewDetachedFromWindow(v: View) {
+                manager.removeChangeListener(changeListener)
+            }
+        })
 
         refreshChrome()
     }
@@ -479,6 +527,7 @@ class ClipboardPanel(
                 applySnapshot(snapshot)
                 refreshChrome()
                 adapter.notifyDataSetChanged()
+                refreshCardState()
             }
         }
     }
@@ -593,6 +642,17 @@ class ClipboardPanel(
             card.addView(actionsRow(meta))
         }
 
+        // الضغط المطوّل يفتح بطاقة العنصر؛ الضغط العادي يبقى كما هو (لصق أو تحديد في الإدارة).
+        card.isLongClickable = true
+        card.setOnLongClickListener {
+            if (manageMode) {
+                false
+            } else {
+                openCard(meta.id)
+                true
+            }
+        }
+
         card.setOnClickListener {
             if (manageMode) {
                 if (!selected.add(meta.id)) {
@@ -652,7 +712,249 @@ class ClipboardPanel(
         return row
     }
 
+    // ------------------------------------------------------------------
+    // بطاقة العنصر المنبثقة (ضغط مطوّل)
+    // ------------------------------------------------------------------
+
+    private enum class CardAction(val icon: Int, val description: String) {
+        DELETE(R.drawable.ic_clip_delete, "حذف"),
+        SHARE(R.drawable.ic_clip_share, "مشاركة"),
+        EDIT(R.drawable.ic_clip_edit, "تعديل"),
+        PIN(R.drawable.ic_clip_pin, "تثبيت"),
+        SEND(R.drawable.ic_clip_send, "إرسال")
+    }
+
+    private fun iconButton(
+        icon: Int,
+        description: String,
+        onClick: () -> Unit
+    ): ImageView {
+        val style = theme.toolStyle(ToolIds.CLIPBOARD)
+        val b = ImageView(context)
+
+        b.setImageResource(icon)
+        b.setColorFilter(style.icon)
+        b.contentDescription = description
+        b.background = rounded(style.background)
+        b.scaleType = ImageView.ScaleType.CENTER_INSIDE
+        b.setPadding(dp(10), dp(8), dp(10), dp(8))
+        b.setOnClickListener { onClick() }
+
+        return b
+    }
+
+    private fun openCard(id: Long) {
+        closeCard()
+
+        cardClipId = id
+
+        val layer = FrameLayout(context)
+        layer.setBackgroundColor(SCRIM_COLOR)
+
+        // الضغط خارج البطاقة يغلقها فقط ولا ينفذ أي إجراء (ولا يصل إلى القائمة تحتها).
+        layer.isClickable = true
+        layer.setOnClickListener { closeCard() }
+
+        val card = LinearLayout(context)
+        card.orientation = LinearLayout.VERTICAL
+        card.layoutDirection = View.LAYOUT_DIRECTION_RTL
+        card.background = rounded(color(ThemeSlot.KEYBOARD_BG), 10)
+        card.setPadding(dp(8), dp(6), dp(8), dp(6))
+        card.isClickable = true // يستهلك اللمس داخلها فلا يغلقها.
+
+        // أعلى البطاقة: زر «×».
+        val top = LinearLayout(context)
+        top.orientation = LinearLayout.HORIZONTAL
+        top.gravity = Gravity.CENTER_VERTICAL
+
+        val close = iconButton(R.drawable.ic_clip_close, "إغلاق") { closeCard() }
+        top.addView(close, LinearLayout.LayoutParams(dp(40), dp(32)))
+
+        card.addView(top)
+
+        // النص الكامل بعدة أسطر مع تمرير عمودي (لا مقتطف القائمة ولا اقتطاع صامت).
+        val body = text(15f, ThemeSlot.KEY_TEXT)
+        body.text = ClipEditMessages.CARD_LOADING
+        body.setPadding(dp(4), dp(4), dp(4), dp(4))
+        body.textAlignment = View.TEXT_ALIGNMENT_TEXT_START
+
+        val scroll = ScrollView(context)
+        scroll.addView(
+            body,
+            ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        )
+
+        card.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+
+        val hint = text(11f, ThemeSlot.WARNING_TEXT)
+        hint.visibility = View.GONE
+        card.addView(hint)
+
+        // شريط الإجراءات: حذف، مشاركة، قلم، تثبيت، إرسال (الأول عند أقصى اليمين في RTL).
+        val actions = LinearLayout(context)
+        actions.orientation = LinearLayout.HORIZONTAL
+        actions.layoutDirection = View.LAYOUT_DIRECTION_RTL
+
+        for (action in CARD_ACTIONS) {
+            val button = iconButton(action.icon, action.description) { onCardAction(action) }
+
+            if (action == CardAction.PIN) {
+                cardPinButton = button
+            }
+
+            if (action == CardAction.DELETE) {
+                cardDeleteButton = button
+            }
+
+            actions.addView(
+                button,
+                LinearLayout.LayoutParams(0, dp(44), 1f).also { it.setMargins(dp(2), dp(4), dp(2), 0) }
+            )
+        }
+
+        card.addView(actions)
+
+        layer.addView(
+            card,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            ).also { it.setMargins(dp(8), dp(8), dp(8), dp(8)) }
+        )
+
+        view.addView(
+            layer,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        )
+
+        cardLayer = layer
+        cardBody = body
+        cardHint = hint
+
+        refreshCardState()
+        loadCardText()
+    }
+
+    private fun closeCard() {
+        cardLayer?.let {
+            view.removeView(it)
+        }
+
+        cardLayer = null
+        cardBody = null
+        cardHint = null
+        cardPinButton = null
+        cardDeleteButton = null
+        cardDeleteArmed = false
+        cardClipId = NONE
+    }
+
+    /** يقرأ النص الكامل الحالي من المستودع في كل فتح (فيظهر النص المحدّث بعد التعديل). */
+    private fun loadCardText() {
+        val id = cardClipId
+
+        if (id == NONE) {
+            return
+        }
+
+        manager.run({ it.readText(id) }) { text ->
+            val body = cardBody
+
+            if (body != null && cardClipId == id) {
+                body.text = text ?: ClipMessages.CLIP_MISSING
+            }
+        }
+    }
+
+    private fun refreshCardState() {
+        if (cardLayer == null) {
+            return
+        }
+
+        val pinned = items.firstOrNull { it.id == cardClipId }?.pinned == true
+
+        cardPinButton?.background = rounded(
+            if (pinned) color(ThemeSlot.POPUP_HIGHLIGHT) else theme.toolStyle(ToolIds.CLIPBOARD).background
+        )
+
+        cardPinButton?.contentDescription = if (pinned) "إلغاء التثبيت" else "تثبيت"
+    }
+
+    private fun onCardAction(action: CardAction) {
+        val id = cardClipId
+
+        if (id == NONE) {
+            return
+        }
+
+        when (action) {
+            CardAction.DELETE -> deleteFromCard(id)
+
+            CardAction.SHARE -> {
+                closeCard()
+                callbacks.onShare(id)
+            }
+
+            CardAction.EDIT -> {
+                closeCard()
+                callbacks.onEdit(id)
+            }
+
+            CardAction.PIN -> {
+                val pinned = items.firstOrNull { it.id == id }?.pinned == true
+                manager.run({ it.setPinned(id, !pinned) }) { reload() }
+            }
+
+            CardAction.SEND -> {
+                // مسار اللصق القائم نفسه (InputConnection الخدمة، مع رمز الإدخال عند الضغط).
+                closeCard()
+                callbacks.onPaste(id)
+            }
+        }
+    }
+
+    /** حذف بتأكيد من خطوتين كما في القائمة (سياسة الحذف المعتمدة). */
+    private fun deleteFromCard(id: Long) {
+        val layer = cardLayer
+
+        if (cardDeleteArmed) {
+            cardDeleteArmed = false
+            closeCard()
+            manager.run({ it.delete(id) }) { reload() }
+            return
+        }
+
+        cardDeleteArmed = true
+        cardDeleteButton?.background = rounded(DANGER_COLOR)
+        cardHint?.text = ClipEditMessages.CARD_DELETE_CONFIRM
+        cardHint?.visibility = View.VISIBLE
+
+        main.postDelayed({
+            if (cardLayer === layer && cardDeleteArmed) {
+                cardDeleteArmed = false
+                cardDeleteButton?.background = rounded(theme.toolStyle(ToolIds.CLIPBOARD).background)
+                cardHint?.visibility = View.GONE
+            }
+        }, CONFIRM_MS)
+    }
+
     companion object {
+        /** ترتيب أزرار البطاقة (الأول عند أقصى اليمين في الاتجاه RTL). */
+        private val CARD_ACTIONS = listOf(
+            CardAction.DELETE,
+            CardAction.SHARE,
+            CardAction.EDIT,
+            CardAction.PIN,
+            CardAction.SEND
+        )
+
+        private const val SCRIM_COLOR = 0x99000000.toInt()
         private const val NONE = -1L
         private const val CONFIRM_MS = 4000L
         private const val DANGER_COLOR = 0xFFB71C1C.toInt()

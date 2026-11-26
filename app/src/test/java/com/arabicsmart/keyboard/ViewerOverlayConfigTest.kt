@@ -89,7 +89,7 @@ class ViewerOverlayConfigTest {
         val manifest = read("src/main/AndroidManifest.xml")
 
         assertFalse(manifest.contains("android.permission.INTERNET"))
-        assertEquals(2, Regex("<activity").findAll(manifest).count())
+        assertEquals(3, Regex("<activity").findAll(manifest).count())
         assertEquals(1, Regex("<provider").findAll(manifest).count())
     }
 
