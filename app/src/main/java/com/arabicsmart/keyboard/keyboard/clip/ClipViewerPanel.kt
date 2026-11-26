@@ -158,11 +158,11 @@ class ClipViewerPanel(
 
         b.text = label
         b.gravity = Gravity.CENTER
-        b.textSize = 12f
+        b.textSize = 14f
         b.isSingleLine = true
         b.setTextColor(style.icon)
         b.background = rounded(style.background)
-        b.setPadding(dp(6), dp(6), dp(6), dp(6))
+        b.setPadding(dp(8), dp(10), dp(8), dp(10))
         b.setOnClickListener { onClick() }
 
         return b
@@ -193,16 +193,17 @@ class ClipViewerPanel(
         view.orientation = LinearLayout.VERTICAL
         view.layoutDirection = View.LAYOUT_DIRECTION_RTL
         view.setBackgroundColor(color(ThemeSlot.KEYBOARD_BG))
-        view.setPadding(dp(4), dp(2), dp(4), dp(2))
+        view.setPadding(dp(8), dp(6), dp(8), dp(6))
 
         // الشريط العلوي: رجوع، مؤشر الأسطر، مشاركة.
         val top = LinearLayout(context)
         top.orientation = LinearLayout.HORIZONTAL
         top.gravity = Gravity.CENTER_VERTICAL
 
-        val back = button("رجوع") { callbacks.onBack() }
+        // السهم يتجه يمينًا في واجهة RTL (يظهر عند أقصى اليمين قبل كلمة «رجوع»).
+        val back = button("→  رجوع") { callbacks.onBack() }
 
-        infoText = label(12f, ThemeSlot.KEY_TEXT)
+        infoText = label(14f, ThemeSlot.KEY_TEXT)
         infoText.gravity = Gravity.CENTER
 
         shareButton = button("مشاركة") { onShareClick() }
@@ -224,7 +225,7 @@ class ClipViewerPanel(
         scrollView.isFillViewport = true
 
         textView = ViewerTextView(context) { copySelection() }
-        textView.textSize = 14f
+        textView.textSize = 17f
         textView.setTextColor(color(ThemeSlot.KEY_TEXT))
         textView.textDirection = View.TEXT_DIRECTION_FIRST_STRONG
         textView.textAlignment = View.TEXT_ALIGNMENT_TEXT_START

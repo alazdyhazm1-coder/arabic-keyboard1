@@ -30,7 +30,10 @@ import com.arabicsmart.keyboard.clip.ClipManager
 import com.arabicsmart.keyboard.clip.ClipMessages
 import com.arabicsmart.keyboard.clip.ClipPaster
 import com.arabicsmart.keyboard.clip.ClipboardPanel
+import com.arabicsmart.keyboard.clip.ClipUiMode
+import com.arabicsmart.keyboard.clip.ClipUiTransitions
 import com.arabicsmart.keyboard.clip.ClipViewerPanel
+import com.arabicsmart.keyboard.clip.ViewerOverlay
 import com.arabicsmart.keyboard.clip.FieldKey
 import com.arabicsmart.keyboard.clip.ShareFiles
 import com.arabicsmart.keyboard.clip.ShareReturn
@@ -699,7 +702,7 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
     override fun onClipboardClick() {
         val view = keyboardView ?: return
 
-        if (view.isPanelOpen()) {
+        if (ClipUiTransitions.onClipboardButton(currentUiMode(view)) == ClipUiMode.NORMAL) {
             closeClipPanels()
             return
         }
@@ -712,10 +715,17 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
         showClipList()
     }
 
+    private fun currentUiMode(view: KeyboardView): ClipUiMode = when {
+        view.isOverlayOpen() -> ClipUiMode.VIEWER
+        view.isPanelOpen() -> ClipUiMode.LIST
+        else -> ClipUiMode.NORMAL
+    }
+
     private fun showClipList(resume: ViewerState? = null) {
         val view = keyboardView ?: return
 
         disposeViewer()
+        view.closeOverlay()
 
         val panel = ClipboardPanel(
             this,
@@ -750,7 +760,31 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
     /** يُغلق أي لوحة حافظة (قائمة أو عارض) ويُلغي عمليات العارض الجارية. */
     private fun closeClipPanels() {
         disposeViewer()
+        keyboardView?.closeOverlay()
         keyboardView?.closePanel()
+    }
+
+    /**
+     * عند فتح العارض الكبير تتمدد نافذة الإدخال إلى أعلى فقط، ويبقى تطبيق المضيف بحجمه كما مع لوحة
+     * المفاتيح العادية (لا تغيير في حجمه ولا في حقله). تُلمس منطقة العارض بالكامل (FRAME)، وتُزاد
+     * insets المحتوى بمقدار ما فوق المفاتيح. بلا عارض يبقى سلوك الخدمة الافتراضي كما هو.
+     */
+    override fun onComputeInsets(outInsets: InputMethodService.Insets) {
+        super.onComputeInsets(outInsets)
+
+        val above = keyboardView?.aboveKeyboardPx() ?: 0
+
+        if (above > 0) {
+            val adjusted = ViewerOverlay.insets(
+                outInsets.contentTopInsets,
+                outInsets.visibleTopInsets,
+                above
+            )
+
+            outInsets.contentTopInsets = adjusted.contentTop
+            outInsets.visibleTopInsets = adjusted.visibleTop
+            outInsets.touchableInsets = InputMethodService.Insets.TOUCHABLE_INSETS_FRAME
+        }
     }
 
     private fun disposeViewer() {
@@ -767,6 +801,7 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
         }
 
         disposeViewer()
+        view.closePanel()
 
         val panel = ClipViewerPanel(
             this,
@@ -776,6 +811,7 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
             restore,
             object : ClipViewerPanel.Callbacks {
                 override fun onBack() {
+                    // من العارض إلى قائمة الحافظة (ClipUiTransitions.onBack).
                     showClipList()
                 }
 
@@ -801,7 +837,7 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
         )
 
         viewerPanel = panel
-        view.showPanel(panel.view)
+        view.showOverlay(panel.view)
     }
 
     private fun pasteClip(id: Long, tokenAtClick: Int) {
