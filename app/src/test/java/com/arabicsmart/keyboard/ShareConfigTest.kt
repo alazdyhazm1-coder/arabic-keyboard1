@@ -118,7 +118,7 @@ class ShareConfigTest {
         assertTrue(panel.contains("override fun onTextContextMenuItem"))
         assertTrue(panel.contains("android.R.id.copy, android.R.id.cut"))
         assertTrue(panel.contains("android.R.id.shareText"))
-        assertTrue(panel.contains("override fun startDragAndDrop"))
+        assertTrue(panel.contains("override fun performLongClick"))
         assertTrue(panel.contains("textView = ViewerTextView(context) { copySelection() }"))
 
         // لا يصل نسخ TextView الافتراضي إلا في فرع else لعناصر غير النسخ.

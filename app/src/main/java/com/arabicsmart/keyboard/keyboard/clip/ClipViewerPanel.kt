@@ -999,7 +999,7 @@ class ClipViewerPanel(
 /**
  * TextView يعترض كل مسارات النسخ الافتراضية التي لا تمر بقائمة التحديد: اختصار Ctrl+C
  * من لوحة مفاتيح فعلية، وإجراءات إمكانية الوصول (ACTION_COPY)، وإجراء المشاركة النصية، وسحب
- * النص المحدد وإفلاته في تطبيق آخر. كلها تُوجَّه إلى مسار النسخ المخصص (OWN_LABEL وحد 50,000
+ * النص المحدد وإفلاته في تطبيق آخر (بمنع الضغطة الطويلة داخل التحديد). كلها تُوجَّه إلى مسار النسخ المخصص (OWN_LABEL وحد 50,000
  * نقطة وتوسيع حدود Unicode) أو تُمنع؛ فلا ينسخ TextView نصًا بنفسه أبدًا.
  */
 private class ViewerTextView(
@@ -1021,10 +1021,15 @@ private class ViewerTextView(
         }
     }
 
-    override fun startDragAndDrop(
-        data: ClipData,
-        shadowBuilder: View.DragShadowBuilder,
-        myLocalState: Any?,
-        flags: Int
-    ): Boolean = false
+    /**
+     * View.startDragAndDrop نهائي (final) فلا يُستبدل. السحب يبدأ من ضغطة طويلة داخل تحديد
+     * قائم، فتُمنع تلك الضغطة عند وجود تحديد (الضغطة الأولى التي تنشئ التحديد تعمل كالمعتاد).
+     */
+    override fun performLongClick(): Boolean {
+        if (hasSelection()) {
+            return true
+        }
+
+        return super.performLongClick()
+    }
 }
