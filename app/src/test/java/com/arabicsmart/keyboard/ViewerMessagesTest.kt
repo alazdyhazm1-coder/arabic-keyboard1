@@ -39,6 +39,44 @@ class ViewerMessagesTest {
     }
 
     @Test
+    fun metadataNoticeForLinesOnly() {
+        val n = ViewerMessages.metadataNotice(10, 12, 500L, 500L)!!
+
+        assertTrue(n.contains("عدد الأسطر الفعلي (10)"))
+        assertTrue(n.contains("(12)"))
+        assertTrue(!n.contains("حجم الملف"))
+    }
+
+    @Test
+    fun metadataNoticeForSizeOnly() {
+        val n = ViewerMessages.metadataNotice(10, 10, 600L, 500L)!!
+
+        assertTrue(n.contains("حجم الملف الفعلي (600 بايت)"))
+        assertTrue(n.contains("(500 بايت)"))
+        assertTrue(!n.contains("عدد الأسطر"))
+    }
+
+    @Test
+    fun metadataNoticeForBoth() {
+        val n = ViewerMessages.metadataNotice(10, 12, 600L, 500L)!!
+
+        assertTrue(n.contains("عدد الأسطر"))
+        assertTrue(n.contains("حجم الملف"))
+    }
+
+    @Test
+    fun metadataNoticeIsNullWhenConsistent() {
+        assertEquals(null, ViewerMessages.metadataNotice(10, 10, 500L, 500L))
+    }
+
+    @Test
+    fun resumePromptDoesNotClaimSameFieldAndSaysNotAutoOpened() {
+        assertTrue(ViewerMessages.RESUME_PROMPT.contains("لا يمكن التأكد"))
+        assertTrue(ViewerMessages.RESUME_PROMPT.contains("لم يُفتح"))
+        assertTrue(ViewerMessages.RESUME_PROMPT.contains("متابعة العرض"))
+    }
+
+    @Test
     fun lineLimitMessageMentionsTenThousand() {
         assertTrue(ViewerMessages.TOO_MANY_LINES.contains("10,000"))
     }

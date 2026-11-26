@@ -223,7 +223,7 @@ class ClipViewerPanel(
         scrollView = ScrollView(context)
         scrollView.isFillViewport = true
 
-        textView = TextView(context)
+        textView = ViewerTextView(context) { copySelection() }
         textView.textSize = 14f
         textView.setTextColor(color(ThemeSlot.KEY_TEXT))
         textView.textDirection = View.TEXT_DIRECTION_FIRST_STRONG
@@ -396,9 +396,13 @@ class ClipViewerPanel(
             is OpenOutcome.Ready -> {
                 index = outcome.index
 
-                if (!outcome.index.matchesMetadata(outcome.metaLines, outcome.metaBytes)) {
-                    fixedNotice = ViewerMessages.lineMismatch(outcome.index.lineCount, outcome.metaLines)
-                }
+                // الملف هو المصدر الفعلي للعرض؛ التنبيه يصف الاختلاف الحقيقي (أسطر و/أو حجم).
+                fixedNotice = ViewerMessages.metadataNotice(
+                    outcome.index.lineCount,
+                    outcome.metaLines,
+                    outcome.index.length,
+                    outcome.metaBytes
+                )
 
                 beginFirstBatch(outcome.index)
             }
@@ -763,7 +767,7 @@ class ClipViewerPanel(
         say(ViewerMessages.LOADING, false)
         refreshChrome()
 
-        manager.run<CappedText>({ repo -> readAllJob(repo, ticket.token) }) { result ->
+        manager.run<CappedText?>({ repo -> readAllJob(repo, ticket.token) }) { result ->
             if (!disposed && actionGate.isCurrent(ticket)) {
                 when (result) {
                     is CappedText.Text -> finishCopy(result.text, "النص كاملًا", ViewerMessages.copyAllTooLong())
@@ -796,7 +800,22 @@ class ClipViewerPanel(
             return true
         }
 
-        override fun onPrepareActionMode(mode: ActionMode, menu: Menu): Boolean = false
+        override fun onPrepareActionMode(mode: ActionMode, menu: Menu): Boolean {
+            // لا يبقى في القائمة إلا إجراؤنا (يستبعد أي عناصر يضيفها النظام لاحقًا).
+            var i = menu.size() - 1
+
+            while (i >= 0) {
+                val item = menu.getItem(i)
+
+                if (item.itemId != ID_COPY) {
+                    menu.removeItem(item.itemId)
+                }
+
+                i--
+            }
+
+            return true
+        }
 
         override fun onActionItemClicked(mode: ActionMode, item: MenuItem): Boolean {
             if (item.itemId == ID_COPY) {
@@ -975,4 +994,37 @@ class ClipViewerPanel(
         private const val ID_COPY = 1001
         private const val MAX_GOTO_DIGITS = 6
     }
+}
+
+/**
+ * TextView يعترض كل مسارات النسخ الافتراضية التي لا تمر بقائمة التحديد: اختصار Ctrl+C
+ * من لوحة مفاتيح فعلية، وإجراءات إمكانية الوصول (ACTION_COPY)، وإجراء المشاركة النصية، وسحب
+ * النص المحدد وإفلاته في تطبيق آخر. كلها تُوجَّه إلى مسار النسخ المخصص (OWN_LABEL وحد 50,000
+ * نقطة وتوسيع حدود Unicode) أو تُمنع؛ فلا ينسخ TextView نصًا بنفسه أبدًا.
+ */
+private class ViewerTextView(
+    context: Context,
+    private val onCopy: () -> Unit
+) : TextView(context) {
+
+    override fun onTextContextMenuItem(id: Int): Boolean {
+        return when (id) {
+            android.R.id.copy, android.R.id.cut -> {
+                onCopy()
+                true
+            }
+
+            // مشاركة التحديد خارج مسار المشاركة المؤكَّد وحدّه ممنوعة.
+            android.R.id.shareText -> true
+
+            else -> super.onTextContextMenuItem(id)
+        }
+    }
+
+    override fun startDragAndDrop(
+        data: ClipData,
+        shadowBuilder: View.DragShadowBuilder,
+        myLocalState: Any?,
+        flags: Int
+    ): Boolean = false
 }

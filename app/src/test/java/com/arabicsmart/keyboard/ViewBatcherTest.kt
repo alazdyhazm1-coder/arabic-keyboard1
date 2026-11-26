@@ -17,8 +17,8 @@ import org.junit.Test
 
 class ViewBatcherTest {
 
-    private class Fixture(val bytes: ByteArray) {
-        val source = BytesSource(bytes)
+    private class Fixture(val bytes: ByteArray, chunk: Int = Int.MAX_VALUE) {
+        val source = BytesSource(bytes, chunk)
         val index: ClipLineIndex
 
         init {
@@ -365,6 +365,97 @@ class ViewBatcherTest {
             fail("expected IOException")
         } catch (e: IOException) {
             // المتوقع.
+        }
+    }
+
+    // ---- R2: قراءات جزئية داخل findClusterEnd ----
+
+    private val partialChunks = listOf(1, 2, 3, 7, Int.MAX_VALUE)
+
+    // (علامة مركبة، عدد التكرار) بأحجام UTF-8 مختلفة: 2 و3 و4 بايتات، وتشكيل عربي.
+    private val clusterMarks = listOf(
+        Pair("\u0301", 40_000),
+        Pair("\u064E", 40_000),
+        Pair("\u0E31", 30_000),
+        Pair("\uD834\uDD67", 25_000)
+    )
+
+    @Test
+    fun oversizeClusterEndIsExactWhateverTheSourceReturnsPerRead() {
+        for (chunk in partialChunks) {
+            for ((mark, count) in clusterMarks) {
+                for (pad in 0..1) {
+                    val text = "p".repeat(pad) + "a" + mark.repeat(count) + "yz"
+                    val f = Fixture(text.toByteArray(Charsets.UTF_8), chunk)
+                    val batches = f.all()
+                    val big = batches.filter { it.oversizeCluster }
+                    val label = "chunk=" + chunk + " mark=" + mark.length + " pad=" + pad
+
+                    assertEquals(label, 1, big.size)
+                    assertTrue(label, f.raw(big[0]).startsWith("a"))
+                    assertTrue(label, f.raw(big[0]).endsWith(mark))
+                    assertEquals(label, "yz", f.raw(batches[batches.size - 1]))
+                    // لا بايت مُسقَط ولا مكرر: النهاية عند 'y' تمامًا.
+                    assertEquals(label, f.index.length - 2, big[0].end)
+                    assertTilesWholeFile(f, batches)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun oversizeClusterEndingAtEndOfFileWithPartialReads() {
+        for (chunk in partialChunks) {
+            val text = "a" + "\u0E31".repeat(30_000)
+            val f = Fixture(text.toByteArray(Charsets.UTF_8), chunk)
+            val batches = f.all()
+
+            assertEquals(1, batches.size)
+            assertTrue(batches[0].oversizeCluster)
+            assertEquals(f.index.length, batches[0].end)
+        }
+    }
+
+    @Test
+    fun genuinelyCorruptUtf8InsideTheClusterIsStillRejected() {
+        for (chunk in listOf(1, 3, Int.MAX_VALUE)) {
+            val bytes = ("a" + "\u0301".repeat(40_000)).toByteArray(Charsets.UTF_8)
+            bytes[70_001] = 0xFF.toByte()
+
+            val f = Fixture(bytes, chunk)
+            val result = ViewBatcher.plan(f.source, f.index, 0L)
+
+            assertTrue("chunk=" + chunk, result is PlanResult.Unreadable)
+        }
+    }
+
+    @Test
+    fun truncatedSequenceAtEndOfFileIsRejectedOnlyAfterWaitingForMoreBytes() {
+        val body = ("a" + "\u0301".repeat(40_000)).toByteArray(Charsets.UTF_8)
+        val bytes = body + byteArrayOf(0xE0.toByte())
+
+        for (chunk in listOf(1, 2, Int.MAX_VALUE)) {
+            val f = Fixture(bytes, chunk)
+
+            assertTrue(ViewBatcher.plan(f.source, f.index, 0L) is PlanResult.Unreadable)
+        }
+    }
+
+    @Test
+    fun partialReadsDoNotChangeOrdinaryBatching() {
+        val text = "\u0645".repeat(100_000)
+        val reference = fixture(text).all()
+
+        for (chunk in listOf(1, 3, 7)) {
+            val f = Fixture(text.toByteArray(Charsets.UTF_8), chunk)
+            val batches = f.all()
+
+            assertEquals(reference.size, batches.size)
+
+            for (i in batches.indices) {
+                assertEquals(reference[i].start, batches[i].start)
+                assertEquals(reference[i].end, batches[i].end)
+            }
         }
     }
 

@@ -156,23 +156,36 @@ object ViewBatcher {
         }
 
         var context = tail(window)
-        val chunk = ByteArray(ViewerLimits.READ_BUFFER)
+
+        // مخزن 8 KiB + 3 بايتات لاستكمال تسلسل UTF-8 مقطوع بين قراءتين (القراءة قد تعيد أقل).
+        val chunk = ByteArray(ViewerLimits.READ_BUFFER + 3)
+        var carryLen = 0
 
         while (true) {
             if (cancelled()) {
                 return null
             }
 
-            val n = source.read(readPos, chunk, 0, chunk.size)
+            val n = source.read(readPos, chunk, carryLen, ViewerLimits.READ_BUFFER)
 
             if (n <= 0) {
                 throw IOException("short read")
             }
 
-            val v = Utf8.completePrefix(chunk, n)
+            val total = carryLen + n
+            val chunkPos = readPos - carryLen
+            readPos += n
+
+            val v = Utf8.completePrefix(chunk, total)
 
             if (v == 0) {
-                throw IOException("bad utf8")
+                // تسلسل ناقص: يُعطى فرصة لاستكماله من القراءة التالية، إلا إن كان تالفًا فعلًا.
+                if (total >= 4 || readPos >= len) {
+                    throw IOException("bad utf8")
+                }
+
+                carryLen = total
+                continue
             }
 
             val piece = Utf8.decodeStrict(chunk, 0, v)
@@ -184,16 +197,26 @@ object ViewBatcher {
                 if (UnicodeText.isBoundary(text, k)) {
                     val inPiece = k - context.length
 
-                    return readPos + UnicodeText.utf8Length(piece.subSequence(0, inPiece))
+                    return chunkPos + UnicodeText.utf8Length(piece.subSequence(0, inPiece))
                 }
 
                 k++
             }
 
-            readPos += v
+            // البايتات غير المكتملة تبقى للقراءة التالية دون إسقاط أو تكرار.
+            carryLen = total - v
+
+            if (carryLen > 0) {
+                System.arraycopy(chunk, v, chunk, 0, carryLen)
+            }
+
             context = tail(text)
 
             if (readPos >= len) {
+                if (carryLen > 0) {
+                    throw IOException("truncated utf8")
+                }
+
                 return len
             }
         }

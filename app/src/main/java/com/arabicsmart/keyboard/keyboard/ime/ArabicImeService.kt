@@ -31,6 +31,7 @@ import com.arabicsmart.keyboard.clip.ClipMessages
 import com.arabicsmart.keyboard.clip.ClipPaster
 import com.arabicsmart.keyboard.clip.ClipboardPanel
 import com.arabicsmart.keyboard.clip.ClipViewerPanel
+import com.arabicsmart.keyboard.clip.FieldKey
 import com.arabicsmart.keyboard.clip.ShareFiles
 import com.arabicsmart.keyboard.clip.ShareReturn
 import com.arabicsmart.keyboard.clip.ViewerState
@@ -199,9 +200,18 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
         render()
         refreshToolbar()
 
-        // العودة من نافذة المشاركة: مشروطة بمشاركة معلّقة وبسياق الإدخال نفسه وضمن المدة.
+        // العودة من نافذة المشاركة: عند وجود مشاركة معلّقة وتطابق القرائن وضمن المدة المؤقتة
+        // تُعرض قائمة الحافظة مع اقتراح «متابعة العرض» يؤكده المستخدم، ولا يُفتح العارض تلقائيًا.
         // تُستهلك الحالة في أول بدء إدخال بعد المشاركة، فلا تظهر في سياق لاحق.
-        val key = pkg + ":" + (info?.fieldId ?: 0) + ":" + (info?.inputType ?: 0)
+        // قرائن EditorInfo فقط؛ لا تثبت أن الحقل هو نفسه (انظر FieldKey)، فلا استعادة تلقائية.
+        val key = FieldKey.of(
+            pkg,
+            info?.fieldId ?: 0,
+            info?.fieldName,
+            info?.inputType ?: 0,
+            info?.imeOptions ?: 0,
+            info?.actionId ?: 0
+        )
         shareFieldKey = key
 
         val restoreState: ViewerState? = if (passwordField) {
@@ -214,7 +224,7 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
         if (restoreState != null) {
             keyboardView?.post {
                 if (!passwordField && shareFieldKey == key) {
-                    openViewer(restoreState.clipId, restoreState)
+                    showClipList(restoreState)
                 }
             }
         }
@@ -702,7 +712,7 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
         showClipList()
     }
 
-    private fun showClipList() {
+    private fun showClipList(resume: ViewerState? = null) {
         val view = keyboardView ?: return
 
         disposeViewer()
@@ -726,7 +736,12 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
                 override fun onView(id: Long) {
                     openViewer(id, null)
                 }
-            }
+
+                override fun onResume(state: ViewerState) {
+                    openViewer(state.clipId, state)
+                }
+            },
+            resume
         )
 
         view.showPanel(panel.view)

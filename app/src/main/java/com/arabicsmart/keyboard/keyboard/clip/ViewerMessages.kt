@@ -45,9 +45,30 @@ object ViewerMessages {
 
     fun copied(what: String, codePoints: Int): String = "نُسخ $what ($codePoints نقطة Unicode)."
 
-    fun lineMismatch(actualLines: Int, metaLines: Int): String =
-        "تنبيه: عدد الأسطر الفعلي ($actualLines) يختلف عن المسجّل ($metaLines)؛ " +
-            "يُعرض الملف كما هو."
+    /** تنبيه يصف الاختلاف الفعلي مع البيانات الوصفية (أسطر و/أو حجم)، أو null إن تطابقت. */
+    fun metadataNotice(
+        actualLines: Int,
+        metaLines: Int,
+        actualBytes: Long,
+        metaBytes: Long
+    ): String? {
+        val linesDiffer = actualLines != metaLines
+        val sizeDiffer = actualBytes != metaBytes
+
+        val lines = "عدد الأسطر الفعلي ($actualLines) يختلف عن المسجّل ($metaLines)"
+        val size = "حجم الملف الفعلي ($actualBytes بايت) يختلف عن المسجّل ($metaBytes بايت)"
+
+        return when {
+            linesDiffer && sizeDiffer -> "تنبيه: $lines، و$size؛ يُعرض الملف كما هو."
+            linesDiffer -> "تنبيه: $lines؛ يُعرض الملف كما هو."
+            sizeDiffer -> "تنبيه: $size؛ يُعرض الملف كما هو."
+            else -> null
+        }
+    }
+
+    const val RESUME_PROMPT =
+        "كنت تعرض مقطعًا قبل المشاركة. لا يمكن التأكد أن هذا هو الحقل نفسه، لذلك لم يُفتح " +
+            "العارض تلقائيًا. اضغط «متابعة العرض» إن أردت العودة إليه."
 
     fun invalidLine(lineCount: Int): String = "رقم سطر غير صالح (من 1 إلى $lineCount)."
 

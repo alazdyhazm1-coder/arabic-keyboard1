@@ -107,6 +107,56 @@ class ShareConfigTest {
         // لا مسار نسخ آخر يتجاوز التسمية.
         assertEquals(1, Regex("setPrimaryClip").findAll(panel).count())
         assertEquals(1, Regex("newPlainText").findAll(panel).count())
-        assertFalse(panel.contains("android.R.id.copy"))
+    }
+
+    @Test
+    fun everyTextViewCopyPathIsRoutedToTheSafeCustomCopy() {
+        val panel = read("src/main/java/com/arabicsmart/keyboard/keyboard/clip/ClipViewerPanel.kt")
+
+        // قائمة التحديد، ثم الاختصارات وإمكانية الوصول (onTextContextMenuItem)، ثم السحب والإفلات.
+        assertTrue(panel.contains("customSelectionActionModeCallback = SelectionCallback()"))
+        assertTrue(panel.contains("override fun onTextContextMenuItem"))
+        assertTrue(panel.contains("android.R.id.copy, android.R.id.cut"))
+        assertTrue(panel.contains("android.R.id.shareText"))
+        assertTrue(panel.contains("override fun startDragAndDrop"))
+        assertTrue(panel.contains("textView = ViewerTextView(context) { copySelection() }"))
+
+        // لا يصل نسخ TextView الافتراضي إلا في فرع else لعناصر غير النسخ.
+        assertEquals(1, Regex("super\\.onTextContextMenuItem").findAll(panel).count())
+        assertFalse(panel.contains("textView.copy"))
+    }
+
+    @Test
+    fun noTextViewIdSoProcessTextActionsStayDisabled() {
+        val panel = read("src/main/java/com/arabicsmart/keyboard/keyboard/clip/ClipViewerPanel.kt")
+
+        assertFalse(panel.contains("textView.id ="))
+        assertFalse(panel.contains("setId("))
+    }
+
+    @Test
+    fun runCallForCopyAllDeclaresTheNullableResultType() {
+        val panel = read("src/main/java/com/arabicsmart/keyboard/keyboard/clip/ClipViewerPanel.kt")
+
+        assertTrue(panel.contains("manager.run<CappedText?>"))
+        assertFalse(panel.contains("manager.run<CappedText>"))
+        assertFalse(panel.contains("!!"))
+    }
+
+    @Test
+    fun metadataNoticeIsUsedInsteadOfLinesOnlyWarning() {
+        val panel = read("src/main/java/com/arabicsmart/keyboard/keyboard/clip/ClipViewerPanel.kt")
+
+        assertTrue(panel.contains("ViewerMessages.metadataNotice("))
+        assertFalse(panel.contains("lineMismatch"))
+    }
+
+    @Test
+    fun shareReturnOnlyOffersResumeAndNeverOpensTheViewerAutomatically() {
+        val service = read("src/main/java/com/arabicsmart/keyboard/keyboard/ime/ArabicImeService.kt")
+
+        assertTrue(service.contains("showClipList(restoreState)"))
+        assertFalse(service.contains("openViewer(restoreState"))
+        assertTrue(service.contains("FieldKey.of("))
     }
 }
