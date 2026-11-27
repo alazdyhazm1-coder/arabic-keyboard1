@@ -224,7 +224,9 @@ class ClipEditConfigTest {
         assertFalse(p.contains("PopupWindow"))
         assertFalse(p.contains("startActivity"))
         assertFalse(p.contains("WindowManager"))
-        assertTrue(p.contains("card.setOnLongClickListener") || p.contains("card.isLongClickable = true"))
+        // الضغط المطوّل على منطقة النص يفتح البطاقة (بعد نقل المعالج من الصف إلى النص).
+        assertTrue(p.contains("column.setOnLongClickListener"))
+        assertTrue(p.contains("openCard(meta.id)"))
         assertTrue(p.contains("view.addView(\n            layer,"))
     }
 
