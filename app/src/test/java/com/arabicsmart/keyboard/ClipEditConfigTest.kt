@@ -207,7 +207,8 @@ class ClipEditConfigTest {
         assertTrue(a.contains("ClipEditLogic.startSnapshot(retained, fromBundle)"))
         assertTrue(a.contains("editText.isSaveEnabled = false"))
         // loadFromStorage يُستدعى فقط في فرع عدم وجود حالة.
-        assertEquals(2, Regex("loadFromStorage\\(\\)").findAll(a).count())
+        // تعريف + استدعاء في onCreate (حين لا توجد حالة محتفظ بها) + استدعاء عند الانتقال إلى عنصر آخر.
+        assertEquals(3, Regex("loadFromStorage\\(\\)").findAll(a).count())
         assertTrue(a.contains("lastNonConfigurationInstance as? ClipEditSession"))
         assertTrue(a.contains("session.attach { result -> onSaveResult(result) }"))
         assertTrue(a.contains("session.detach()"))

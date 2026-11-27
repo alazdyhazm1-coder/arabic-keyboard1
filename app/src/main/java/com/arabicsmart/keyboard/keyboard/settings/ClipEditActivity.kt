@@ -58,6 +58,15 @@ class ClipEditActivity : Activity() {
     private var discardDialog: AlertDialog? = null
     private var backCallback: Any? = null
 
+    // رمز يرفع عند كل تحميل من التخزين: نتيجة تحميل عنصر سابق (A) لا تُطبَّق بعد الانتقال إلى B.
+    private var loadToken = 0
+
+    // الانتقال إلى عنصر آخر: حوار التأكيد وكتابة مسودة العنصر الحالي (الطلب الأحدث يغلب).
+    private var switchDialog: AlertDialog? = null
+    private var pendingId = NO_ID
+    private var switching = false
+    private var switchTarget = NO_ID
+
     private class LoadResult(
         val stored: String?,
         val choice: ClipEditLogic.StartChoice,
@@ -227,6 +236,7 @@ class ClipEditActivity : Activity() {
     private fun loadFromStorage() {
         val id = clipId
         val store = drafts
+        val token = ++loadToken
 
         manager.run<LoadResult>({ repo ->
             val stored = repo.readText(id)
@@ -255,7 +265,7 @@ class ClipEditActivity : Activity() {
                 LoadResult(stored, choice, draft)
             }
         }) { result ->
-            if (!isFinishing && !isDestroyed) {
+            if (token == loadToken && !isFinishing && !isDestroyed) {
                 onLoaded(result)
             }
         }
@@ -417,6 +427,156 @@ class ClipEditActivity : Activity() {
     }
 
     // ------------------------------------------------------------------
+    // الانتقال إلى عنصر آخر أثناء فتح الشاشة
+    // ------------------------------------------------------------------
+
+    /**
+     * يصل Intent جديد إلى النسخة القائمة (إطلاق NEW_TASK من الخدمة والشاشة جذر مهمتها) بدل إنشاء
+     * نسخة جديدة. لا يُستبدل Intent الشاشة ولا يُمس شيء قبل اتخاذ قرار الانتقال.
+     */
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+
+        if (isFinishing || isDestroyed) {
+            return
+        }
+
+        handleOpenRequest(intent.getLongExtra(EXTRA_CLIP_ID, NO_ID))
+    }
+
+    private fun handleOpenRequest(requestedId: Long) {
+        if (requestedId == NO_ID) {
+            return
+        }
+
+        if (switching) {
+            // مسودة العنصر الحالي قيد الكتابة: الطلب الأحدث هو الهدف (وإن كان العنصر الحالي فلا انتقال).
+            switchTarget = requestedId
+            return
+        }
+
+        val current = if (loaded) editText.text.toString() else original
+
+        val decision = ClipEditLogic.onOpenRequest(
+            clipId, requestedId, loaded, session.saving, original, current
+        )
+
+        when (decision) {
+            ClipEditLogic.SwitchDecision.IGNORE -> Unit
+
+            ClipEditLogic.SwitchDecision.STAY_SAME -> cancelPendingSwitch()
+
+            ClipEditLogic.SwitchDecision.BLOCKED_SAVING -> toast(ClipEditMessages.SWITCH_BLOCKED_SAVING)
+
+            ClipEditLogic.SwitchDecision.SWITCH_NOW -> {
+                cancelPendingSwitch()
+                switchTo(requestedId)
+            }
+
+            ClipEditLogic.SwitchDecision.ASK_CONFIRM -> showSwitchDialog(requestedId)
+        }
+    }
+
+    private fun cancelPendingSwitch() {
+        pendingId = NO_ID
+        switchDialog?.dismiss()
+    }
+
+    private fun showSwitchDialog(requestedId: Long) {
+        pendingId = requestedId
+
+        if (switchDialog?.isShowing == true) {
+            return
+        }
+
+        discardDialog?.dismiss()
+
+        switchDialog = AlertDialog.Builder(this)
+            .setTitle(ClipEditMessages.SWITCH_TITLE)
+            .setMessage(ClipEditMessages.SWITCH_MESSAGE)
+            .setPositiveButton(ClipEditMessages.SWITCH_SAVE_DRAFT) { _, _ -> confirmSwitch() }
+            .setNegativeButton(ClipEditMessages.KEEP_EDITING) { dialog, _ -> dialog.dismiss() }
+            .setOnDismissListener { pendingId = NO_ID }
+            .show()
+    }
+
+    /** يكتب مسودة العنصر الحالي أولًا؛ لا انتقال إلا بعد نجاح الكتابة (وإلا يبقى النص في الحقل). */
+    private fun confirmSwitch() {
+        val target = pendingId
+        val snap = snapshot()
+
+        if (target == NO_ID || snap == null) {
+            return
+        }
+
+        val store = drafts
+
+        switching = true
+        switchTarget = target
+        editText.isEnabled = false
+        saveButton.isEnabled = false
+
+        manager.run<Boolean>({
+            store.write(snap)
+            true
+        }) { ok ->
+            onDraftWritten(ok == true)
+        }
+    }
+
+    private fun onDraftWritten(ok: Boolean) {
+        if (isFinishing || isDestroyed) {
+            return
+        }
+
+        val target = switchTarget
+
+        switching = false
+        switchTarget = NO_ID
+
+        if (!ok) {
+            toast(ClipEditMessages.DRAFT_SAVE_FAILED)
+            markLoaded()
+            return
+        }
+
+        if (target == clipId || target == NO_ID) {
+            // طُلب العنصر الجاري نفسه أثناء الكتابة: لا انتقال.
+            markLoaded()
+            return
+        }
+
+        switchTo(target)
+    }
+
+    /**
+     * يجعل [newId] هو العنصر الجاري فعلًا: جلسة جديدة معزولة، وحالة نظيفة، وIntent محدَّث كي لا
+     * تعيد إعادة الإنشاء (تدوير الشاشة) العنصر القديم. نتيجة تحميل العنصر السابق تُهمل برمز التحميل.
+     */
+    private fun switchTo(newId: Long) {
+        discardDialog?.setOnDismissListener(null)
+        discardDialog?.dismiss()
+        discardDialog = null
+
+        session.detach()
+
+        clipId = newId
+        session = ClipEditSession(newId)
+        original = ""
+        loaded = false
+        firstTapDone = false
+
+        setIntent(ClipEditActivity.intent(this, newId))
+
+        editText.isEnabled = false
+        editText.setText("")
+        saveButton.isEnabled = false
+
+        session.attach { result -> onSaveResult(result) }
+        loadFromStorage()
+    }
+
+    // ------------------------------------------------------------------
     // الرجوع (قرار واحد لكل الوسائل)
     // ------------------------------------------------------------------
 
@@ -488,6 +648,10 @@ class ClipEditActivity : Activity() {
         discardDialog?.dismiss()
         discardDialog = null
 
+        switchDialog?.setOnDismissListener(null)
+        switchDialog?.dismiss()
+        switchDialog = null
+
         if (Build.VERSION.SDK_INT >= 33) {
             (backCallback as? OnBackInvokedCallback)?.let {
                 onBackInvokedDispatcher.unregisterOnBackInvokedCallback(it)
@@ -499,7 +663,7 @@ class ClipEditActivity : Activity() {
 
     companion object {
         const val EXTRA_CLIP_ID = "clip_id"
-        private const val NO_ID = -1L
+        private const val NO_ID = ClipEditLogic.NO_ID
 
         /** نية الفتح: معرّف العنصر فقط، ولا نص في أي حقل. */
         fun intent(context: Context, clipId: Long): Intent =
