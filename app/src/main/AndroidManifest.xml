@@ -17,6 +17,7 @@
         <!-- شاشة تعديل عنصر الحافظة: Activity عادية مستقلة (ليست Dialog ولا شفافة). -->
         <activity
             android:name=".settings.ClipEditActivity"
+            android:enableOnBackInvokedCallback="true"
             android:exported="false"
             android:windowSoftInputMode="adjustResize" />
 

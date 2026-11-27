@@ -41,6 +41,12 @@ data class ContentUpdate(
 
 sealed class UpdateResult {
     data class Updated(val id: Long) : UpdateResult()
+
+    /**
+     * النص الجديد يطابق مقطعًا آخر موجودًا: حُذف المقطع الجاري تعديله ورُفع الموجود
+     * ([existingId]) إلى مقدمة قائمته مع بقاء هويته وتثبيته وبياناته.
+     */
+    data class MergedInto(val existingId: Long) : UpdateResult()
     object NotFound : UpdateResult()
     data class Rejected(val violation: ClipLimits.Violation) : UpdateResult()
     object Failed : UpdateResult()

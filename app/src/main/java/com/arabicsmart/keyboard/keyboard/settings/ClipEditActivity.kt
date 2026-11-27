@@ -18,50 +18,77 @@ import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
+import android.window.OnBackInvokedCallback
+import android.window.OnBackInvokedDispatcher
+import com.arabicsmart.keyboard.clip.ClipDraftStore
 import com.arabicsmart.keyboard.clip.ClipEditLogic
 import com.arabicsmart.keyboard.clip.ClipEditMessages
+import com.arabicsmart.keyboard.clip.ClipEditSaver
+import com.arabicsmart.keyboard.clip.ClipEditSession
 import com.arabicsmart.keyboard.clip.ClipManager
 import com.arabicsmart.keyboard.clip.ClipMessages
+import com.arabicsmart.keyboard.clip.ClipPaths
 import com.arabicsmart.keyboard.clip.EditSnapshot
 import com.arabicsmart.keyboard.clip.EditStateCodec
 import com.arabicsmart.keyboard.clip.UpdateResult
+import java.io.File
 
 /**
  * شاشة تعديل نص عنصر من الحافظة: Activity عادية مستقلة تمامًا عن خدمة لوحة المفاتيح.
  * - يصلها معرّف العنصر فقط (لا نص في الـIntent)، وتقرأ النص من مستودع الحافظة المشترك نفسه
  *   (ClipManager الوحيد في العملية، فلا قاعدة ثانية).
  * - لا تفتح لوحة المفاتيح عند الفتح؛ أول ضغطة تنقل المؤشر إلى النهاية ثم تعمل اللمسات طبيعيًا.
- * - الحفظ يقرأ editText.text.toString() لحظة الضغط، ويكتب عبر المستودع في خيط الحافظة.
+ * - الحفظ يقرأ editText.text.toString() لحظة الضغط، ويكتب عبر جلسة محتفظ بها (ClipEditSession)
+ *   فلا تضيع النتيجة عند تدوير الشاشة أثناء الحفظ.
+ * - مسودة محلية تُكتب عند الإيقاف وتُستعاد بعد موت العملية، دون استبدال نص العنصر المخزّن.
  * - لا تعتمد على أي كائن من خدمة لوحة المفاتيح، فيصح التبديل إلى لوحة أخرى أثناء التحرير.
  */
 class ClipEditActivity : Activity() {
 
     private lateinit var manager: ClipManager
+    private lateinit var drafts: ClipDraftStore
+    private lateinit var session: ClipEditSession
     private lateinit var editText: EditText
     private lateinit var saveButton: Button
 
     private var clipId = NO_ID
     private var original = ""
     private var loaded = false
-    private var saving = false
     private var firstTapDone = false
     private var discardDialog: AlertDialog? = null
+    private var backCallback: Any? = null
+
+    private class LoadResult(
+        val stored: String?,
+        val choice: ClipEditLogic.StartChoice,
+        val draft: EditSnapshot?
+    )
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
         manager = ClipManager.get(this)
+        drafts = ClipDraftStore(File(ClipPaths.root(this), "drafts"))
         clipId = intent?.getLongExtra(EXTRA_CLIP_ID, NO_ID) ?: NO_ID
 
+        @Suppress("DEPRECATION")
+        val retainedSession = lastNonConfigurationInstance as? ClipEditSession
+
+        session = if (retainedSession != null && retainedSession.clipId == clipId) {
+            retainedSession
+        } else {
+            ClipEditSession(clipId)
+        }
+
         buildUi()
+        registerBackCallback()
 
         if (clipId == NO_ID) {
             closeWithMessage(ClipEditMessages.NOT_FOUND_ON_OPEN)
             return
         }
 
-        @Suppress("DEPRECATION")
-        val retained = lastNonConfigurationInstance as? EditSnapshot
+        val retained = if (retainedSession != null) session.snapshot else null
 
         @Suppress("DEPRECATION")
         val fromBundle = if (retained == null && savedInstanceState != null) {
@@ -78,6 +105,9 @@ class ClipEditActivity : Activity() {
         } else {
             loadFromStorage()
         }
+
+        // آخر خطوة: قد تصل هنا نتيجة حفظ انتهى أثناء غياب الشاشة (تدوير أثناء الحفظ).
+        session.attach { result -> onSaveResult(result) }
     }
 
     // ------------------------------------------------------------------
@@ -195,18 +225,66 @@ class ClipEditActivity : Activity() {
     // ------------------------------------------------------------------
 
     private fun loadFromStorage() {
-        manager.run({ repo -> repo.readText(clipId) }) { text ->
-            if (!isFinishing && !isDestroyed) {
-                if (text == null) {
-                    // لا يُنشأ عنصر بديل: رسالة قصيرة ثم إغلاق آمن.
-                    closeWithMessage(ClipEditMessages.NOT_FOUND_ON_OPEN)
-                } else {
-                    original = text
-                    editText.setText(text)
-                    markLoaded()
+        val id = clipId
+        val store = drafts
+
+        manager.run<LoadResult>({ repo ->
+            val stored = repo.readText(id)
+
+            if (stored == null) {
+                store.delete(id)
+                LoadResult(null, ClipEditLogic.StartChoice.STORED, null)
+            } else {
+                val read = store.read(id)
+
+                val draft = when (read) {
+                    is ClipDraftStore.ReadResult.Valid -> read.draft
+                    else -> null
                 }
+
+                if (read is ClipDraftStore.ReadResult.Invalid) {
+                    store.delete(id)
+                }
+
+                val choice = ClipEditLogic.chooseStart(stored, draft)
+
+                if (choice == ClipEditLogic.StartChoice.STALE_DRAFT) {
+                    store.delete(id)
+                }
+
+                LoadResult(stored, choice, draft)
+            }
+        }) { result ->
+            if (!isFinishing && !isDestroyed) {
+                onLoaded(result)
             }
         }
+    }
+
+    private fun onLoaded(result: LoadResult?) {
+        val stored = result?.stored
+
+        if (result == null || stored == null) {
+            // لا يُنشأ عنصر بديل: رسالة قصيرة ثم إغلاق آمن.
+            closeWithMessage(ClipEditMessages.NOT_FOUND_ON_OPEN)
+            return
+        }
+
+        val draft = result.draft
+
+        if (result.choice == ClipEditLogic.StartChoice.DRAFT && draft != null) {
+            restore(draft)
+            toast(ClipEditMessages.DRAFT_RESTORED)
+            return
+        }
+
+        if (result.choice == ClipEditLogic.StartChoice.STALE_DRAFT) {
+            toast(ClipEditMessages.DRAFT_STALE)
+        }
+
+        original = stored
+        editText.setText(stored)
+        markLoaded()
     }
 
     private fun restore(snapshot: EditSnapshot) {
@@ -227,7 +305,7 @@ class ClipEditActivity : Activity() {
     private fun markLoaded() {
         loaded = true
         editText.isEnabled = true
-        saveButton.isEnabled = !saving
+        saveButton.isEnabled = !session.saving
     }
 
     private fun snapshot(): EditSnapshot? {
@@ -245,9 +323,12 @@ class ClipEditActivity : Activity() {
         )
     }
 
-    /** يحتفظ بالحالة عبر تدوير الشاشة بلا حد Bundle (ذاكرة فقط). */
+    /** يحتفظ بالجلسة وحالتها عبر تدوير الشاشة بلا حد Bundle (ذاكرة فقط). */
     @Suppress("DEPRECATION")
-    override fun onRetainNonConfigurationInstance(): Any? = snapshot()
+    override fun onRetainNonConfigurationInstance(): Any? {
+        session.snapshot = snapshot()
+        return session
+    }
 
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
@@ -264,12 +345,35 @@ class ClipEditActivity : Activity() {
         }
     }
 
+    /**
+     * مسودة محلية عند إيقاف الشاشة (تُستعاد بعد موت العملية للنصوص التي لا تتسع لـBundle).
+     * لا تُكتب أثناء تغيير الإعدادات (الجلسة المحتفظ بها تكفي) ولا عند الإغلاق.
+     */
+    override fun onStop() {
+        super.onStop()
+
+        if (!loaded || isFinishing || isChangingConfigurations) {
+            return
+        }
+
+        val snap = snapshot() ?: return
+        val store = drafts
+
+        manager.run({
+            if (ClipEditLogic.hasChanges(snap.original, snap.current)) {
+                store.write(snap)
+            } else {
+                store.delete(snap.clipId)
+            }
+        }, { })
+    }
+
     // ------------------------------------------------------------------
     // الحفظ
     // ------------------------------------------------------------------
 
     private fun save() {
-        if (!loaded || saving) {
+        if (!loaded || session.saving) {
             return
         }
 
@@ -281,23 +385,26 @@ class ClipEditActivity : Activity() {
             return
         }
 
-        saving = true
         saveButton.isEnabled = false
 
-        manager.run({ repo -> repo.updateText(clipId, text) }) { result ->
-            saving = false
+        if (!session.save(text, ClipEditSaver(manager, drafts))) {
+            return
+        }
+    }
 
-            when (result) {
-                is UpdateResult.Updated -> {
-                    manager.notifyChanged()
-                    finish()
-                }
+    private fun onSaveResult(result: UpdateResult?) {
+        when (result) {
+            is UpdateResult.Updated -> finish()
 
-                is UpdateResult.NotFound -> failSave(ClipEditMessages.NOT_FOUND_ON_SAVE)
-                is UpdateResult.Rejected -> failSave(ClipMessages.rejected(result.violation))
-                is UpdateResult.Failed -> failSave(ClipEditMessages.SAVE_FAILED)
-                null -> failSave(ClipEditMessages.SAVE_FAILED)
+            is UpdateResult.MergedInto -> {
+                toast(ClipEditMessages.MERGED)
+                finish()
             }
+
+            is UpdateResult.NotFound -> failSave(ClipEditMessages.NOT_FOUND_ON_SAVE)
+            is UpdateResult.Rejected -> failSave(ClipMessages.rejected(result.violation))
+            is UpdateResult.Failed -> failSave(ClipEditMessages.SAVE_FAILED)
+            null -> failSave(ClipEditMessages.SAVE_FAILED)
         }
     }
 
@@ -313,13 +420,28 @@ class ClipEditActivity : Activity() {
     // الرجوع (قرار واحد لكل الوسائل)
     // ------------------------------------------------------------------
 
+    /** Android 13+: رجوع حديث (زر/إيماءة النظام) يمر بالقرار الموحد نفسه. */
+    private fun registerBackCallback() {
+        if (Build.VERSION.SDK_INT >= 33) {
+            val callback = OnBackInvokedCallback { requestExit() }
+
+            onBackInvokedDispatcher.registerOnBackInvokedCallback(
+                OnBackInvokedDispatcher.PRIORITY_DEFAULT,
+                callback
+            )
+
+            backCallback = callback
+        }
+    }
+
+    /** Android 12 وما قبله (وأي مسار تقليدي): القرار الموحد نفسه، ولا يتكرر الحوار. */
     @Suppress("DEPRECATION")
     override fun onBackPressed() {
         requestExit()
     }
 
     private fun requestExit() {
-        if (saving) {
+        if (session.saving) {
             return
         }
 
@@ -329,6 +451,14 @@ class ClipEditActivity : Activity() {
             ClipEditLogic.BackAction.CLOSE -> finish()
             ClipEditLogic.BackAction.ASK_DISCARD -> showDiscardDialog()
         }
+    }
+
+    private fun discardAndFinish() {
+        val id = clipId
+        val store = drafts
+
+        manager.run({ store.delete(id) }, { })
+        finish()
     }
 
     private fun showDiscardDialog() {
@@ -341,7 +471,7 @@ class ClipEditActivity : Activity() {
 
         discardDialog = AlertDialog.Builder(this)
             .setTitle(ClipEditMessages.DISCARD_TITLE)
-            .setPositiveButton(ClipEditMessages.DISCARD) { _, _ -> finish() }
+            .setPositiveButton(ClipEditMessages.DISCARD) { _, _ -> discardAndFinish() }
             .setNegativeButton(ClipEditMessages.KEEP_EDITING) { dialog, _ -> dialog.dismiss() }
             .setOnDismissListener {
                 // العودة إلى الحقل بنصه ومؤشره وتحديده كما كانت.
@@ -352,9 +482,17 @@ class ClipEditActivity : Activity() {
     }
 
     override fun onDestroy() {
+        session.detach()
+
         discardDialog?.setOnDismissListener(null)
         discardDialog?.dismiss()
         discardDialog = null
+
+        if (Build.VERSION.SDK_INT >= 33) {
+            (backCallback as? OnBackInvokedCallback)?.let {
+                onBackInvokedDispatcher.unregisterOnBackInvokedCallback(it)
+            }
+        }
 
         super.onDestroy()
     }

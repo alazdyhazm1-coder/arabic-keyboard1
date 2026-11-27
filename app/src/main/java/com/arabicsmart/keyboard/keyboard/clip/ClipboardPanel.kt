@@ -1,15 +1,19 @@
 package com.arabicsmart.keyboard.clip
 
 import android.content.Context
+import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
 import android.os.Handler
 import android.os.Looper
 import android.text.TextUtils
 import android.text.format.DateUtils
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.widget.BaseAdapter
+import android.widget.Toast
+import android.widget.AbsListView
 import android.widget.CheckBox
 import android.widget.FrameLayout
 import android.widget.ImageView
@@ -76,6 +80,12 @@ class ClipboardPanel(
     private var cardPinButton: ImageView? = null
     private var cardDeleteButton: ImageView? = null
     private var cardDeleteArmed = false
+
+    // شريط إجراءات النقاط الثلاث (طبقة شفافة + شريط عائم، شريط واحد فقط).
+    private var barLayer: FrameLayout? = null
+    private var barClipId = NONE
+    private var barDeleteButton: ImageView? = null
+    private var barDeleteArmed = false
 
     // يُسجَّل عند ارتباط اللوحة بالنافذة ويُلغى عند فصلها (تحديث القائمة بعد تعديل خارجي).
     private val changeListener: () -> Unit = {
@@ -215,6 +225,18 @@ class ClipboardPanel(
         listView.divider = null
         listView.dividerHeight = 0
 
+        // أي تمرير للقائمة يغلق الشريط (يرتبط الشريط بالمقطع المحدد في موضعه).
+        listView.setOnScrollListener(object : AbsListView.OnScrollListener {
+            override fun onScrollStateChanged(v: AbsListView?, scrollState: Int) {
+                if (scrollState != AbsListView.OnScrollListener.SCROLL_STATE_IDLE) {
+                    closeBar()
+                }
+            }
+
+            override fun onScroll(v: AbsListView?, first: Int, visible: Int, total: Int) {
+            }
+        })
+
         emptyText = text(13f, ThemeSlot.STATUS_TEXT)
         emptyText.gravity = Gravity.CENTER
 
@@ -272,6 +294,7 @@ class ClipboardPanel(
         title.gravity = Gravity.CENTER
 
         manageButton = button("إدارة") {
+            closeBar()
             manageMode = !manageMode
             selected.clear()
             expandedId = NONE
@@ -528,6 +551,7 @@ class ClipboardPanel(
                 refreshChrome()
                 adapter.notifyDataSetChanged()
                 refreshCardState()
+                refreshBarState()
             }
         }
     }
@@ -586,31 +610,36 @@ class ClipboardPanel(
         return parts.joinToString(" · ")
     }
 
+    /**
+     * صف العنصر: [تثبيت] [النص] [⋮]. لا يملك الصف نفسه أي معالج لمس: كل بكسل فيه تابع لأحد
+     * ثلاثة عناصر متجاورة بلا فراغات (التثبيت وزر النقاط يملآن ارتفاع الصف كاملًا)، فلا تتحول
+     * لمسة قرب زر النقاط إلى لصق. النص وحده يلصق (ضغط عادي) أو يفتح البطاقة (ضغط مطوّل).
+     */
     private fun rowView(meta: ClipMeta): View {
         val wrapper = LinearLayout(context)
         wrapper.orientation = LinearLayout.VERTICAL
         wrapper.setPadding(0, dp(3), 0, dp(3))
 
         val card = LinearLayout(context)
-        card.orientation = LinearLayout.VERTICAL
+        card.orientation = LinearLayout.HORIZONTAL
         card.background = rounded(color(ThemeSlot.LETTER_KEY_BG))
-        card.setPadding(dp(8), dp(6), dp(8), dp(6))
-        card.isClickable = true
 
-        val top = LinearLayout(context)
-        top.orientation = LinearLayout.HORIZONTAL
-        top.gravity = Gravity.CENTER_VERTICAL
+        val fill = ViewGroup.LayoutParams.MATCH_PARENT
 
         if (manageMode) {
             val check = CheckBox(context)
             check.isChecked = meta.id in selected
             check.isClickable = false
             check.isFocusable = false
-            top.addView(check)
+            check.setPadding(dp(8), 0, dp(8), 0)
+            card.addView(check, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, fill))
+        } else {
+            card.addView(pinButton(meta), LinearLayout.LayoutParams(dp(PIN_WIDTH_DP), fill))
         }
 
         val column = LinearLayout(context)
         column.orientation = LinearLayout.VERTICAL
+        column.setPadding(dp(8), dp(6), dp(8), dp(6))
 
         val preview = text(14f, ThemeSlot.KEY_TEXT)
         preview.text = meta.preview
@@ -624,27 +653,11 @@ class ClipboardPanel(
         column.addView(preview)
         column.addView(metaText)
 
-        top.addView(column, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        // منطقة النص وحدها: لصق بالضغط العادي، وبطاقة العنصر بالضغط المطوّل.
+        column.isClickable = true
+        column.isLongClickable = true
 
-        if (!manageMode) {
-            val more = button("⋮") {
-                expandedId = if (expandedId == meta.id) NONE else meta.id
-                confirmDeleteId = NONE
-                adapter.notifyDataSetChanged()
-            }
-
-            top.addView(more, LinearLayout.LayoutParams(dp(36), ViewGroup.LayoutParams.WRAP_CONTENT))
-        }
-
-        card.addView(top)
-
-        if (!manageMode && expandedId == meta.id) {
-            card.addView(actionsRow(meta))
-        }
-
-        // الضغط المطوّل يفتح بطاقة العنصر؛ الضغط العادي يبقى كما هو (لصق أو تحديد في الإدارة).
-        card.isLongClickable = true
-        card.setOnLongClickListener {
+        column.setOnLongClickListener {
             if (manageMode) {
                 false
             } else {
@@ -653,7 +666,7 @@ class ClipboardPanel(
             }
         }
 
-        card.setOnClickListener {
+        column.setOnClickListener {
             if (manageMode) {
                 if (!selected.add(meta.id)) {
                     selected.remove(meta.id)
@@ -665,51 +678,224 @@ class ClipboardPanel(
             }
         }
 
+        card.addView(column, LinearLayout.LayoutParams(0, fill, 1f))
+
+        if (!manageMode) {
+            card.addView(moreButton(meta), LinearLayout.LayoutParams(dp(MORE_WIDTH_DP), fill))
+        }
+
         wrapper.addView(card)
 
         return wrapper
     }
 
-    private fun actionsRow(meta: ClipMeta): LinearLayout {
-        val row = LinearLayout(context)
-        row.orientation = LinearLayout.HORIZONTAL
-        row.setPadding(0, dp(4), 0, 0)
+    /** أيقونة تثبيت مستقلة بجوار المقطع: ممتلئة بلون الإبراز عند التثبيت، وباهتة عند عدمه. */
+    private fun pinButton(meta: ClipMeta): ImageView {
+        val b = ImageView(context)
 
-        val pin = button(if (meta.pinned) "إلغاء التثبيت" else "تثبيت") {
+        b.setImageResource(R.drawable.ic_clip_pin)
+        b.scaleType = ImageView.ScaleType.CENTER_INSIDE
+        b.setPadding(dp(10), dp(8), dp(10), dp(8))
+
+        if (meta.pinned) {
+            b.setColorFilter(color(ThemeSlot.POPUP_HIGHLIGHT))
+            b.alpha = 1f
+            b.contentDescription = "إلغاء التثبيت"
+        } else {
+            b.setColorFilter(theme.toolStyle(ToolIds.CLIPBOARD).icon)
+            b.alpha = UNPINNED_ALPHA
+            b.contentDescription = "تثبيت"
+        }
+
+        b.isClickable = true
+        b.setOnClickListener {
             manager.run({ it.setPinned(meta.id, !meta.pinned) }) { reload() }
         }
 
-        val confirming = confirmDeleteId == meta.id
+        return b
+    }
 
-        val delete = button(if (confirming) "تأكيد الحذف" else "حذف") {
-            if (confirmDeleteId == meta.id) {
-                confirmDeleteId = NONE
-                expandedId = NONE
-                manager.run({ it.delete(meta.id) }) { reload() }
+    /** زر النقاط الثلاث: يملأ الجزء الطرفي من الصف بكامل ارتفاعه (منطقة لمس مستقلة عن النص). */
+    private fun moreButton(meta: ClipMeta): TextView {
+        val b = TextView(context)
+
+        b.text = "⋮"
+        b.textSize = 22f
+        b.gravity = Gravity.CENTER
+        b.setTextColor(theme.toolStyle(ToolIds.CLIPBOARD).icon)
+        b.contentDescription = "خيارات المقطع"
+        b.isClickable = true
+
+        b.setOnClickListener {
+            if (barClipId == meta.id && barLayer != null) {
+                closeBar()
             } else {
-                confirmDeleteId = meta.id
-                adapter.notifyDataSetChanged()
-
-                main.postDelayed({
-                    if (confirmDeleteId == meta.id) {
-                        confirmDeleteId = NONE
-                        adapter.notifyDataSetChanged()
-                    }
-                }, CONFIRM_MS)
+                openBar(meta.id, b)
             }
         }
 
-        if (confirming) {
-            delete.background = rounded(DANGER_COLOR)
+        return b
+    }
+
+    // ------------------------------------------------------------------
+    // شريط إجراءات النقاط الثلاث (عائم فوق المقطع المحدد)
+    // ------------------------------------------------------------------
+
+    private enum class BarAction(val icon: Int, val description: String) {
+        OPEN(R.drawable.ic_clip_open, "فتح المقطع"),
+        EDIT(R.drawable.ic_clip_edit, "تعديل"),
+        SHARE(R.drawable.ic_clip_share, "مشاركة"),
+        DELETE(R.drawable.ic_clip_delete, "حذف")
+    }
+
+    private fun openBar(id: Long, anchor: View) {
+        closeBar()
+
+        barClipId = id
+
+        // طبقة شفافة تغطي اللوحة: أي لمسة خارج الشريط تغلقه فقط وتُستهلك، فلا تصل إلى القائمة
+        // (لا لصق عرضي ولا فتح شريط ثانٍ). شريط واحد فقط في أي وقت.
+        val layer = FrameLayout(context)
+        layer.isClickable = true
+
+        layer.setOnTouchListener { _, event ->
+            if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+                closeBar()
+            }
+
+            true
         }
 
-        val open = button("عرض") { callbacks.onView(meta.id) }
+        val bar = LinearLayout(context)
+        bar.orientation = LinearLayout.HORIZONTAL
+        bar.layoutDirection = View.LAYOUT_DIRECTION_RTL
+        bar.background = rounded(BAR_GRAY, 22)
+        bar.setPadding(dp(4), dp(4), dp(4), dp(4))
+        bar.isClickable = true // يستهلك اللمس داخل الشريط.
 
-        row.addView(open, weighted(open))
-        row.addView(pin, weighted(pin))
-        row.addView(delete, weighted(delete))
+        for (action in BAR_ACTIONS) {
+            val button = ImageView(context)
 
-        return row
+            button.setImageResource(action.icon)
+            button.setColorFilter(Color.WHITE)
+            button.contentDescription = action.description
+            button.scaleType = ImageView.ScaleType.CENTER_INSIDE
+            button.setPadding(dp(10), dp(10), dp(10), dp(10))
+            button.setOnClickListener { onBarAction(action) }
+
+            if (action == BarAction.DELETE) {
+                barDeleteButton = button
+            }
+
+            bar.addView(button, LinearLayout.LayoutParams(dp(BAR_BUTTON_DP), dp(BAR_BUTTON_DP)))
+        }
+
+        // الموضع: فوق المقطع المحدد (وتحته إن لم يتسع فوقه)، ومحاذٍ لزر النقاط داخل حدود اللوحة.
+        val panelLoc = IntArray(2)
+        val anchorLoc = IntArray(2)
+        view.getLocationOnScreen(panelLoc)
+        anchor.getLocationOnScreen(anchorLoc)
+
+        val barWidth = dp(BAR_BUTTON_DP) * BAR_ACTIONS.size + dp(8)
+        val barHeight = dp(BAR_BUTTON_DP) + dp(8)
+
+        val maxLeft = maxOf(dp(4), view.width - barWidth - dp(4))
+        val left = (anchorLoc[0] - panelLoc[0]).coerceIn(dp(4), maxLeft)
+
+        var top = anchorLoc[1] - panelLoc[1] - barHeight - dp(2)
+
+        if (top < 0) {
+            top = anchorLoc[1] - panelLoc[1] + anchor.height + dp(2)
+        }
+
+        val params = FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT
+        )
+
+        params.gravity = Gravity.TOP or Gravity.LEFT
+        params.leftMargin = left
+        params.topMargin = top
+
+        layer.addView(bar, params)
+
+        view.addView(
+            layer,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        )
+
+        barLayer = layer
+    }
+
+    private fun closeBar() {
+        barLayer?.let {
+            view.removeView(it)
+        }
+
+        barLayer = null
+        barClipId = NONE
+        barDeleteButton = null
+        barDeleteArmed = false
+    }
+
+    private fun onBarAction(action: BarAction) {
+        val id = barClipId
+
+        if (id == NONE) {
+            return
+        }
+
+        when (action) {
+            BarAction.OPEN -> {
+                closeBar()
+                openCard(id)
+            }
+
+            BarAction.EDIT -> {
+                closeBar()
+                callbacks.onEdit(id)
+            }
+
+            BarAction.SHARE -> {
+                closeBar()
+                callbacks.onShare(id)
+            }
+
+            BarAction.DELETE -> deleteFromBar(id)
+        }
+    }
+
+    /** حذف بتأكيد من خطوتين كما كان في القائمة (سياسة الحذف المعتمدة نفسها). */
+    private fun deleteFromBar(id: Long) {
+        val layer = barLayer
+
+        if (barDeleteArmed) {
+            barDeleteArmed = false
+            closeBar()
+            manager.run({ it.delete(id) }) { reload() }
+            return
+        }
+
+        barDeleteArmed = true
+        barDeleteButton?.background = rounded(DANGER_COLOR, 18)
+        Toast.makeText(context, ClipEditMessages.CARD_DELETE_CONFIRM, Toast.LENGTH_SHORT).show()
+
+        main.postDelayed({
+            if (barLayer === layer && barDeleteArmed) {
+                barDeleteArmed = false
+                barDeleteButton?.background = null
+            }
+        }, CONFIRM_MS)
+    }
+
+    /** يُغلق الشريط إن اختفى مقطعه (حُذف من مكان آخر) بعد تحديث القائمة. */
+    private fun refreshBarState() {
+        if (barLayer != null && items.none { it.id == barClipId }) {
+            closeBar()
+        }
     }
 
     // ------------------------------------------------------------------
@@ -945,6 +1131,20 @@ class ClipboardPanel(
     }
 
     companion object {
+        /** ترتيب أزرار الشريط (الأول عند أقصى اليمين في RTL): فتح، تعديل، مشاركة، حذف. */
+        private val BAR_ACTIONS = listOf(
+            BarAction.OPEN,
+            BarAction.EDIT,
+            BarAction.SHARE,
+            BarAction.DELETE
+        )
+
+        private const val BAR_GRAY = 0xE6424242.toInt()
+        private const val BAR_BUTTON_DP = 44
+        private const val PIN_WIDTH_DP = 44
+        private const val MORE_WIDTH_DP = 48
+        private const val UNPINNED_ALPHA = 0.45f
+
         /** ترتيب أزرار البطاقة (الأول عند أقصى اليمين في الاتجاه RTL). */
         private val CARD_ACTIONS = listOf(
             CardAction.DELETE,

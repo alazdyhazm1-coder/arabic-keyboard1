@@ -81,6 +81,20 @@ class SqliteClipStorage(dbFile: File) : ClipStorage {
             if (c.moveToFirst()) toMeta(c) else null
         }
 
+    override fun findAllByHash(hash: String): List<ClipMeta> =
+        db.rawQuery(
+            "SELECT $COLUMNS FROM clips WHERE content_hash = ?",
+            arrayOf(hash)
+        ).use { c ->
+            val out = ArrayList<ClipMeta>()
+
+            while (c.moveToNext()) {
+                out.add(toMeta(c))
+            }
+
+            out
+        }
+
     override fun insert(row: NewRow): Long {
         val values = ContentValues()
         values.put("created_at", row.createdAt)

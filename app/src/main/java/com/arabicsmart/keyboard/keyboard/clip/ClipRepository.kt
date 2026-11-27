@@ -75,12 +75,16 @@ class ClipRepository(
     }
 
     /**
-     * تعديل نص مقطع قائم بالمعرّف نفسه (شاشة التعديل): تُطبَّق الحدود القائمة نفسها (أسطر ونقاط
-     * Unicode وحصة التخزين مع احتساب حجم النص المستبدَل). يُكتب الجسم الجديد بتسلسل الحفظ الذري
-     * في ملف جديد، ثم يُحدَّث السجل في معاملة واحدة (النص والإحصاءات والمعاينة والتجزئة واسم
-     * الملف فقط؛ المعرّف وتاريخ الإنشاء وتاريخ التحديث والتثبيت وموضعه كما هي، فيبقى ترتيبه)،
-     * ثم يُحذف الجسم القديم. إن فشل شيء قبل المعاملة يبقى النص القديم سليمًا.
-     * لا يُقصّ النص ولا يُغيَّر. تطابق نص مع مقطع آخر لا يُرفض (مسألة مفتوحة بانتظار قرار).
+     * تعديل نص مقطع قائم (شاشة التعديل). الحالات:
+     *  - نص مطابق لنص المقطع نفسه: لا شيء يُكتب ولا يُحذف (Updated).
+     *  - نص مطابق لمقطع آخر (يُتحقق من المحتوى الفعلي لا التجزئة وحدها): يُحذف المقطع الجاري
+     *    تعديله ويُرفع الآخر إلى مقدمة قائمته بحسب تثبيته، دون إنشاء مقطع ولا تغيير هويته أو
+     *    تثبيته أو بياناته (MergedInto). كل ذلك في معاملة واحدة.
+     *  - غير ذلك: تحديث المقطع نفسه بالمعرّف نفسه، بالحدود القائمة (مع احتساب حجم النص
+     *    المستبدَل)، وبتسلسل ذري: ملف جديد، ثم معاملة السجل (النص والإحصاءات والمعاينة والتجزئة
+     *    واسم الملف فقط؛ المعرّف وتاريخا الإنشاء والتحديث والتثبيت وموضعه كما هي فيبقى
+     *    ترتيبه)، ثم حذف الجسم القديم. إن فشل شيء قبل المعاملة يبقى النص القديم سليمًا.
+     * لا يُقصّ النص ولا يُغيَّر.
      */
     fun updateText(id: Long, text: String): UpdateResult {
         val meta = storage.get(id) ?: return UpdateResult.NotFound
@@ -88,6 +92,46 @@ class ClipRepository(
 
         ClipLimits.checkPerClip(stats)?.let {
             return UpdateResult.Rejected(it)
+        }
+
+        val hash = try {
+            hasher(text)
+        } catch (e: Exception) {
+            return UpdateResult.Failed
+        }
+
+        var selfSame = false
+        var duplicate: ClipMeta? = null
+
+        try {
+            for (candidate in ClipOrdering.sorted(storage.findAllByHash(hash))) {
+                // التجزئة وحدها لا تكفي: يُقارن المحتوى الفعلي.
+                val body = try {
+                    bodies.readText(candidate.bodyFile)
+                } catch (e: Exception) {
+                    null
+                }
+
+                if (body != text) {
+                    continue
+                }
+
+                if (candidate.id == id) {
+                    selfSame = true
+                } else if (duplicate == null) {
+                    duplicate = candidate
+                }
+            }
+        } catch (e: Exception) {
+            return UpdateResult.Failed
+        }
+
+        if (selfSame) {
+            return UpdateResult.Updated(id)
+        }
+
+        duplicate?.let {
+            return mergeInto(id, meta, it)
         }
 
         ClipLimits.checkCapacity(
@@ -104,7 +148,6 @@ class ClipRepository(
         var finalName: String? = null
 
         try {
-            val hash = hasher(text)
             val tempName = bodies.writeTemp(text)
             temp = tempName
 
@@ -139,6 +182,42 @@ class ClipRepository(
 
             return UpdateResult.Failed
         }
+    }
+
+    /**
+     * دمج المقطع المعدَّل في المقطع المطابق: حذف المعدَّل ورفع المطابق إلى المقدمة في معاملة
+     * واحدة. المطابق المثبّت يبقى مثبتًا ويصير أول المثبتة (دون تغيير تاريخه)، وغير المثبّت يصير
+     * أول غير المثبتة بتاريخ تحديث جديد. أي فشل يتراجع كله فيبقى كل شيء كما كان.
+     */
+    private fun mergeInto(editedId: Long, edited: ClipMeta, target: ClipMeta): UpdateResult {
+        try {
+            storage.inTransaction {
+                val all = storage.all()
+                val current = all.firstOrNull { it.id == target.id }
+
+                if (current == null || all.none { it.id == editedId }) {
+                    throw IllegalStateException("clip vanished during merge")
+                }
+
+                val rest = all.filter { it.id != editedId }
+
+                storage.delete(editedId)
+
+                if (current.pinned) {
+                    ClipOrdering.pinnedToFront(rest, current.id)?.let {
+                        storage.setPinPositions(it)
+                    }
+                } else {
+                    storage.touch(current.id, ClipOrdering.frontUpdatedAt(rest, current.id, clock()))
+                }
+            }
+        } catch (e: Exception) {
+            return UpdateResult.Failed
+        }
+
+        quietly { bodies.deleteBody(edited.bodyFile) }
+
+        return UpdateResult.MergedInto(target.id)
     }
 
     fun snapshot(): ClipSnapshot {

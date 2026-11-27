@@ -152,6 +152,36 @@ class ClipEditLogicTest {
         assertNotNull(EditStateCodec.encode(snapshot(current = "small", original = "y")))
     }
 
+    // ---- المسودة المحلية: متى تُستعاد ومتى تُهمل ----
+
+    @Test
+    fun draftWhoseOriginalMatchesTheStoredTextIsRestored() {
+        val draft = snapshot(original = "stored text", current = "typed more")
+
+        assertEquals(ClipEditLogic.StartChoice.DRAFT, logic.chooseStart("stored text", draft))
+    }
+
+    @Test
+    fun draftOfAnOlderVersionIsStaleAndIgnoredSafely() {
+        val draft = snapshot(original = "old stored", current = "typed more")
+
+        assertEquals(ClipEditLogic.StartChoice.STALE_DRAFT, logic.chooseStart("new stored", draft))
+        assertEquals(ClipEditLogic.StartChoice.STALE_DRAFT, logic.chooseStart("old stored ", draft))
+    }
+
+    @Test
+    fun noDraftMeansStoredText() {
+        assertEquals(ClipEditLogic.StartChoice.STORED, logic.chooseStart("stored", null))
+    }
+
+    @Test
+    fun restoredDraftKeepsTheOriginalForChangeDetection() {
+        val draft = snapshot(original = "stored", current = "stored plus edit")
+
+        assertTrue(logic.hasChanges(draft.original, draft.current))
+        assertFalse(logic.hasChanges(draft.original, draft.original))
+    }
+
     @Test
     fun selectionIsClampedToTheCurrentLength() {
         assertEquals(Pair(0, 5), logic.clampSelection(-3, 99, 5))

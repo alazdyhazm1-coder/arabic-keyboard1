@@ -66,6 +66,9 @@ private class FakeStorage(private val events: MutableList<String>) : ClipStorage
         for ((id, pos) in positions) replace(id) { it.copy(pinPos = pos) }
     }
 
+    override fun findAllByHash(hash: String): List<ClipMeta> =
+        hashes.filter { it.value == hash }.keys.mapNotNull { get(it) }
+
     override fun updateContent(id: Long, update: com.arabicsmart.keyboard.clip.ContentUpdate): Boolean {
         if (rows.none { it.id == id }) return false
 

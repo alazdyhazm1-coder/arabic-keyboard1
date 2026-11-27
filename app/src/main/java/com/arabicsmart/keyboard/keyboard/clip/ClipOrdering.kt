@@ -23,6 +23,30 @@ object ClipOrdering {
 
     fun sorted(items: List<ClipMeta>): List<ClipMeta> = items.sortedWith(comparator)
 
+    /**
+     * مواضع التثبيت بعد رفع المقطع المثبّت [id] إلى أول المثبتة (إعادة ترقيم من 0 مع بقاء ترتيب
+     * البقية)، أو null إن لم يكن مثبتًا. لا يغيّر حالة التثبيت.
+     */
+    fun pinnedToFront(items: List<ClipMeta>, id: Long): List<Pair<Long, Int>>? {
+        val pinned = sorted(items).filter { it.pinned }
+        val target = pinned.firstOrNull { it.id == id } ?: return null
+        val ordered = listOf(target) + pinned.filter { it.id != id }
+
+        return ordered.mapIndexed { index, meta -> Pair(meta.id, index) }
+    }
+
+    /**
+     * تاريخ تحديث يضع المقطع غير المثبّت [id] أول قائمة غير المثبتة: ليس أقل من [now] وأكبر
+     * من تاريخ أي مقطع غير مثبت آخر (كي لا يتعادل ترتيبه).
+     */
+    fun frontUpdatedAt(items: List<ClipMeta>, id: Long, now: Long): Long {
+        val newestOther = items
+            .filter { !it.pinned && it.id != id }
+            .maxOfOrNull { it.updatedAt }
+
+        return if (newestOther == null) now else maxOf(now, newestOther + 1L)
+    }
+
     /** موضع تثبيت جديد: بعد آخر مثبت. */
     fun nextPinPos(items: List<ClipMeta>): Int =
         (items.filter { it.pinned }.maxOfOrNull { it.pinPos } ?: -1) + 1

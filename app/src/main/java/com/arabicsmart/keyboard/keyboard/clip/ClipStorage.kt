@@ -7,6 +7,9 @@ interface ClipStorage {
     fun all(): List<ClipMeta>
     fun get(id: Long): ClipMeta?
     fun findByHash(hash: String): ClipMeta?
+
+    /** كل المقاطع بهذه التجزئة (التجزئة وحدها لا تثبت التطابق؛ يُتحقق من المحتوى الفعلي). */
+    fun findAllByHash(hash: String): List<ClipMeta>
     fun insert(row: NewRow): Long
     fun touch(id: Long, now: Long)
     fun setPinned(id: Long, pinned: Boolean, pinPos: Int)

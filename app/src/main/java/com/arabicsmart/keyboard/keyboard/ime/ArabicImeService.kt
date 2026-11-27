@@ -867,6 +867,9 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
         clipManager.run({ it.readText(id) }) { text ->
             if (text == null) {
                 setStatus(ClipMessages.CLIP_MISSING, true)
+            } else if (currentInputConnection == null) {
+                // لا مسار بديل ولا افتراض نجاح: رسالة واضحة فقط.
+                setStatus(ClipMessages.NO_INPUT_CONNECTION, true)
             } else {
                 clipPaster.paste(text, tokenAtClick)
             }

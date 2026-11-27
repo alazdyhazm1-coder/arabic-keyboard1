@@ -24,6 +24,8 @@ private class EditFakeStorage : ClipStorage {
     var nextId = 1L
     var inserts = 0
     var failUpdate = false
+    var failDelete = false
+    var failPinPositions = false
 
     override fun count(): Int = rows.size
     override fun totalBytes(): Long = rows.sumOf { it.byteCount }
@@ -34,6 +36,9 @@ private class EditFakeStorage : ClipStorage {
         val id = hashes.entries.firstOrNull { it.value == hash }?.key ?: return null
         return get(id)
     }
+
+    override fun findAllByHash(hash: String): List<ClipMeta> =
+        hashes.filter { it.value == hash }.keys.mapNotNull { get(it) }
 
     override fun insert(row: NewRow): Long {
         inserts++
@@ -61,6 +66,8 @@ private class EditFakeStorage : ClipStorage {
         replace(id) { it.copy(pinned = pinned, pinPos = pinPos) }
 
     override fun setPinPositions(positions: List<Pair<Long, Int>>) {
+        if (failPinPositions) throw IllegalStateException("pin positions failed")
+
         for ((id, pos) in positions) replace(id) { it.copy(pinPos = pos) }
     }
 
@@ -83,6 +90,8 @@ private class EditFakeStorage : ClipStorage {
     }
 
     override fun delete(id: Long) {
+        if (failDelete) throw IllegalStateException("delete failed")
+
         rows.removeAll { it.id == id }
         hashes.remove(id)
     }
@@ -92,7 +101,22 @@ private class EditFakeStorage : ClipStorage {
         hashes.clear()
     }
 
-    override fun <T> inTransaction(block: () -> T): T = block()
+    // يحاكي التراجع الكامل عند أي استثناء داخل المعاملة (كما تفعل SQLite).
+    override fun <T> inTransaction(block: () -> T): T {
+        val rowsCopy = ArrayList(rows)
+        val hashesCopy = HashMap(hashes)
+
+        try {
+            return block()
+        } catch (e: Exception) {
+            rows.clear()
+            rows.addAll(rowsCopy)
+            hashes.clear()
+            hashes.putAll(hashesCopy)
+
+            throw e
+        }
+    }
 }
 
 private class EditFakeBodies : ClipBodies {
@@ -369,18 +393,181 @@ class ClipEditRepositoryTest {
         assertEquals(exact, repo.readText(id))
     }
 
+    // ---- منع التكرار: مطابقة نص عنصر آخر ----
+
+    private fun unpinnedOrder(): List<Long> =
+        ClipOrdering.sorted(storage.all()).filter { !it.pinned }.map { it.id }
+
+    private fun pinnedOrder(): List<Long> =
+        ClipOrdering.sorted(storage.all()).filter { it.pinned }.map { it.id }
+
     @Test
-    fun textIdenticalToAnotherItemIsNotRejectedAndNotMerged() {
+    fun matchingAnUnpinnedItemKeepsItDeletesTheEditedOneAndRaisesItToTheFront() {
         val a = saveClip("same text")
-        val b = saveClip("other")
+        val b = saveClip("middle")
+        val c = saveClip("editing")
+        val before = storage.get(a)!!
+        val inserts = storage.inserts
 
-        val result = repo.updateText(b, "same text")
+        now += 50_000L
+        val result = repo.updateText(c, "same text")
 
-        // سلوك مؤقت بانتظار القرار (مسألة مفتوحة): لا رفض ولا دمج ولا حذف.
-        assertEquals(UpdateResult.Updated(b), result)
+        assertEquals(UpdateResult.MergedInto(a), result)
+
+        // المحرَّر حُذف، ولا عنصر جديدًا، والمطابق احتفظ بهويته وبياناته.
+        assertNull(storage.get(c))
+        assertEquals(inserts, storage.inserts)
         assertEquals(2, storage.count())
+
+        val after = storage.get(a)!!
+        assertEquals(before.id, after.id)
+        assertEquals(before.createdAt, after.createdAt)
+        assertFalse(after.pinned)
+        assertEquals(before.bodyFile, after.bodyFile)
         assertEquals("same text", repo.readText(a))
-        assertEquals("same text", repo.readText(b))
+
+        // صار أول غير المثبتة.
+        assertEquals(listOf(a, b), unpinnedOrder())
+    }
+
+    @Test
+    fun matchingAPinnedItemKeepsItPinnedAndMakesItFirstAmongThePinned() {
+        val p1 = saveClip("pinned one")
+        val p2 = saveClip("pinned two")
+        val p3 = saveClip("same pinned text")
+        val editing = saveClip("editing")
+        repo.setPinned(p1, true)
+        repo.setPinned(p2, true)
+        repo.setPinned(p3, true)
+
+        assertEquals(listOf(p1, p2, p3), pinnedOrder())
+
+        val before = storage.get(p3)!!
+
+        val result = repo.updateText(editing, "same pinned text")
+
+        assertEquals(UpdateResult.MergedInto(p3), result)
+
+        val after = storage.get(p3)!!
+        assertTrue(after.pinned)
+        assertEquals(before.id, after.id)
+        assertEquals(before.createdAt, after.createdAt)
+        assertEquals(before.updatedAt, after.updatedAt)
+        assertEquals(listOf(p3, p1, p2), pinnedOrder())
+        assertEquals(listOf(0, 1, 2), ClipOrdering.sorted(storage.all()).filter { it.pinned }.map { it.pinPos })
+        assertNull(storage.get(editing))
+    }
+
+    @Test
+    fun editedItemPinStateIsNotTransferredToTheMatchingItem() {
+        val target = saveClip("shared")
+        val editing = saveClip("editing")
+        repo.setPinned(editing, true)
+
+        val result = repo.updateText(editing, "shared")
+
+        assertEquals(UpdateResult.MergedInto(target), result)
+        assertFalse(storage.get(target)!!.pinned)
+        assertNull(storage.get(editing))
+    }
+
+    @Test
+    fun editingToTheItemsOwnTextChangesNothingAndDeletesNothing() {
+        val a = saveClip("keep me")
+        val b = saveClip("other")
+        val before = storage.get(a)!!
+        val bodiesBefore = LinkedHashMap(bodies.bodies)
+
+        now += 10_000L
+        val result = repo.updateText(a, "keep me")
+
+        assertEquals(UpdateResult.Updated(a), result)
+        assertEquals(before, storage.get(a))
+        assertEquals(2, storage.count())
+        assertEquals(bodiesBefore, bodies.bodies)
+        assertEquals("other", repo.readText(b))
+    }
+
+    @Test
+    fun mergeNeverCreatesFilesAndRemovesTheEditedBody() {
+        val a = saveClip("dup")
+        val editing = saveClip("temporary")
+        val editedFile = storage.get(editing)!!.bodyFile
+        val filesBefore = bodies.bodies.size
+
+        repo.updateText(editing, "dup")
+
+        assertFalse(bodies.bodies.containsKey(editedFile))
+        assertEquals(filesBefore - 1, bodies.bodies.size)
+        assertTrue(bodies.temps.isEmpty())
+        // لا سجل يشير إلى ملف غير موجود، ولا ملف بلا سجل.
+        assertEquals(storage.all().map { it.bodyFile }.toSet(), bodies.bodies.keys)
+        assertEquals("dup", repo.readText(a))
+    }
+
+    @Test
+    fun hashCollisionWithDifferentContentIsNotTreatedAsDuplicate() {
+        val a = saveClip("first text")
+        val b = saveClip("second text")
+
+        // تجزئة العنصر الآخر تساوي تجزئة النص الجديد، لكن محتواه مختلف فعلًا.
+        storage.hashes[b] = "collide"
+
+        val result = repo.updateText(a, "collide")
+
+        assertEquals(UpdateResult.Updated(a), result)
+        assertEquals("collide", repo.readText(a))
+        assertEquals("second text", repo.readText(b))
+        assertEquals(2, storage.count())
+    }
+
+    @Test
+    fun failureDuringMergeRollsEverythingBackAndKeepsTheUsersTextItem() {
+        val target = saveClip("dup text")
+        val editing = saveClip("editing")
+        repo.setPinned(target, true)
+
+        val snapshotRows = storage.all()
+        val bodiesBefore = LinkedHashMap(bodies.bodies)
+
+        storage.failPinPositions = true
+
+        val result = repo.updateText(editing, "dup text")
+
+        assertEquals(UpdateResult.Failed, result)
+        assertEquals(snapshotRows, storage.all())
+        assertEquals(bodiesBefore, bodies.bodies)
+        assertEquals("editing", repo.readText(editing))
+    }
+
+    @Test
+    fun deleteFailureDuringMergeLeavesBothItemsIntact() {
+        val target = saveClip("dup text")
+        val editing = saveClip("editing")
+
+        val snapshotRows = storage.all()
+        val bodiesBefore = LinkedHashMap(bodies.bodies)
+
+        storage.failDelete = true
+
+        val result = repo.updateText(editing, "dup text")
+
+        assertEquals(UpdateResult.Failed, result)
+        assertEquals(snapshotRows, storage.all())
+        assertEquals(bodiesBefore, bodies.bodies)
+        assertEquals("dup text", repo.readText(target))
+    }
+
+    @Test
+    fun ordinaryUpdateStillWorksWhenNoOtherItemMatches() {
+        val a = saveClip("alpha")
+        saveClip("beta")
+
+        val result = repo.updateText(a, "gamma")
+
+        assertEquals(UpdateResult.Updated(a), result)
+        assertEquals("gamma", repo.readText(a))
+        assertEquals(2, storage.count())
     }
 
     private object UnicodeLen {

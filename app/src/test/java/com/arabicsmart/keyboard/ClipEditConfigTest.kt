@@ -74,8 +74,15 @@ class ClipEditConfigTest {
         assertFalse(a.contains("SQLiteDatabase"))
         assertFalse(a.contains("openOrCreateDatabase"))
         assertFalse(a.contains("ClipBodyFiles"))
-        assertTrue(a.contains("repo.updateText(clipId, text)"))
-        assertTrue(a.contains("manager.notifyChanged()"))
+        // الحفظ الفعلي في منفّذ مستقل عن عمر الشاشة (يعيش عبر التدوير).
+        assertTrue(a.contains("session.save(text, ClipEditSaver(manager, drafts))"))
+        assertFalse(a.contains("repo.updateText"))
+
+        val saver = read(root + "clip/ClipEditSession.kt")
+
+        assertTrue(saver.contains("repo.updateText(clipId, text)"))
+        assertTrue(saver.contains("manager.notifyChanged()"))
+        assertTrue(saver.contains("drafts.delete(clipId)"))
     }
 
     // ---- Intent: المعرّف فقط ----
@@ -176,7 +183,8 @@ class ClipEditConfigTest {
         assertEquals(1, Regex("fun requestExit\\(").findAll(a).count())
         assertTrue(a.contains("back.setOnClickListener { requestExit() }"))
         assertTrue(a.contains("override fun onBackPressed()"))
-        assertEquals(2, Regex("requestExit\\(\\)").findAll(a).count() - 1)
+        // الشريط + onBackPressed + رد النداء الحديث = ثلاثة مسارات إلى القرار نفسه.
+        assertEquals(3, Regex("requestExit\\(\\)").findAll(a).count() - 1)
         assertTrue(a.contains("ClipEditLogic.onBack(original, current)"))
     }
 
@@ -200,6 +208,9 @@ class ClipEditConfigTest {
         assertTrue(a.contains("editText.isSaveEnabled = false"))
         // loadFromStorage يُستدعى فقط في فرع عدم وجود حالة.
         assertEquals(2, Regex("loadFromStorage\\(\\)").findAll(a).count())
+        assertTrue(a.contains("lastNonConfigurationInstance as? ClipEditSession"))
+        assertTrue(a.contains("session.attach { result -> onSaveResult(result) }"))
+        assertTrue(a.contains("session.detach()"))
     }
 
     // ---- البطاقة المنبثقة ----
@@ -227,7 +238,9 @@ class ClipEditConfigTest {
         val names = Regex("CardAction\\.([A-Z]+)").findAll(block!!.groupValues[1]).map { it.groupValues[1] }.toList()
 
         assertEquals(listOf("DELETE", "SHARE", "EDIT", "PIN", "SEND"), names)
-        assertEquals(5, Regex("^        [A-Z]+\\(R\\.drawable", RegexOption.MULTILINE).findAll(p).count())
+        val cardEnum = Regex("private enum class CardAction[\\s\\S]*?\\n    \\}").find(p)!!.value
+
+        assertEquals(5, Regex("[A-Z]+\\(R\\.drawable").findAll(cardEnum).count())
     }
 
     @Test
@@ -244,7 +257,8 @@ class ClipEditConfigTest {
 
         assertTrue(p.contains("callbacks.onPaste(id)"))
         assertTrue(p.contains("callbacks.onPaste(meta.id)"))
-        assertTrue(p.contains("callbacks.onView(meta.id)"))
+        // «عرض» الموسّع لم يعد له زر في القائمة بعد استبدال قائمة ⋮ النصية (مسألة مفتوحة).
+        assertFalse(p.contains("callbacks.onView("))
     }
 
     @Test
@@ -283,5 +297,116 @@ class ClipEditConfigTest {
         assertFalse(body.contains("\"pinned\""))
         assertFalse(body.contains("pin_pos"))
         assertTrue(body.contains("\"content_hash\""))
+    }
+
+    // ---- R2 (استكمال): الرجوع الحديث والمسودة والحفظ عبر التدوير ----
+
+    @Test
+    fun modernBackIsRegisteredAndUnregisteredAndManifestOptsIn() {
+        val a = activity
+
+        assertTrue(a.contains("registerOnBackInvokedCallback"))
+        assertTrue(a.contains("unregisterOnBackInvokedCallback"))
+        assertTrue(a.contains("Build.VERSION.SDK_INT >= 33"))
+        assertTrue(activityBlock().contains("android:enableOnBackInvokedCallback=\"true\""))
+        // يبقى الدعم التقليدي (Android 10 وما قبل 13) عبر القرار الموحد نفسه.
+        assertTrue(a.contains("override fun onBackPressed()"))
+        // الحوار لا يُعرض مرتين.
+        assertTrue(a.contains("if (discardDialog?.isShowing == true)"))
+    }
+
+    @Test
+    fun draftIsWrittenOnStopReadOnLoadAndDeletedOnDiscardAndSave() {
+        val a = activity
+
+        assertTrue(a.contains("override fun onStop()"))
+        assertTrue(a.contains("store.write(snap)"))
+        assertTrue(a.contains("store.read(id)"))
+        assertTrue(a.contains("ClipEditLogic.chooseStart(stored, draft)"))
+        assertTrue(a.contains("manager.run({ store.delete(id) }, { })"))
+        // المسودة لا تُكتب فوق نص العنصر المخزّن: لا استدعاء لـupdateText إلا عبر الحفظ.
+        assertFalse(a.contains("updateText"))
+    }
+
+    @Test
+    fun rowHasNoRowLevelTouchHandlerAndTheMoreButtonFillsTheRowHeight() {
+        val p = panel
+        val start = p.indexOf("private fun rowView(")
+        val end = p.indexOf("private fun pinButton(")
+
+        assertTrue(start > 0 && end > start)
+
+        val row = p.substring(start, end)
+
+        // لا معالج لمس/نقر على الصف نفسه (الحاوية)، فلا لصق من فراغات حول الأزرار.
+        assertFalse(row.contains("card.setOnClickListener"))
+        assertFalse(row.contains("card.isClickable"))
+        assertFalse(row.contains("card.setOnLongClickListener"))
+
+        // النص وحده يلصق ويفتح البطاقة.
+        assertTrue(row.contains("column.setOnClickListener"))
+        assertTrue(row.contains("column.setOnLongClickListener"))
+
+        // التثبيت وزر النقاط يملآن ارتفاع الصف، والنص يأخذ ما بينهما بلا فراغ.
+        assertTrue(row.contains("LinearLayout.LayoutParams(dp(PIN_WIDTH_DP), fill)"))
+        assertTrue(row.contains("LinearLayout.LayoutParams(dp(MORE_WIDTH_DP), fill)"))
+        assertTrue(row.contains("LinearLayout.LayoutParams(0, fill, 1f)"))
+        assertFalse(row.contains("setMargins"))
+    }
+
+    @Test
+    fun threeDotsBarHasFourActionsInTheSpecifiedOrderAndOneBarAtATime() {
+        val p = panel
+
+        val block = Regex("private val BAR_ACTIONS = listOf\\(([\\s\\S]*?)\\)").find(p)
+        assertTrue(block != null)
+
+        val names = Regex("BarAction\\.([A-Z]+)").findAll(block!!.groupValues[1]).map { it.groupValues[1] }.toList()
+
+        assertEquals(listOf("OPEN", "EDIT", "SHARE", "DELETE"), names)
+
+        // شريط واحد: openBar يغلق السابق أولًا، والطبقة الشفافة تستهلك أي لمسة خارجه.
+        assertTrue(p.contains("private fun openBar(id: Long, anchor: View) {\n        closeBar()"))
+        assertTrue(p.contains("event.actionMasked == MotionEvent.ACTION_DOWN"))
+        assertTrue(p.contains("AbsListView.OnScrollListener"))
+        assertTrue(p.contains("refreshBarState()"))
+    }
+
+    @Test
+    fun pinIconIsIndependentOfTheBarAndReflectsState() {
+        val p = panel
+        val bar = p.substring(p.indexOf("private enum class BarAction"), p.indexOf("private fun openBar("))
+
+        assertFalse(bar.contains("PIN"))
+        assertTrue(p.contains("private fun pinButton(meta: ClipMeta): ImageView"))
+        assertTrue(p.contains("if (meta.pinned)"))
+        assertTrue(p.contains("UNPINNED_ALPHA"))
+        assertTrue(p.contains("setPinned(meta.id, !meta.pinned)"))
+    }
+
+    @Test
+    fun barActionsReuseExistingLogicWithoutNewPaths() {
+        val p = panel
+
+        assertTrue(p.contains("callbacks.onEdit(id)"))
+        assertTrue(p.contains("callbacks.onShare(id)"))
+        assertTrue(p.contains("manager.run({ it.delete(id) }) { reload() }"))
+        assertTrue(p.contains("openCard(id)"))
+    }
+
+    @Test
+    fun sendWithoutInputConnectionShowsAClearMessageAndNothingElse() {
+        val s = service
+        val start = s.indexOf("private fun pasteClip")
+        val end = s.indexOf("private fun", start + 10)
+
+        assertTrue(start > 0 && end > start)
+
+        val body = s.substring(start, end)
+
+        assertTrue(body.contains("currentInputConnection == null"))
+        assertTrue(body.contains("ClipMessages.NO_INPUT_CONNECTION"))
+        assertTrue(body.contains("clipPaster.paste(text, tokenAtClick)"))
+        assertEquals(1, Regex("clipPaster\\.paste").findAll(body).count())
     }
 }

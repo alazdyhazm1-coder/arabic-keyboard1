@@ -24,6 +24,10 @@ object ClipEditMessages {
     const val BACK = "→  رجوع"
     const val CARD_LOADING = "جارٍ التحميل…"
     const val CARD_DELETE_CONFIRM = "اضغط الحذف مرة أخرى للتأكيد."
+    const val DRAFT_RESTORED = "استُعيدت مسودة تعديلك غير المحفوظة."
+    const val DRAFT_STALE = "تجاهلتُ مسودة قديمة لأن العنصر تغيّر منذ كتابتها."
+    const val MERGED =
+        "النص مطابق لعنصر موجود، فدُمج معه ورُفع إلى مقدمة قائمته."
 }
 
 object ClipEditLogic {
@@ -49,6 +53,19 @@ object ClipEditLogic {
      */
     fun startSnapshot(retained: EditSnapshot?, fromBundle: EditSnapshot?): EditSnapshot? =
         retained ?: fromBundle
+
+    enum class StartChoice { STORED, DRAFT, STALE_DRAFT }
+
+    /**
+     * اختيار بدء الشاشة عند وجود مسودة: لا تُستعاد إلا إن كان أصلها مطابقًا تمامًا للنص
+     * المخزّن الآن؛ وإلا فالمسودة قديمة (تغيّر العنصر) وتُهمل بأمان. لا تُكتب المسودة فوق
+     * المخزّن أبدًا (هي مجرد نص جارٍ في الحقل).
+     */
+    fun chooseStart(stored: String, draft: EditSnapshot?): StartChoice = when {
+        draft == null -> StartChoice.STORED
+        draft.original != stored -> StartChoice.STALE_DRAFT
+        else -> StartChoice.DRAFT
+    }
 
     /** يقيّد موضع المؤشر/التحديد المحفوظ بطول النص الحالي. */
     fun clampSelection(start: Int, end: Int, length: Int): Pair<Int, Int> {
