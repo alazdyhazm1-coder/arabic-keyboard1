@@ -995,8 +995,7 @@ class ClipEditSwitchTest {
     fun sourceNewIntentDelegatesWithoutReplacingTheIntent() {
         val body = section(activity, "override fun onNewIntent", "private fun handleOpenRequest")
 
-        assertTrue(body.contains("intent.getLongExtra(EXTRA_CLIP_ID, NO_ID)"))
-        assertTrue(body.contains("onOpenRequest(id)"))
+        assertTrue(body.contains("onOpenRequest(intent.getLongExtra(EXTRA_CLIP_ID, NO_ID))"))
         assertFalse(body.contains("setIntent("))
     }
 
