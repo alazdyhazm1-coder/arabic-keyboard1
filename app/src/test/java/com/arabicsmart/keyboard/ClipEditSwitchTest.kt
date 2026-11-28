@@ -2,6 +2,7 @@ package com.arabicsmart.keyboard
 
 import com.arabicsmart.keyboard.clip.AfterSave
 import com.arabicsmart.keyboard.clip.ClipDraftStore
+import com.arabicsmart.keyboard.clip.ClipEditHost
 import com.arabicsmart.keyboard.clip.ClipEditLogic
 import com.arabicsmart.keyboard.clip.ClipEditMessages
 import com.arabicsmart.keyboard.clip.ClipEditSession
@@ -9,6 +10,7 @@ import com.arabicsmart.keyboard.clip.ClipSwitchController
 import com.arabicsmart.keyboard.clip.ClipSwitchLogic
 import com.arabicsmart.keyboard.clip.DialogKind
 import com.arabicsmart.keyboard.clip.DraftAction
+import com.arabicsmart.keyboard.clip.EditRequestTarget
 import com.arabicsmart.keyboard.clip.EditSnapshot
 import com.arabicsmart.keyboard.clip.EditStateCodec
 import com.arabicsmart.keyboard.clip.PendingSwitch
@@ -676,6 +678,77 @@ class ClipEditSwitchTest {
         assertEquals(Pair(10, 10), ClipEditLogic.clampSelection(12, 15, 10))
     }
 
+
+    // ================= قناة التسليم المباشرة (الخدمة ← الشاشة الحية) =================
+
+    private class FakeTarget(var alive: Boolean = true) : EditRequestTarget {
+        val received = ArrayList<Long>()
+
+        override fun isAlive() = alive
+
+        override fun onOpenRequest(id: Long) {
+            received.add(id)
+        }
+    }
+
+    @Test
+    fun hostDeliversTheRequestToTheLiveEditScreenWithoutAnyIntent() {
+        val target = FakeTarget()
+
+        ClipEditHost.register(target)
+
+        assertTrue(ClipEditHost.deliver(b))
+        assertEquals(listOf(b), target.received)
+
+        ClipEditHost.unregister(target)
+    }
+
+    @Test
+    fun hostReportsNotDeliveredWhenNoScreenOrADeadScreen() {
+        val target = FakeTarget()
+
+        ClipEditHost.register(target)
+        ClipEditHost.unregister(target)
+        assertFalse(ClipEditHost.deliver(b))
+
+        val dead = FakeTarget(alive = false)
+        ClipEditHost.register(dead)
+        assertFalse(ClipEditHost.deliver(b))
+        assertTrue(dead.received.isEmpty())
+
+        ClipEditHost.unregister(dead)
+    }
+
+    @Test
+    fun destroyingAnOlderScreenDoesNotUnregisterANewerOne() {
+        val older = FakeTarget()
+        val newer = FakeTarget()
+
+        ClipEditHost.register(older)
+        ClipEditHost.register(newer)
+        ClipEditHost.unregister(older)
+
+        assertTrue(ClipEditHost.deliver(c))
+        assertEquals(listOf(c), newer.received)
+        assertTrue(older.received.isEmpty())
+
+        ClipEditHost.unregister(newer)
+    }
+
+    @Test
+    fun duplicateDeliveryOfTheSameTargetIsIdempotentInTheStateMachine() {
+        // الخدمة تسلّم مباشرة ثم قد يسلّم النظام onNewIntent بالهدف نفسه: لا حوار ثانٍ ولا تحضير ثانٍ.
+        val ctl = ClipSwitchController()
+
+        assertEquals(SwitchRequest.BEGIN, ctl.onRequest(a, b, true, false))
+        val seq = ctl.seq
+
+        assertEquals(SwitchRequest.KEEP_PENDING, ctl.onRequest(a, b, true, false))
+        assertTrue(ctl.previewReady(seq, b))
+        assertEquals(SwitchRequest.KEEP_PENDING, ctl.onRequest(a, b, true, false))
+        assertEquals(seq, ctl.seq)
+    }
+
     // ================= رسائل الحوار =================
 
     @Test
@@ -733,7 +806,8 @@ class ClipEditSwitchTest {
     fun sourceNewIntentDelegatesWithoutReplacingTheIntent() {
         val body = section(activity, "override fun onNewIntent", "private fun handleOpenRequest")
 
-        assertTrue(body.contains("handleOpenRequest(intent.getLongExtra(EXTRA_CLIP_ID, NO_ID))"))
+        assertTrue(body.contains("intent.getLongExtra(EXTRA_CLIP_ID, NO_ID)"))
+        assertTrue(body.contains("onOpenRequest(id)"))
         assertFalse(body.contains("setIntent("))
     }
 
@@ -784,6 +858,26 @@ class ClipEditSwitchTest {
         assertTrue(a.contains("val token = loadGate.next()"))
         assertTrue(a.contains("loadGate.isCurrent(token) && !isFinishing && !isDestroyed"))
         assertTrue(a.contains("ClipSwitchLogic.mayWriteDraftOnStop(switcher.phase)"))
+    }
+
+    @Test
+    fun sourceServiceDeliversDirectlyThenKeepsTheOriginalLaunch() {
+        val service = File(root + "ime/ArabicImeService.kt").readText(Charsets.UTF_8)
+        val body = section(service, "private fun openEditScreen", "private fun openViewer")
+
+        assertTrue(body.contains("ClipEditHost.deliver(id)"))
+        assertTrue(body.indexOf("ClipEditHost.deliver(id)") < body.indexOf("startActivity("))
+        assertFalse(body.contains("putExtra"))
+    }
+
+    @Test
+    fun sourceActivityRegistersWithTheHostAndDefersUntilResumed() {
+        val a = activity
+
+        assertTrue(a.contains("ClipEditHost.register(this)"))
+        assertTrue(a.contains("ClipEditHost.unregister(this)"))
+        assertTrue(a.contains("deferredRequestId = id"))
+        assertTrue(section(a, "override fun onResume", "override fun onPause").contains("handleOpenRequest(id)"))
     }
 
     @Test

@@ -10,6 +10,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.text.InputType
+import android.util.Log
 import android.view.View
 import android.view.inputmethod.EditorInfo
 import com.arabicsmart.keyboard.display.CompatibilityProfile
@@ -26,6 +27,7 @@ import com.arabicsmart.keyboard.keyboard.KeyboardView
 import com.arabicsmart.keyboard.keyboard.SymbolsLayout
 import com.arabicsmart.keyboard.keyboard.ToolbarState
 import com.arabicsmart.keyboard.clip.ClipCapture
+import com.arabicsmart.keyboard.clip.ClipEditHost
 import com.arabicsmart.keyboard.clip.ClipManager
 import com.arabicsmart.keyboard.clip.ClipMessages
 import com.arabicsmart.keyboard.clip.ClipPaster
@@ -808,6 +810,12 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
      */
     private fun openEditScreen(id: Long) {
         try {
+            // شاشة تعديل حية (نفس العملية) تتلقى الطلب مباشرة؛ فلا يتوقف الانتقال على سلوك النظام في
+            // إعادة استخدام المهمة. الإطلاق التالي يُحضرها للأمام، أو يُنشئها إن لم تكن موجودة.
+            val delivered = ClipEditHost.deliver(id)
+
+            Log.d("ClipEdit", "openEditScreen id=$id delivered=$delivered")
+
             startActivity(ClipEditActivity.intent(this, id).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
         } catch (e: Exception) {
             setStatus(ClipMessages.EDIT_OPEN_FAILED, true)

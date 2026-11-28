@@ -4,6 +4,7 @@ import android.app.Activity
 import android.app.AlertDialog
 import android.content.Context
 import android.content.Intent
+import android.util.Log
 import android.os.Build
 import android.os.Bundle
 import android.text.InputType
@@ -33,6 +34,8 @@ import com.arabicsmart.keyboard.clip.ClipSwitchController
 import com.arabicsmart.keyboard.clip.ClipSwitchLogic
 import com.arabicsmart.keyboard.clip.DialogKind
 import com.arabicsmart.keyboard.clip.DraftAction
+import com.arabicsmart.keyboard.clip.ClipEditHost
+import com.arabicsmart.keyboard.clip.EditRequestTarget
 import com.arabicsmart.keyboard.clip.PendingSwitch
 import com.arabicsmart.keyboard.clip.RequestGate
 import com.arabicsmart.keyboard.clip.SwitchPhase
@@ -53,7 +56,7 @@ import java.io.File
  * - مسودة محلية تُكتب عند الإيقاف وتُستعاد بعد موت العملية، دون استبدال نص العنصر المخزّن.
  * - لا تعتمد على أي كائن من خدمة لوحة المفاتيح، فيصح التبديل إلى لوحة أخرى أثناء التحرير.
  */
-class ClipEditActivity : Activity() {
+class ClipEditActivity : Activity(), EditRequestTarget {
 
     private lateinit var manager: ClipManager
     private lateinit var drafts: ClipDraftStore
@@ -74,6 +77,8 @@ class ClipEditActivity : Activity() {
     // حالة الانتقال بين العناصر (نقية وقابلة للاختبار) وحوارها الظاهر.
     private val switcher = ClipSwitchController()
     private var switchDialog: AlertDialog? = null
+    private var resumed = false
+    private var deferredRequestId = NO_ID
     private var selStartAtRequest = 0
     private var selEndAtRequest = 0
 
@@ -103,6 +108,8 @@ class ClipEditActivity : Activity() {
             // أُعيد إنشاء الشاشة أثناء معاملة حفظ-وانتقال: لا يُعاد الحفظ ولا تُقبل طلبات جديدة.
             switcher.resumeSwitchSave()
         }
+
+        ClipEditHost.register(this)
 
         buildUi()
         registerBackCallback()
@@ -521,11 +528,49 @@ class ClipEditActivity : Activity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
 
+        val id = intent.getLongExtra(EXTRA_CLIP_ID, NO_ID)
+
+        Log.d(TAG, "onNewIntent id=$id current=$clipId")
+
+        onOpenRequest(id)
+    }
+
+    override fun isAlive(): Boolean = !isFinishing && !isDestroyed
+
+    /**
+     * نقطة الدخول الوحيدة لطلب فتح عنصر آخر (من الخدمة مباشرة، أو من onNewIntent إن سلّمه النظام).
+     * الطلب المكرر لنفس الهدف آمن (تعالجه آلة الحالة). وإن لم تكن الشاشة ظاهرة يُؤجَّل إلى onResume.
+     */
+    override fun onOpenRequest(id: Long) {
         if (isFinishing || isDestroyed) {
             return
         }
 
-        handleOpenRequest(intent.getLongExtra(EXTRA_CLIP_ID, NO_ID))
+        if (!resumed) {
+            deferredRequestId = id
+            return
+        }
+
+        handleOpenRequest(id)
+    }
+
+    override fun onResume() {
+        super.onResume()
+
+        resumed = true
+
+        val id = deferredRequestId
+
+        if (id != NO_ID) {
+            deferredRequestId = NO_ID
+            handleOpenRequest(id)
+        }
+    }
+
+    override fun onPause() {
+        resumed = false
+
+        super.onPause()
     }
 
     private fun handleOpenRequest(requestedId: Long) {
@@ -534,7 +579,11 @@ class ClipEditActivity : Activity() {
             selEndAtRequest = editText.selectionEnd
         }
 
-        when (switcher.onRequest(clipId, requestedId, loaded, session.saving)) {
+        val request = switcher.onRequest(clipId, requestedId, loaded, session.saving)
+
+        Log.d(TAG, "open request id=$requestedId current=$clipId loaded=$loaded -> $request")
+
+        when (request) {
             SwitchRequest.IGNORE, SwitchRequest.NOOP, SwitchRequest.KEEP_PENDING -> Unit
 
             SwitchRequest.CANCEL_PENDING -> {
@@ -858,6 +907,8 @@ class ClipEditActivity : Activity() {
     }
 
     override fun onDestroy() {
+        ClipEditHost.unregister(this)
+
         session.detach()
 
         discardDialog?.setOnDismissListener(null)
@@ -878,6 +929,7 @@ class ClipEditActivity : Activity() {
 
     companion object {
         const val EXTRA_CLIP_ID = "clip_id"
+        private const val TAG = "ClipEdit"
         private const val NO_ID = ClipEditLogic.NO_ID
 
         /** نية الفتح: معرّف العنصر فقط، ولا نص في أي حقل. */
