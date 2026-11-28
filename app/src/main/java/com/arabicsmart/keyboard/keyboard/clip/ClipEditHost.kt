@@ -2,9 +2,10 @@ package com.arabicsmart.keyboard.clip
 
 import java.lang.ref.WeakReference
 
-/** شاشة تعديل حية قادرة على استقبال طلب فتح عنصر مباشرة (داخل العملية نفسها). */
+/** شاشة تعديل قادرة على استقبال طلب فتح عنصر مباشرة (داخل العملية نفسها). */
 interface EditRequestTarget {
-    fun isAlive(): Boolean
+    /** حية وظاهرة الآن (غير منتهية ولا مدمَّرة، وفي حالة onResume)؛ وإلا يُطلق النظام شاشة جديدة. */
+    fun canReceiveNow(): Boolean
 
     fun onOpenRequest(id: Long)
 }
@@ -29,15 +30,25 @@ object ClipEditHost {
         }
     }
 
-    /** يعيد true إن وُجدت شاشة حية استلمت الطلب. */
+    /** يعيد true إن وُجدت شاشة حية وظاهرة استلمت الطلب. */
     fun deliver(id: Long): Boolean {
         val target = ref?.get()
 
-        if (target == null || !target.isAlive()) {
+        if (target == null || !target.canReceiveNow()) {
             return false
         }
 
         target.onOpenRequest(id)
         return true
+    }
+
+    /**
+     * مساران بديلان لا يجتمعان: إن استلمت شاشة حية الطلب فلا إطلاق (يُعالج داخلها بحوار التأكيد)،
+     * وإلا يُنفَّذ [launch] لفتح شاشة جديدة للعنصر.
+     */
+    fun open(id: Long, launch: () -> Unit) {
+        if (!deliver(id)) {
+            launch()
+        }
     }
 }

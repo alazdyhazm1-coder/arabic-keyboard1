@@ -679,44 +679,101 @@ class ClipEditSwitchTest {
     }
 
 
-    // ================= قناة التسليم المباشرة (الخدمة ← الشاشة الحية) =================
+    // ================= قناة التسليم المباشرة: مساران بديلان لا يجتمعان =================
 
-    private class FakeTarget(var alive: Boolean = true) : EditRequestTarget {
+    private class FakeTarget(var visible: Boolean = true) : EditRequestTarget {
         val received = ArrayList<Long>()
 
-        override fun isAlive() = alive
+        override fun canReceiveNow() = visible
 
         override fun onOpenRequest(id: Long) {
             received.add(id)
         }
     }
 
-    @Test
-    fun hostDeliversTheRequestToTheLiveEditScreenWithoutAnyIntent() {
-        val target = FakeTarget()
-
+    private fun <T> withHost(target: EditRequestTarget, block: () -> T): T {
         ClipEditHost.register(target)
 
-        assertTrue(ClipEditHost.deliver(b))
-        assertEquals(listOf(b), target.received)
+        try {
+            return block()
+        } finally {
+            ClipEditHost.unregister(target)
+        }
+    }
 
-        ClipEditHost.unregister(target)
+    /**
+     * نموذج اختباري للشاشة الواحدة: يستخدم آلة الحالة والجلسة الحقيقيتين بنفس تسلسل ClipEditActivity
+     * (طلب ← معاينة ← حوار ← قرار). ليس Activity فعلية؛ سلوك Android الفعلي يُتحقق منه على الهاتف.
+     */
+    private class FakeScreen(startId: Long) : EditRequestTarget {
+        var clipId = startId
+        var session = ClipEditSession(startId)
+        val controller = ClipSwitchController()
+        var resumed = true
+        var dialogsShown = 0
+        var loadsStarted = 0
+
+        override fun canReceiveNow() = resumed
+
+        override fun onOpenRequest(id: Long) {
+            when (controller.onRequest(clipId, id, true, session.saving)) {
+                SwitchRequest.BEGIN -> {
+                    if (controller.previewReady(controller.seq, id)) {
+                        dialogsShown += 1
+                        session.pendingSwitch = PendingSwitch(id, "معاينة")
+                    }
+                }
+
+                SwitchRequest.CANCEL_PENDING -> session.pendingSwitch = null
+
+                else -> Unit
+            }
+        }
+
+        fun cancel() {
+            if (controller.keepEditing(controller.seq)) {
+                session.pendingSwitch = null
+            }
+        }
+
+        fun approve() {
+            val target = controller.targetId
+
+            if (controller.choose(controller.seq, target, SwitchPhase.IDLE)) {
+                session.pendingSwitch = null
+                session.detach()
+                clipId = target
+                session = ClipEditSession(target)
+                loadsStarted += 1
+            }
+        }
     }
 
     @Test
-    fun hostReportsNotDeliveredWhenNoScreenOrADeadScreen() {
+    fun hostDeliversTheRequestToTheVisibleScreenWithoutAnyIntent() {
         val target = FakeTarget()
 
-        ClipEditHost.register(target)
-        ClipEditHost.unregister(target)
+        withHost(target) {
+            assertTrue(ClipEditHost.deliver(b))
+        }
+
+        assertEquals(listOf(b), target.received)
+    }
+
+    @Test
+    fun hostReportsNotDeliveredWhenNoScreenOrANotVisibleScreen() {
+        val target = FakeTarget()
+
+        withHost(target) { }
         assertFalse(ClipEditHost.deliver(b))
 
-        val dead = FakeTarget(alive = false)
-        ClipEditHost.register(dead)
-        assertFalse(ClipEditHost.deliver(b))
-        assertTrue(dead.received.isEmpty())
+        val hidden = FakeTarget(visible = false)
 
-        ClipEditHost.unregister(dead)
+        withHost(hidden) {
+            assertFalse(ClipEditHost.deliver(b))
+        }
+
+        assertTrue(hidden.received.isEmpty())
     }
 
     @Test
@@ -724,15 +781,147 @@ class ClipEditSwitchTest {
         val older = FakeTarget()
         val newer = FakeTarget()
 
-        ClipEditHost.register(older)
-        ClipEditHost.register(newer)
-        ClipEditHost.unregister(older)
+        withHost(newer) {
+            ClipEditHost.register(older)
+            ClipEditHost.register(newer)
+            ClipEditHost.unregister(older)
 
-        assertTrue(ClipEditHost.deliver(c))
+            assertTrue(ClipEditHost.deliver(c))
+        }
+
         assertEquals(listOf(c), newer.received)
         assertTrue(older.received.isEmpty())
+    }
 
-        ClipEditHost.unregister(newer)
+    @Test
+    fun successfulDeliveryPreventsLaunchingAnotherActivity() {
+        val screen = FakeScreen(a)
+        var launches = 0
+
+        withHost(screen) {
+            ClipEditHost.open(b) { launches += 1 }
+        }
+
+        assertEquals(0, launches)
+        assertEquals(1, screen.dialogsShown)
+    }
+
+    @Test
+    fun failedDeliveryLaunchesExactlyOneNewActivity() {
+        var launches = 0
+
+        ClipEditHost.open(b) { launches += 1 }
+
+        assertEquals(1, launches)
+    }
+
+    @Test
+    fun notVisibleScreenIsNeverGivenTheRequestAndFallsBackToLaunch() {
+        val screen = FakeScreen(a)
+        var launches = 0
+
+        screen.resumed = false
+
+        withHost(screen) {
+            ClipEditHost.open(b) { launches += 1 }
+        }
+
+        assertEquals(1, launches)
+        assertEquals(0, screen.dialogsShown)
+        assertEquals(SwitchPhase.IDLE, screen.controller.phase)
+    }
+
+    @Test
+    fun requestingBWhileAIsOpenKeepsASingleScreenWithASingleDialog() {
+        val screen = FakeScreen(a)
+        var launches = 0
+
+        withHost(screen) {
+            ClipEditHost.open(b) { launches += 1 }
+
+            assertEquals(0, launches)
+            assertEquals(a, screen.clipId)
+            assertEquals(SwitchPhase.DIALOG, screen.controller.phase)
+            assertEquals(b, screen.controller.targetId)
+            // لا يُحمَّل B قبل قرار المستخدم ولا تُنشأ له جلسة.
+            assertEquals(0, screen.loadsStarted)
+            assertEquals(a, screen.session.clipId)
+        }
+    }
+
+    @Test
+    fun repeatingTheRequestForBDoesNotRepeatTheDialogNorLaunch() {
+        val screen = FakeScreen(a)
+        var launches = 0
+
+        withHost(screen) {
+            ClipEditHost.open(b) { launches += 1 }
+            ClipEditHost.open(b) { launches += 1 }
+            ClipEditHost.open(b) { launches += 1 }
+        }
+
+        assertEquals(0, launches)
+        assertEquals(1, screen.dialogsShown)
+        assertEquals(0, screen.loadsStarted)
+    }
+
+    @Test
+    fun cancellingTheDialogKeepsAInTheSameScreenAndSession() {
+        val screen = FakeScreen(a)
+        val sessionBefore = screen.session
+        var launches = 0
+
+        withHost(screen) {
+            ClipEditHost.open(b) { launches += 1 }
+            screen.cancel()
+        }
+
+        assertEquals(0, launches)
+        assertEquals(a, screen.clipId)
+        assertSame(sessionBefore, screen.session)
+        assertEquals(0, screen.loadsStarted)
+        assertEquals(SwitchPhase.IDLE, screen.controller.phase)
+        assertNull(screen.session.pendingSwitch)
+    }
+
+    @Test
+    fun approvalMovesTheSameScreenToBWithAFreshSessionAndNoStaleDialog() {
+        val screen = FakeScreen(a)
+        val sessionA = screen.session
+        var launches = 0
+
+        withHost(screen) {
+            ClipEditHost.open(b) { launches += 1 }
+            screen.approve()
+        }
+
+        assertEquals(0, launches)
+        assertEquals(b, screen.clipId)
+        assertEquals(b, screen.session.clipId)
+        assertNotEquals(sessionA, screen.session)
+        assertEquals(1, screen.loadsStarted)
+        // لا حوار معلّق ولا هدف باقٍ: الرجوع بعد الموافقة لا يجد ما يعيده إلى A.
+        assertEquals(SwitchPhase.IDLE, screen.controller.phase)
+        assertEquals(ClipEditLogic.NO_ID, screen.controller.targetId)
+        assertNull(screen.session.pendingSwitch)
+        assertNull(sessionA.pendingSwitch)
+    }
+
+    @Test
+    fun afterApprovalFurtherRequestsStillGoToTheSameScreen() {
+        val screen = FakeScreen(a)
+        var launches = 0
+
+        withHost(screen) {
+            ClipEditHost.open(b) { launches += 1 }
+            screen.approve()
+            ClipEditHost.open(a) { launches += 1 }
+        }
+
+        assertEquals(0, launches)
+        assertEquals(2, screen.dialogsShown)
+        assertEquals(a, screen.controller.targetId)
+        assertEquals(b, screen.clipId)
     }
 
     @Test
@@ -861,13 +1050,28 @@ class ClipEditSwitchTest {
     }
 
     @Test
-    fun sourceServiceDeliversDirectlyThenKeepsTheOriginalLaunch() {
+    fun sourceServiceUsesExclusiveDeliverOrLaunchAndNoLogging() {
         val service = File(root + "ime/ArabicImeService.kt").readText(Charsets.UTF_8)
         val body = section(service, "private fun openEditScreen", "private fun openViewer")
 
-        assertTrue(body.contains("ClipEditHost.deliver(id)"))
-        assertTrue(body.indexOf("ClipEditHost.deliver(id)") < body.indexOf("startActivity("))
+        assertTrue(body.contains("ClipEditHost.open(id) {"))
+        // لا تسليم مستقل متبوع بإطلاق غير مشروط.
+        assertFalse(body.contains("ClipEditHost.deliver("))
+        assertEquals(1, Regex("startActivity\\(").findAll(body).count())
         assertFalse(body.contains("putExtra"))
+        assertFalse(Regex("\\bLog\\.").containsMatchIn(service))
+        assertFalse(service.contains("android.util.Log"))
+    }
+
+    @Test
+    fun sourceActivityNeverStartsActivitiesNorLogs() {
+        val a = activity
+        val host = File(root + "clip/ClipEditHost.kt").readText(Charsets.UTF_8)
+
+        assertFalse(a.contains("startActivity("))
+        assertFalse(Regex("\\bLog\\.").containsMatchIn(a))
+        assertFalse(a.contains("android.util.Log"))
+        assertFalse(Regex("\\bLog\\.").containsMatchIn(host))
     }
 
     @Test

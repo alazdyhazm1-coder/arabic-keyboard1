@@ -4,7 +4,6 @@ import android.app.Activity
 import android.app.AlertDialog
 import android.content.Context
 import android.content.Intent
-import android.util.Log
 import android.os.Build
 import android.os.Bundle
 import android.text.InputType
@@ -528,18 +527,15 @@ class ClipEditActivity : Activity(), EditRequestTarget {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
 
-        val id = intent.getLongExtra(EXTRA_CLIP_ID, NO_ID)
-
-        Log.d(TAG, "onNewIntent id=$id current=$clipId")
-
-        onOpenRequest(id)
+        onOpenRequest(intent.getLongExtra(EXTRA_CLIP_ID, NO_ID))
     }
 
-    override fun isAlive(): Boolean = !isFinishing && !isDestroyed
+    override fun canReceiveNow(): Boolean = !isFinishing && !isDestroyed && resumed
 
     /**
      * نقطة الدخول الوحيدة لطلب فتح عنصر آخر (من الخدمة مباشرة، أو من onNewIntent إن سلّمه النظام).
-     * الطلب المكرر لنفس الهدف آمن (تعالجه آلة الحالة). وإن لم تكن الشاشة ظاهرة يُؤجَّل إلى onResume.
+     * الطلب المكرر لنفس الهدف آمن (تعالجه آلة الحالة). وإن وصل قبل onResume (تسليم النظام) يُؤجَّل
+     * إلى onResume؛ والتأجيل لا يُطلق أي شاشة، فيُعالج داخل هذه الشاشة وحدها.
      */
     override fun onOpenRequest(id: Long) {
         if (isFinishing || isDestroyed) {
@@ -579,11 +575,7 @@ class ClipEditActivity : Activity(), EditRequestTarget {
             selEndAtRequest = editText.selectionEnd
         }
 
-        val request = switcher.onRequest(clipId, requestedId, loaded, session.saving)
-
-        Log.d(TAG, "open request id=$requestedId current=$clipId loaded=$loaded -> $request")
-
-        when (request) {
+        when (switcher.onRequest(clipId, requestedId, loaded, session.saving)) {
             SwitchRequest.IGNORE, SwitchRequest.NOOP, SwitchRequest.KEEP_PENDING -> Unit
 
             SwitchRequest.CANCEL_PENDING -> {
@@ -929,7 +921,6 @@ class ClipEditActivity : Activity(), EditRequestTarget {
 
     companion object {
         const val EXTRA_CLIP_ID = "clip_id"
-        private const val TAG = "ClipEdit"
         private const val NO_ID = ClipEditLogic.NO_ID
 
         /** نية الفتح: معرّف العنصر فقط، ولا نص في أي حقل. */
