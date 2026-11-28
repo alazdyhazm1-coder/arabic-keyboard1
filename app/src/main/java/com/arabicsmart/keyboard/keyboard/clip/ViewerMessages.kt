@@ -12,6 +12,8 @@ object ViewerMessages {
     const val COPY_FAILED = "تعذر النسخ إلى الحافظة."
     const val SHARE_FAILED = "تعذرت المشاركة: لم تُرسل أي بيانات."
     const val PREPARING_SHARE = "جارٍ تجهيز المشاركة…"
+    const val SHARE_PROCEED = "متابعة"
+    const val SHARE_CANCEL = "إلغاء"
     const val CHOOSER_TITLE = "مشاركة المقطع"
     const val RESTORE_MISMATCH = "تغيّر المقطع منذ آخر عرض، ففُتح من البداية."
 

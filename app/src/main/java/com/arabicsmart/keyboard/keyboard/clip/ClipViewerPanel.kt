@@ -34,7 +34,7 @@ class ClipViewerPanel(
     private val clipId: Long,
     restore: ViewerState?,
     private val callbacks: Callbacks,
-    private val confirmShareOnOpen: Boolean = false
+    private val shareOnOpen: Boolean = false
 ) {
 
     interface Callbacks {
@@ -43,6 +43,12 @@ class ClipViewerPanel(
 
         /** يطلق المشاركة ويحفظ سياق العودة؛ يعيد false إن تعذر الإطلاق. */
         fun onShare(intent: Intent, state: ViewerState): Boolean
+
+        /**
+         * يطلب عرض تأكيد المشاركة في شاشة مستقلة؛ تُستدعى [proceed] مرة واحدة فقط عند «متابعة»،
+         * ولا تُستدعى عند الإلغاء (يبقى العارض كما هو).
+         */
+        fun onConfirmShare(proceed: () -> Unit)
     }
 
     private sealed class OpenOutcome {
@@ -81,7 +87,6 @@ class ClipViewerPanel(
     private var currentText: String = ""
     private val history = ArrayList<Long>()
     private var loading = false
-    private var confirmingShare = false
     private var gotoMode = false
     private val gotoDigits = StringBuilder()
     private var fixedNotice: String? = null
@@ -92,7 +97,6 @@ class ClipViewerPanel(
     private lateinit var infoText: TextView
     private lateinit var noticeText: TextView
     private lateinit var messageText: TextView
-    private lateinit var confirmCard: LinearLayout
     private lateinit var scrollView: ScrollView
     private lateinit var textView: TextView
     private lateinit var bottomRows: LinearLayout
@@ -214,8 +218,6 @@ class ClipViewerPanel(
         top.addView(shareButton, weighted(1.2f))
         view.addView(top)
 
-        confirmCard = buildConfirmCard()
-        view.addView(confirmCard)
 
         noticeText = label(11f, ThemeSlot.WARNING_TEXT)
         noticeText.visibility = View.GONE
@@ -255,30 +257,6 @@ class ClipViewerPanel(
         view.addView(gotoPad)
 
         refreshChrome()
-    }
-
-    private fun buildConfirmCard(): LinearLayout {
-        val card = LinearLayout(context)
-        card.orientation = LinearLayout.VERTICAL
-        card.background = rounded(color(ThemeSlot.LETTER_KEY_BG))
-        card.setPadding(dp(8), dp(6), dp(8), dp(6))
-        card.visibility = View.GONE
-
-        val body = label(12f, ThemeSlot.KEY_TEXT)
-        body.text = ViewerMessages.SHARE_WARNING
-        card.addView(body)
-
-        val row = LinearLayout(context)
-        row.orientation = LinearLayout.HORIZONTAL
-
-        val proceed = button("متابعة") { confirmShare() }
-        val cancel = button("إلغاء") { cancelShareConfirm() }
-
-        row.addView(proceed, weighted())
-        row.addView(cancel, weighted())
-        card.addView(row)
-
-        return card
     }
 
     private fun buildBottomRows(): LinearLayout {
@@ -408,10 +386,10 @@ class ClipViewerPanel(
 
                 beginFirstBatch(outcome.index)
 
-                // «مشاركة» من بطاقة العنصر: يُعاد استخدام مسار المشاركة نفسه (تأكيد وخصوصية)
-                // دون مسار موازٍ؛ يظهر التأكيد المضمّن فور جاهزية العارض.
-                if (confirmShareOnOpen) {
-                    onShareClick()
+                // «مشاركة» من قائمة الحافظة: التأكيد جرى في الشاشة المستقلة قبل فتح العارض،
+                // فيبدأ التجهيز من مسار المشاركة نفسه دون مسار موازٍ ودون تأكيد ثانٍ.
+                if (shareOnOpen) {
+                    confirmShare()
                 }
             }
 
@@ -848,13 +826,8 @@ class ClipViewerPanel(
             return
         }
 
-        confirmingShare = true
-        refreshChrome()
-    }
-
-    private fun cancelShareConfirm() {
-        confirmingShare = false
-        refreshChrome()
+        // التأكيد في شاشة مستقلة تعرضها الخدمة؛ لا بطاقة داخل العارض.
+        callbacks.onConfirmShare { confirmShare() }
     }
 
     private fun prepareJob(repo: ClipRepository, token: CancelToken): PrepOutcome {
@@ -885,7 +858,9 @@ class ClipViewerPanel(
     }
 
     private fun confirmShare() {
-        confirmingShare = false
+        if (disposed) {
+            return
+        }
 
         val ticket = actionGate.begin()
         say(ViewerMessages.PREPARING_SHARE, false)
@@ -982,7 +957,6 @@ class ClipViewerPanel(
         messageText.setTextColor(color(if (messageWarning) ThemeSlot.WARNING_TEXT else ThemeSlot.STATUS_TEXT))
         messageText.visibility = if (msg.isNullOrEmpty()) View.GONE else View.VISIBLE
 
-        confirmCard.visibility = if (confirmingShare) View.VISIBLE else View.GONE
         bottomRows.visibility = if (gotoMode) View.GONE else View.VISIBLE
         gotoPad.visibility = if (gotoMode) View.VISIBLE else View.GONE
         gotoDisplay.text = if (gotoDigits.isEmpty()) "رقم السطر" else gotoDigits.toString()

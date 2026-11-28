@@ -24,7 +24,8 @@ class ClipCapture(
         AndroidClipSource(clipboard),
         gate,
         { text, done -> manager.run({ repository -> repository.save(text) }, done) },
-        onStatus
+        onStatus,
+        { manager.notifyChanged() }
     )
 
     fun start() {

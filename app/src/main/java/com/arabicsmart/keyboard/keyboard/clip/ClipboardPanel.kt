@@ -546,10 +546,21 @@ class ClipboardPanel(
     fun reload() {
         manager.run({ it.snapshot() }) { snapshot ->
             if (snapshot != null) {
+                // القائمة عند أعلاها: يبقى أعلاها ظاهرًا فيظهر العنصر الجديد (يُدرج في المقدمة)؛ وإلا
+                // يحتفظ ListView بالعنصر الظاهر نفسه (بمعرّفه) فلا تقفز القائمة.
+                val first = listView.getChildAt(0)
+                val atTop = listView.firstVisiblePosition == 0 &&
+                    (first == null || first.top >= listView.paddingTop)
+
                 items = snapshot.items
                 applySnapshot(snapshot)
                 refreshChrome()
                 adapter.notifyDataSetChanged()
+
+                if (atTop) {
+                    listView.setSelection(0)
+                }
+
                 refreshCardState()
                 refreshBarState()
             }

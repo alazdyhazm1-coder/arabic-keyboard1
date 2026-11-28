@@ -129,6 +129,10 @@ class KeyboardView(
     private var overlayHost: FrameLayout? = null
     private var overlayHeightPx = 0
 
+    // شاشة مستقلة تحجب كل ما سواها (تأكيد المشاركة): ما كان ظاهرًا يُخفى ويُستعاد كما هو.
+    private var exclusiveView: View? = null
+    private val exclusiveHidden = ArrayList<View>()
+
     private var enterView: TextView? = null
     private var enterBaseLabel = ""
     private var enterLabel: String? = null
@@ -377,6 +381,55 @@ class KeyboardView(
     }
 
     fun isOverlayOpen(): Boolean = overlayHost != null
+
+    /**
+     * يعرض [content] وحده: كل ما كان ظاهرًا (الشريط والمفاتيح واللوحة والعارض) يُخفى دون إزالته، فتبقى
+     * حالته (موضع القائمة، تحديد العارض) كما هي عند الإغلاق. ارتفاع الشاشة المستقلة = ارتفاع الواجهة
+     * الحالي كاملًا، فلا تتغير نافذة الإدخال ولا يتحرك التطبيق المضيف.
+     */
+    fun showExclusive(content: View) {
+        closeExclusive()
+        stopRepeat()
+        cancelPopupTask()
+        dismissPopup()
+
+        val total = height
+
+        for (i in 0 until childCount) {
+            val child = getChildAt(i)
+
+            if (child.visibility != View.GONE) {
+                exclusiveHidden.add(child)
+                child.visibility = View.GONE
+            }
+        }
+
+        addView(
+            content,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                if (total > 0) total else dp(260)
+            )
+        )
+
+        exclusiveView = content
+    }
+
+    /** يُزيل الشاشة المستقلة ويعيد ظهور ما أُخفي لها كما كان. */
+    fun closeExclusive() {
+        val content = exclusiveView ?: return
+
+        removeView(content)
+        exclusiveView = null
+
+        for (child in exclusiveHidden) {
+            child.visibility = View.VISIBLE
+        }
+
+        exclusiveHidden.clear()
+    }
+
+    fun isExclusiveOpen(): Boolean = exclusiveView != null
 
     /**
      * مقدار تمدد نافذة الإدخال إلى أعلى بسبب العارض (0 بلا عارض). ارتفاع الواجهة بالعارض =

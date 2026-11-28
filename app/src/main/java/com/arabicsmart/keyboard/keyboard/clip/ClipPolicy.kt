@@ -17,6 +17,15 @@ object ClipPolicy {
      * هل يُسجَّل طابع المقطع كمعالَج؟ فقط عند نتيجة نهائية معروفة (حُفظ أو تكرر أو رُفض بحد).
      * فشل الحفظ أو غياب النتيجة (null) لا يُسجَّل، فيمكن إعادة المحاولة للمقطع نفسه.
      */
+    /**
+     * هل غيّرت نتيجة الحفظ ما تعرضه القائمة؟ Saved: عنصر جديد. Duplicate: قد يتغير ترتيب العنصر غير
+     * المثبت. Rejected وFailed وغياب النتيجة: لا تغيير، فلا إشعار.
+     */
+    fun changesList(result: SaveResult?): Boolean = when (result) {
+        is SaveResult.Saved, is SaveResult.Duplicate -> true
+        else -> false
+    }
+
     fun recordsTimestamp(result: SaveResult?): Boolean = when (result) {
         is SaveResult.Saved, is SaveResult.Duplicate, is SaveResult.Rejected -> true
         else -> false

@@ -36,7 +36,9 @@ class CaptureFlow(
     private val source: ClipSource,
     private val gate: () -> CaptureGate.Action,
     private val save: (String, (SaveResult?) -> Unit) -> Unit,
-    private val onStatus: (String, Boolean) -> Unit
+    private val onStatus: (String, Boolean) -> Unit,
+    /** يُستدعى بعد اكتمال التخزين فقط، وفقط إن تغيّرت القائمة (Saved أو Duplicate). */
+    private val onChanged: () -> Unit = { }
 ) {
 
     private val shownViolations = HashSet<ClipLimits.Violation>()
@@ -95,6 +97,11 @@ class CaptureFlow(
             // لا يُسجَّل الطابع عند فشل الحفظ أو غياب النتيجة، فتبقى إعادة المحاولة ممكنة.
             if (timestamp != 0L && ClipPolicy.recordsTimestamp(result)) {
                 settings.lastClipTimestamp = timestamp
+            }
+
+            // بعد اكتمال التخزين: تحديث القائمة المفتوحة عبر مراقبي ClipManager.
+            if (ClipPolicy.changesList(result)) {
+                onChanged()
             }
 
             ClipMessages.captureStatus(result, shownViolations)?.let {

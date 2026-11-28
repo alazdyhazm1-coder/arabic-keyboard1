@@ -37,6 +37,7 @@ import com.arabicsmart.keyboard.clip.ClipUiTransitions
 import com.arabicsmart.keyboard.clip.ClipViewerPanel
 import com.arabicsmart.keyboard.clip.ViewerOverlay
 import com.arabicsmart.keyboard.clip.FieldKey
+import com.arabicsmart.keyboard.clip.ShareConfirmPanel
 import com.arabicsmart.keyboard.clip.ShareFiles
 import com.arabicsmart.keyboard.clip.ShareReturn
 import com.arabicsmart.keyboard.clip.ViewerState
@@ -754,8 +755,8 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
                 }
 
                 override fun onShare(id: Long) {
-                    // المشاركة من البطاقة تعيد استخدام مسار العارض (تأكيد وخصوصية) دون مسار موازٍ.
-                    openViewer(id, null, true)
+                    // تأكيد مستقل أولًا (القائمة تبقى محفوظة خلفه)؛ بعد «متابعة» يعمل مسار العارض نفسه.
+                    showShareConfirm { openViewer(id, null, true) }
                 }
 
                 override fun onResume(state: ViewerState) {
@@ -770,6 +771,7 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
 
     /** يُغلق أي لوحة حافظة (قائمة أو عارض) ويُلغي عمليات العارض الجارية. */
     private fun closeClipPanels() {
+        keyboardView?.closeExclusive()
         disposeViewer()
         keyboardView?.closeOverlay()
         keyboardView?.closePanel()
@@ -819,7 +821,41 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
         }
     }
 
-    private fun openViewer(id: Long, restore: ViewerState?, confirmShare: Boolean = false) {
+    /**
+     * يعرض تأكيد المشاركة في شاشة مستقلة تحجب واجهة لوحة المفاتيح كلها. «إلغاء» يعيد ما كان ظاهرًا
+     * بحالته دون إرسال شيء؛ «متابعة» تغلق التأكيد ثم تُنفَّذ [proceed] (مرة واحدة فقط).
+     */
+    private fun showShareConfirm(proceed: () -> Unit) {
+        val view = keyboardView ?: return
+
+        if (view.isExclusiveOpen()) {
+            return
+        }
+
+        if (passwordField) {
+            setStatus(ClipMessages.PASSWORD_BLOCKED, true)
+            return
+        }
+
+        val panel = ShareConfirmPanel(
+            this,
+            { view.currentTheme() },
+            object : ShareConfirmPanel.Callbacks {
+                override fun onProceed() {
+                    view.closeExclusive()
+                    proceed()
+                }
+
+                override fun onCancel() {
+                    view.closeExclusive()
+                }
+            }
+        )
+
+        view.showExclusive(panel.view)
+    }
+
+    private fun openViewer(id: Long, restore: ViewerState?, shareOnOpen: Boolean = false) {
         val view = keyboardView ?: return
 
         if (passwordField) {
@@ -846,6 +882,10 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
                     setStatus(text, warning)
                 }
 
+                override fun onConfirmShare(proceed: () -> Unit) {
+                    showShareConfirm(proceed)
+                }
+
                 override fun onShare(intent: Intent, state: ViewerState): Boolean {
                     val key = shareFieldKey ?: return false
 
@@ -861,7 +901,7 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
                     }
                 }
             },
-            confirmShare
+            shareOnOpen
         )
 
         viewerPanel = panel

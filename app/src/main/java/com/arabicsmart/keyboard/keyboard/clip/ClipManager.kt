@@ -6,6 +6,7 @@ import android.os.Looper
 import java.io.File
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * نقطة الدخول إلى الحافظة: خيط خلفي واحد لكل عمليات القاعدة والملفات،
@@ -29,6 +30,7 @@ class ClipManager private constructor(context: Context) {
 
     // مراقبو تغيّر بيانات الحافظة (تُستدعى على الخيط الرئيسي).
     private val changeListeners = CopyOnWriteArrayList<() -> Unit>()
+    private val notifyPending = AtomicBoolean(false)
 
     fun addChangeListener(listener: () -> Unit) {
         changeListeners.add(listener)
@@ -43,7 +45,14 @@ class ClipManager private constructor(context: Context) {
      * تنشر على الخيط الرئيسي؛ لا يستدعي أي خدمة مباشرة، فتعمل الشاشة دون خدمة لوحة المفاتيح.
      */
     fun notifyChanged() {
+        // دمج الإشعارات المتقاربة: ما دام إشعار سابق لم يُنفَّذ بعد، فهو سيقرأ أحدث حالة على أي حال.
+        if (!notifyPending.compareAndSet(false, true)) {
+            return
+        }
+
         main.post {
+            notifyPending.set(false)
+
             for (listener in changeListeners) {
                 listener()
             }
