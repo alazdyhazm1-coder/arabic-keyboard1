@@ -20,6 +20,7 @@ import android.widget.TextView
 import android.widget.Toast
 import android.window.OnBackInvokedCallback
 import android.window.OnBackInvokedDispatcher
+import com.arabicsmart.keyboard.clip.AfterSave
 import com.arabicsmart.keyboard.clip.ClipDraftStore
 import com.arabicsmart.keyboard.clip.ClipEditLogic
 import com.arabicsmart.keyboard.clip.ClipEditMessages
@@ -28,6 +29,15 @@ import com.arabicsmart.keyboard.clip.ClipEditSession
 import com.arabicsmart.keyboard.clip.ClipManager
 import com.arabicsmart.keyboard.clip.ClipMessages
 import com.arabicsmart.keyboard.clip.ClipPaths
+import com.arabicsmart.keyboard.clip.ClipSwitchController
+import com.arabicsmart.keyboard.clip.ClipSwitchLogic
+import com.arabicsmart.keyboard.clip.DialogKind
+import com.arabicsmart.keyboard.clip.DraftAction
+import com.arabicsmart.keyboard.clip.PendingSwitch
+import com.arabicsmart.keyboard.clip.RequestGate
+import com.arabicsmart.keyboard.clip.SwitchPhase
+import com.arabicsmart.keyboard.clip.SwitchRequest
+import com.arabicsmart.keyboard.clip.TxOutcome
 import com.arabicsmart.keyboard.clip.EditSnapshot
 import com.arabicsmart.keyboard.clip.EditStateCodec
 import com.arabicsmart.keyboard.clip.UpdateResult
@@ -58,14 +68,14 @@ class ClipEditActivity : Activity() {
     private var discardDialog: AlertDialog? = null
     private var backCallback: Any? = null
 
-    // رمز يرفع عند كل تحميل من التخزين: نتيجة تحميل عنصر سابق (A) لا تُطبَّق بعد الانتقال إلى B.
-    private var loadToken = 0
+    // بوابة صلاحية التحميل: نتيجة تحميل عنصر سابق لا تُطبَّق بعد الانتقال إلى عنصر آخر.
+    private val loadGate = RequestGate()
 
-    // الانتقال إلى عنصر آخر: حوار التأكيد وكتابة مسودة العنصر الحالي (الطلب الأحدث يغلب).
+    // حالة الانتقال بين العناصر (نقية وقابلة للاختبار) وحوارها الظاهر.
+    private val switcher = ClipSwitchController()
     private var switchDialog: AlertDialog? = null
-    private var pendingId = NO_ID
-    private var switching = false
-    private var switchTarget = NO_ID
+    private var selStartAtRequest = 0
+    private var selEndAtRequest = 0
 
     private class LoadResult(
         val stored: String?,
@@ -89,6 +99,11 @@ class ClipEditActivity : Activity() {
             ClipEditSession(clipId)
         }
 
+        if (session.saving && session.saveTarget != NO_ID) {
+            // أُعيد إنشاء الشاشة أثناء معاملة حفظ-وانتقال: لا يُعاد الحفظ ولا تُقبل طلبات جديدة.
+            switcher.resumeSwitchSave()
+        }
+
         buildUi()
         registerBackCallback()
 
@@ -109,11 +124,20 @@ class ClipEditActivity : Activity() {
         val snapshot = ClipEditLogic.startSnapshot(retained, fromBundle)
 
         if (snapshot != null) {
+            if (retained == null) {
+                // استعادة من Bundle (جلسة جديدة بعد موت العملية): ما على القرص من مسودة كتبته الجلسة
+                // السابقة، فيُعدّ مكتوبًا بها كي يمحوه «تجاهل التعديلات».
+                session.sessionWroteDraft = true
+                session.olderDraft = null
+            }
+
             // استعادة: لا يُعاد التحميل من التخزين فوق النص الجاري تعديله.
             restore(snapshot)
         } else {
             loadFromStorage()
         }
+
+        restorePendingDialog()
 
         // آخر خطوة: قد تصل هنا نتيجة حفظ انتهى أثناء غياب الشاشة (تدوير أثناء الحفظ).
         session.attach { result -> onSaveResult(result) }
@@ -236,7 +260,7 @@ class ClipEditActivity : Activity() {
     private fun loadFromStorage() {
         val id = clipId
         val store = drafts
-        val token = ++loadToken
+        val token = loadGate.next()
 
         manager.run<LoadResult>({ repo ->
             val stored = repo.readText(id)
@@ -265,7 +289,7 @@ class ClipEditActivity : Activity() {
                 LoadResult(stored, choice, draft)
             }
         }) { result ->
-            if (token == loadToken && !isFinishing && !isDestroyed) {
+            if (loadGate.isCurrent(token) && !isFinishing && !isDestroyed) {
                 onLoaded(result)
             }
         }
@@ -283,6 +307,7 @@ class ClipEditActivity : Activity() {
         val draft = result.draft
 
         if (result.choice == ClipEditLogic.StartChoice.DRAFT && draft != null) {
+            session.olderDraft = draft
             restore(draft)
             toast(ClipEditMessages.DRAFT_RESTORED)
             return
@@ -314,8 +339,12 @@ class ClipEditActivity : Activity() {
 
     private fun markLoaded() {
         loaded = true
-        editText.isEnabled = true
-        saveButton.isEnabled = !session.saving
+        setEditable(!switcher.isWorking)
+    }
+
+    private fun setEditable(enabled: Boolean) {
+        editText.isEnabled = enabled
+        saveButton.isEnabled = enabled && !session.saving
     }
 
     private fun snapshot(): EditSnapshot? {
@@ -366,11 +395,21 @@ class ClipEditActivity : Activity() {
             return
         }
 
+        // أثناء تنفيذ «تجاهل التعديلات» لا يُعاد حفظ ما جرى تجاهله.
+        if (!ClipSwitchLogic.mayWriteDraftOnStop(switcher.phase)) {
+            return
+        }
+
         val snap = snapshot() ?: return
         val store = drafts
+        val dirty = ClipEditLogic.hasChanges(snap.original, snap.current)
+
+        if (dirty) {
+            session.sessionWroteDraft = true
+        }
 
         manager.run({
-            if (ClipEditLogic.hasChanges(snap.original, snap.current)) {
+            if (dirty) {
                 store.write(snap)
             } else {
                 store.delete(snap.clipId)
@@ -383,7 +422,7 @@ class ClipEditActivity : Activity() {
     // ------------------------------------------------------------------
 
     private fun save() {
-        if (!loaded || session.saving) {
+        if (!loaded || session.saving || switcher.isWorking) {
             return
         }
 
@@ -403,8 +442,22 @@ class ClipEditActivity : Activity() {
     }
 
     private fun onSaveResult(result: UpdateResult?) {
+        val switchTarget = session.saveTarget
+
+        if (switchTarget != NO_ID) {
+            // حفظ ضمن معاملة انتقال: نتيجته لا تغلق الشاشة، وتعالج في مسار الانتقال.
+            onSwitchSaveResult(switchTarget, result)
+            return
+        }
+
         when (result) {
-            is UpdateResult.Updated -> finish()
+            is UpdateResult.Updated -> {
+                if (ClipSwitchLogic.afterIndependentSave(result, session.switchRejectedDuringSave) == AfterSave.STAY) {
+                    stayAfterSave()
+                } else {
+                    finish()
+                }
+            }
 
             is UpdateResult.MergedInto -> {
                 toast(ClipEditMessages.MERGED)
@@ -430,9 +483,40 @@ class ClipEditActivity : Activity() {
     // الانتقال إلى عنصر آخر أثناء فتح الشاشة
     // ------------------------------------------------------------------
 
+    private fun failMessage(result: UpdateResult?): String = when (result) {
+        is UpdateResult.NotFound -> ClipEditMessages.NOT_FOUND_ON_SAVE
+        is UpdateResult.Rejected -> ClipMessages.rejected(result.violation)
+        else -> ClipEditMessages.SAVE_FAILED
+    }
+
+    /** نجح حفظ مستقل بعد رفض طلب انتقال: يبقى A مفتوحًا، والنص المحفوظ هو الأصل الجديد. */
+    private fun stayAfterSave() {
+        session.switchRejectedDuringSave = false
+        original = session.saveText
+        setEditable(true)
+    }
+
+    /** نتيجة حفظ A ضمن معاملة الانتقال؛ الهدف ثابت كما وافق عليه المستخدم ولا يغيّره ناتج الدمج. */
+    private fun onSwitchSaveResult(target: Long, result: UpdateResult?) {
+        switcher.workDone()
+
+        if (ClipSwitchLogic.afterTransactionSave(result) == TxOutcome.SWITCH) {
+            if (result is UpdateResult.MergedInto) {
+                toast(ClipEditMessages.MERGED)
+            }
+
+            original = session.saveText
+            switchTo(target)
+            return
+        }
+
+        setEditable(true)
+        failSave(failMessage(result))
+    }
+
     /**
      * يصل Intent جديد إلى النسخة القائمة (إطلاق NEW_TASK من الخدمة والشاشة جذر مهمتها) بدل إنشاء
-     * نسخة جديدة. لا يُستبدل Intent الشاشة ولا يُمس شيء قبل اتخاذ قرار الانتقال.
+     * نسخة جديدة. لا يُستبدل Intent الشاشة ولا يُمس شيء قبل قرار المستخدم.
      */
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
@@ -445,104 +529,227 @@ class ClipEditActivity : Activity() {
     }
 
     private fun handleOpenRequest(requestedId: Long) {
-        if (requestedId == NO_ID) {
-            return
+        if (!switcher.isWorking && switcher.phase == SwitchPhase.IDLE) {
+            selStartAtRequest = editText.selectionStart
+            selEndAtRequest = editText.selectionEnd
         }
 
-        if (switching) {
-            // مسودة العنصر الحالي قيد الكتابة: الطلب الأحدث هو الهدف (وإن كان العنصر الحالي فلا انتقال).
-            switchTarget = requestedId
-            return
-        }
+        when (switcher.onRequest(clipId, requestedId, loaded, session.saving)) {
+            SwitchRequest.IGNORE, SwitchRequest.NOOP, SwitchRequest.KEEP_PENDING -> Unit
 
-        val current = if (loaded) editText.text.toString() else original
-
-        val decision = ClipEditLogic.onOpenRequest(
-            clipId, requestedId, loaded, session.saving, original, current
-        )
-
-        when (decision) {
-            ClipEditLogic.SwitchDecision.IGNORE -> Unit
-
-            ClipEditLogic.SwitchDecision.STAY_SAME -> cancelPendingSwitch()
-
-            ClipEditLogic.SwitchDecision.BLOCKED_SAVING -> toast(ClipEditMessages.SWITCH_BLOCKED_SAVING)
-
-            ClipEditLogic.SwitchDecision.SWITCH_NOW -> {
-                cancelPendingSwitch()
-                switchTo(requestedId)
+            SwitchRequest.CANCEL_PENDING -> {
+                closeSwitchDialog()
+                session.pending = null
+                restoreSelection()
             }
 
-            ClipEditLogic.SwitchDecision.ASK_CONFIRM -> showSwitchDialog(requestedId)
+            SwitchRequest.REJECT_BUSY -> toast(ClipEditMessages.SWITCH_BLOCKED_SAVING)
+
+            SwitchRequest.REJECT_SAVING -> {
+                session.switchRejectedDuringSave = true
+                toast(ClipEditMessages.SWITCH_BLOCKED_SAVING)
+            }
+
+            SwitchRequest.REJECT_NOT_READY -> toast(ClipEditMessages.SWITCH_NOT_READY)
+
+            SwitchRequest.BEGIN -> beginSwitch(requestedId)
         }
     }
 
-    private fun cancelPendingSwitch() {
-        pendingId = NO_ID
-        switchDialog?.dismiss()
-    }
+    private fun beginSwitch(target: Long) {
+        closeSwitchDialog()
+        session.pending = null
 
-    private fun showSwitchDialog(requestedId: Long) {
-        pendingId = requestedId
+        val token = switcher.seq
 
-        if (switchDialog?.isShowing == true) {
-            return
-        }
-
-        discardDialog?.dismiss()
-
-        switchDialog = AlertDialog.Builder(this)
-            .setTitle(ClipEditMessages.SWITCH_TITLE)
-            .setMessage(ClipEditMessages.SWITCH_MESSAGE)
-            .setPositiveButton(ClipEditMessages.SWITCH_SAVE_DRAFT) { _, _ -> confirmSwitch() }
-            .setNegativeButton(ClipEditMessages.KEEP_EDITING) { dialog, _ -> dialog.dismiss() }
-            .setOnDismissListener { pendingId = NO_ID }
-            .show()
-    }
-
-    /** يكتب مسودة العنصر الحالي أولًا؛ لا انتقال إلا بعد نجاح الكتابة (وإلا يبقى النص في الحقل). */
-    private fun confirmSwitch() {
-        val target = pendingId
-        val snap = snapshot()
-
-        if (target == NO_ID || snap == null) {
-            return
-        }
-
-        val store = drafts
-
-        switching = true
-        switchTarget = target
-        editText.isEnabled = false
-        saveButton.isEnabled = false
-
-        manager.run<Boolean>({
-            store.write(snap)
-            true
-        }) { ok ->
-            onDraftWritten(ok == true)
+        // معاينة قصيرة لعنوان B من بياناته الوصفية دون قراءة جسمه ودون إنشاء جلسة له.
+        manager.run<String?>({ repo -> repo.meta(target)?.preview }) { preview ->
+            onPreviewReady(token, target, preview)
         }
     }
 
-    private fun onDraftWritten(ok: Boolean) {
+    private fun onPreviewReady(token: Int, target: Long, preview: String?) {
         if (isFinishing || isDestroyed) {
             return
         }
 
-        val target = switchTarget
-
-        switching = false
-        switchTarget = NO_ID
-
-        if (!ok) {
-            toast(ClipEditMessages.DRAFT_SAVE_FAILED)
-            markLoaded()
+        if (preview == null) {
+            if (switcher.dropPreview(token, target)) {
+                toast(ClipEditMessages.NOT_FOUND_ON_OPEN)
+            }
             return
         }
 
-        if (target == clipId || target == NO_ID) {
-            // طُلب العنصر الجاري نفسه أثناء الكتابة: لا انتقال.
-            markLoaded()
+        if (!loaded) {
+            if (switcher.dropPreview(token, target)) {
+                toast(ClipEditMessages.SWITCH_NOT_READY)
+            }
+            return
+        }
+
+        if (session.saving) {
+            if (switcher.dropPreview(token, target)) {
+                session.switchRejectedDuringSave = true
+                toast(ClipEditMessages.SWITCH_BLOCKED_SAVING)
+            }
+            return
+        }
+
+        if (discardDialog?.isShowing == true) {
+            switcher.dropPreview(token, target)
+            return
+        }
+
+        if (!switcher.previewReady(token, target)) {
+            return
+        }
+
+        showSwitchDialog(token, target, ClipEditMessages.previewOf(preview))
+    }
+
+    /** الحوار مرتبط برمزه وهدفه المعروض فيه؛ أي طلب أحدث يغلقه ويُبطل أزراره. */
+    private fun showSwitchDialog(token: Int, target: Long, previewB: String) {
+        val previewA = ClipEditMessages.previewOf(original)
+        val kind = ClipSwitchLogic.dialogKind(original, editText.text.toString())
+        val builder = AlertDialog.Builder(this)
+
+        session.pending = PendingSwitch(target, previewB)
+
+        if (kind == DialogKind.CLEAN) {
+            builder
+                .setMessage(ClipEditMessages.switchCleanMessage(previewA, previewB))
+                .setPositiveButton(ClipEditMessages.SWITCH_REPLACE) { _, _ -> onReplace(token, target) }
+                .setNegativeButton(ClipEditMessages.keepEditingLabel(previewA)) { _, _ -> onKeepEditing(token) }
+        } else {
+            builder
+                .setMessage(ClipEditMessages.switchDirtyMessage(previewA, previewB))
+                .setPositiveButton(ClipEditMessages.SWITCH_SAVE) { _, _ -> onSaveAndSwitch(token, target) }
+                .setNegativeButton(ClipEditMessages.SWITCH_DISCARD) { _, _ -> onDiscardAndSwitch(token, target) }
+                .setNeutralButton(ClipEditMessages.keepEditingLabel(previewA)) { _, _ -> onKeepEditing(token) }
+        }
+
+        switchDialog = builder
+            .setOnCancelListener { onKeepEditing(token) }
+            .show()
+    }
+
+    /** بعد إعادة إنشاء الشاشة: يُعاد عرض الحوار للهدف نفسه الذي رآه المستخدم، دون تنفيذ تلقائي. */
+    private fun restorePendingDialog() {
+        val pendingSwitch = session.pending ?: return
+
+        if (!loaded || session.saving || switcher.phase != SwitchPhase.IDLE) {
+            session.pending = null
+            return
+        }
+
+        val token = switcher.reopen(pendingSwitch.targetId)
+
+        showSwitchDialog(token, pendingSwitch.targetId, pendingSwitch.targetPreview)
+    }
+
+    private fun closeSwitchDialog() {
+        switchDialog?.setOnCancelListener(null)
+        switchDialog?.dismiss()
+        switchDialog = null
+    }
+
+    private fun restoreSelection() {
+        val (s, e) = ClipEditLogic.clampSelection(selStartAtRequest, selEndAtRequest, editText.text.length)
+        editText.setSelection(s, e)
+    }
+
+    /** «متابعة تعديل A» أو إلغاء الحوار: لا حفظ ولا تجاهل ولا جلسة جديدة؛ النص والمؤشر كما كانا. */
+    private fun onKeepEditing(token: Int) {
+        if (isFinishing || isDestroyed) {
+            return
+        }
+
+        if (switcher.keepEditing(token)) {
+            session.pending = null
+            restoreSelection()
+        }
+    }
+
+    /** استبدال نظيف: A غير معدّل، فيصير B هو محتوى المحرر. لا كتابة على أي سجل. */
+    private fun onReplace(token: Int, target: Long) {
+        if (isFinishing || isDestroyed || !switcher.choose(token, target, SwitchPhase.IDLE)) {
+            return
+        }
+
+        session.pending = null
+        switchTo(target)
+    }
+
+    /** «حفظ التعديلات»: كتابة أصل A عبر المسار المعتمد؛ لا انتقال إلا بعد نجاحها، والهدف B ثابت. */
+    private fun onSaveAndSwitch(token: Int, target: Long) {
+        if (isFinishing || isDestroyed || !switcher.choose(token, target, SwitchPhase.SAVING_SWITCH)) {
+            return
+        }
+
+        session.pending = null
+
+        val text = editText.text.toString()
+
+        if (ClipEditLogic.validate(text) == ClipEditLogic.Validation.BLANK) {
+            switcher.workDone()
+            toast(ClipEditMessages.EMPTY_NOT_SAVED)
+            restoreSelection()
+            return
+        }
+
+        setEditable(false)
+
+        if (!session.save(text, ClipEditSaver(manager, drafts), target)) {
+            switcher.workDone()
+            setEditable(true)
+        }
+    }
+
+    /** «تجاهل التعديلات»: لا حفظ لها ولا كتابة مسودة؛ أي مسودة أقدم تبقى، ثم ينتقل. */
+    private fun onDiscardAndSwitch(token: Int, target: Long) {
+        if (isFinishing || isDestroyed || !switcher.choose(token, target, SwitchPhase.DISCARDING)) {
+            return
+        }
+
+        session.pending = null
+
+        val action = ClipSwitchLogic.draftActionOnDiscard(session.sessionWroteDraft, session.olderDraft)
+
+        if (action == DraftAction.KEEP) {
+            switcher.workDone()
+            switchTo(target)
+            return
+        }
+
+        val id = clipId
+        val store = drafts
+        val older = session.olderDraft
+
+        setEditable(false)
+
+        manager.run<Boolean>({
+            if (action == DraftAction.RESTORE_OLDER && older != null) {
+                store.write(older)
+            } else {
+                store.delete(id)
+            }
+
+            true
+        }) { ok ->
+            onDiscardCleaned(ok == true, target, id)
+        }
+    }
+
+    private fun onDiscardCleaned(ok: Boolean, target: Long, id: Long) {
+        if (isFinishing || isDestroyed || clipId != id || switcher.phase != SwitchPhase.DISCARDING) {
+            return
+        }
+
+        switcher.workDone()
+
+        if (!ok) {
+            setEditable(true)
+            toast(ClipEditMessages.SWITCH_DISCARD_FAILED)
             return
         }
 
@@ -551,9 +758,12 @@ class ClipEditActivity : Activity() {
 
     /**
      * يجعل [newId] هو العنصر الجاري فعلًا: جلسة جديدة معزولة، وحالة نظيفة، وIntent محدَّث كي لا
-     * تعيد إعادة الإنشاء (تدوير الشاشة) العنصر القديم. نتيجة تحميل العنصر السابق تُهمل برمز التحميل.
+     * تعيد إعادة الإنشاء (تدوير الشاشة) العنصر القديم. نتائج التحميل القديمة تُهمل ببوابة الصلاحية.
      */
     private fun switchTo(newId: Long) {
+        closeSwitchDialog()
+        switcher.reset()
+
         discardDialog?.setOnDismissListener(null)
         discardDialog?.dismiss()
         discardDialog = null
@@ -601,8 +811,14 @@ class ClipEditActivity : Activity() {
     }
 
     private fun requestExit() {
-        if (session.saving) {
+        if (session.saving || switcher.isWorking) {
             return
+        }
+
+        if (switcher.phase == SwitchPhase.PREPARING) {
+            // طلب انتقال في مرحلة المعاينة: يُلغى قبل قرار الرجوع.
+            switcher.reset()
+            session.pending = null
         }
 
         val current = if (loaded) editText.text.toString() else original
@@ -648,9 +864,8 @@ class ClipEditActivity : Activity() {
         discardDialog?.dismiss()
         discardDialog = null
 
-        switchDialog?.setOnDismissListener(null)
-        switchDialog?.dismiss()
-        switchDialog = null
+        // الحوار فقط يُغلق؛ الهدف المعلّق يبقى في الجلسة ليُعاد عرضه بعد إعادة الإنشاء.
+        closeSwitchDialog()
 
         if (Build.VERSION.SDK_INT >= 33) {
             (backCallback as? OnBackInvokedCallback)?.let {

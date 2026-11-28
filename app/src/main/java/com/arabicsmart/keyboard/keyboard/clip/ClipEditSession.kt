@@ -18,6 +18,26 @@ class ClipEditSession(val clipId: Long) {
     var saving: Boolean = false
         private set
 
+    /** هدف انتقال معلّق ينتظر قرار المستخدم (يبقى عبر التدوير). */
+    var pending: PendingSwitch? = null
+
+    /** مسودة أقدم من هذه الجلسة كانت على القرص عند التحميل (تُحفظ عند «تجاهل التعديلات»). */
+    var olderDraft: EditSnapshot? = null
+
+    /** هل كتبت هذه الجلسة مسودة (حفظ تلقائي عند الإيقاف) فوق ما كان على القرص؟ */
+    var sessionWroteDraft: Boolean = false
+
+    /** رُفض طلب انتقال أثناء حفظ مستقل جارٍ: عند نجاحه يبقى A متاحًا لإعادة الطلب. */
+    var switchRejectedDuringSave: Boolean = false
+
+    /** هدف الانتقال إن كان الحفظ الجاري/الأخير جزءًا من معاملة حفظ-وانتقال، وإلا NO_ID. */
+    var saveTarget: Long = ClipEditLogic.NO_ID
+        private set
+
+    /** النص الذي بدأ حفظه آخر مرة (يصبح الأصل الجديد عند النجاح). */
+    var saveText: String = ""
+        private set
+
     private var pending: UpdateResult? = null
     private var hasPending = false
     private var listener: ((UpdateResult?) -> Unit)? = null
@@ -40,12 +60,15 @@ class ClipEditSession(val clipId: Long) {
     }
 
     /** يبدأ الحفظ؛ false إن كان حفظ جاريًا (لا تكرار ولا تحديثات متعارضة). */
-    fun save(text: String, runner: SaveRunner): Boolean {
+    fun save(text: String, runner: SaveRunner, switchTarget: Long = ClipEditLogic.NO_ID): Boolean {
         if (saving) {
             return false
         }
 
         saving = true
+        saveText = text
+        saveTarget = switchTarget
+        switchRejectedDuringSave = false
 
         runner.run(clipId, text) { result ->
             saving = false
@@ -77,13 +100,13 @@ class ClipEditSaver(
         manager.run<UpdateResult>({ repo ->
             val result = repo.updateText(clipId, text)
 
-            if (result is UpdateResult.Updated || result is UpdateResult.MergedInto) {
+            if (ClipSwitchLogic.draftObsoleteAfter(result)) {
                 drafts.delete(clipId)
             }
 
             result
         }) { result ->
-            if (result is UpdateResult.Updated || result is UpdateResult.MergedInto) {
+            if (ClipSwitchLogic.draftObsoleteAfter(result)) {
                 manager.notifyChanged()
             }
 

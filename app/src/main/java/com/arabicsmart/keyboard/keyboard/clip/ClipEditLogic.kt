@@ -28,12 +28,47 @@ object ClipEditMessages {
     const val DRAFT_STALE = "تجاهلتُ مسودة قديمة لأن العنصر تغيّر منذ كتابتها."
     const val MERGED =
         "النص مطابق لعنصر موجود، فدُمج معه ورُفع إلى مقدمة قائمته."
-    const val SWITCH_TITLE = "تعديلات غير محفوظة"
-    const val SWITCH_MESSAGE =
-        "ستُحفظ تعديلاتك الحالية كمسودة تُستعاد عند فتح هذا العنصر مجددًا، ثم ننتقل إلى العنصر الذي اخترته."
-    const val SWITCH_SAVE_DRAFT = "حفظ مسودة والانتقال"
-    const val SWITCH_BLOCKED_SAVING = "جارٍ حفظ التعديل الحالي، حاول الانتقال بعد انتهائه."
-    const val DRAFT_SAVE_FAILED = "تعذر حفظ المسودة، فبقيت في العنصر الحالي."
+    const val SWITCH_BLOCKED_SAVING = "جارٍ حفظ التعديل الحالي، حاول الانتقال بعد انتهائه"
+    const val SWITCH_NOT_READY = "العنصر الحالي لم يكتمل تحميله بعد، حاول الانتقال بعد قليل."
+    const val SWITCH_REPLACE = "استبدال النص"
+    const val SWITCH_SAVE = "حفظ التعديلات"
+    const val SWITCH_DISCARD = "تجاهل التعديلات"
+    const val SWITCH_DISCARD_FAILED = "تعذر تجاهل التعديلات بأمان، فبقيت في العنصر الحالي."
+
+    private const val PREVIEW_MAX = 40
+    private const val LABEL_MAX = 16
+
+    /**
+     * عنوان قصير للعرض فقط (لا يُحفظ ولا يُستعمل في أي كتابة): مسافات متتالية وأسطر جديدة تُختزل
+     * إلى مسافة واحدة، ويُقتطع الطويل بـ«…». يتيح للمستخدم تمييز A عن B في الحوار.
+     */
+    fun previewOf(text: String, max: Int = PREVIEW_MAX): String {
+        val flat = text.split(Regex("\\s+")).filter { it.isNotEmpty() }.joinToString(" ")
+
+        if (flat.isEmpty()) {
+            return "—"
+        }
+
+        if (flat.length <= max) {
+            return flat
+        }
+
+        var end = max
+
+        if (Character.isHighSurrogate(flat[end - 1])) {
+            end--
+        }
+
+        return flat.substring(0, end) + "…"
+    }
+
+    fun switchCleanMessage(previewA: String, previewB: String): String =
+        "أنت تعدّل الآن النص «$previewA». هل تريد أن تستبدل به النص «$previewB» في محرر البطاقة والانتقال إلى تعديله؟"
+
+    fun switchDirtyMessage(previewA: String, previewB: String): String =
+        "تعديلات غير محفوظة على النص «$previewA». هل تريد حفظ تعديلاتك على النص الأصلي «$previewA» قبل الانتقال إلى النص «$previewB»؟"
+
+    fun keepEditingLabel(previewA: String): String = "متابعة تعديل «" + previewOf(previewA, LABEL_MAX) + "»"
 }
 
 object ClipEditLogic {
@@ -74,32 +109,6 @@ object ClipEditLogic {
         draft == null -> StartChoice.STORED
         draft.original != stored -> StartChoice.STALE_DRAFT
         else -> StartChoice.DRAFT
-    }
-
-    /**
-     * قرارات طلب فتح عنصر بينما الشاشة مفتوحة (Intent جديد يصل إلى نسخة قائمة):
-     * IGNORE: معرّف غير صالح، تبقى الشاشة كما هي.
-     * STAY_SAME: الطلب للعنصر الجاري نفسه، لا تغيير.
-     * BLOCKED_SAVING: حفظ جارٍ، لا انتقال (لا تختلط نتيجته بعنصر آخر).
-     * SWITCH_NOW: لا تعديلات غير محفوظة (أو لم يكتمل التحميل بعد)، فينتقل مباشرة بلا حوار.
-     * ASK_CONFIRM: توجد تعديلات غير محفوظة، فلا ينتقل إلا بعد تأكيد المستخدم.
-     */
-    enum class SwitchDecision { IGNORE, STAY_SAME, BLOCKED_SAVING, SWITCH_NOW, ASK_CONFIRM }
-
-    fun onOpenRequest(
-        currentId: Long,
-        requestedId: Long,
-        loaded: Boolean,
-        saving: Boolean,
-        original: String,
-        current: String
-    ): SwitchDecision = when {
-        requestedId == NO_ID -> SwitchDecision.IGNORE
-        requestedId == currentId -> SwitchDecision.STAY_SAME
-        saving -> SwitchDecision.BLOCKED_SAVING
-        !loaded -> SwitchDecision.SWITCH_NOW
-        hasChanges(original, current) -> SwitchDecision.ASK_CONFIRM
-        else -> SwitchDecision.SWITCH_NOW
     }
 
     /** يقيّد موضع المؤشر/التحديد المحفوظ بطول النص الحالي. */
