@@ -19,7 +19,7 @@ class ClipEditSession(val clipId: Long) {
         private set
 
     /** هدف انتقال معلّق ينتظر قرار المستخدم (يبقى عبر التدوير). */
-    var pending: PendingSwitch? = null
+    var pendingSwitch: PendingSwitch? = null
 
     /** مسودة أقدم من هذه الجلسة كانت على القرص عند التحميل (تُحفظ عند «تجاهل التعديلات»). */
     var olderDraft: EditSnapshot? = null

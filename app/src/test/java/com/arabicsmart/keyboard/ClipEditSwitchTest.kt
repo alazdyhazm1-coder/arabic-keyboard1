@@ -142,7 +142,7 @@ class ClipEditSwitchTest {
         assertSame(kept, session.snapshot)
         assertEquals(a, session.clipId)
         assertFalse(session.saving)
-        assertNull(session.pending)
+        assertNull(session.pendingSwitch)
     }
 
     @Test
@@ -159,7 +159,7 @@ class ClipEditSwitchTest {
         assertEquals(b, sessionB.clipId)
         assertNull(sessionB.snapshot)
         assertNull(sessionB.olderDraft)
-        assertNull(sessionB.pending)
+        assertNull(sessionB.pendingSwitch)
         assertFalse(sessionB.sessionWroteDraft)
         assertEquals(a, sessionA.clipId)
         assertNotNull(sessionA.snapshot)
@@ -178,11 +178,11 @@ class ClipEditSwitchTest {
         val ctl = ClipSwitchController()
         val session = ClipEditSession(a)
         val kept = snap(a, "نص A", "نص A معدّل").also { session.snapshot = it }
-        session.pending = PendingSwitch(b, "معاينة B")
+        session.pendingSwitch = PendingSwitch(b, "معاينة B")
         val token = openDialog(ctl, b)
 
         assertTrue(ctl.keepEditing(token))
-        session.pending = null
+        session.pendingSwitch = null
 
         assertSame(kept, session.snapshot)
         assertEquals(a, session.clipId)
@@ -547,11 +547,11 @@ class ClipEditSwitchTest {
     @Test
     fun rotationWithOpenDialogReopensTheSameTargetWithoutExecutingIt() {
         val session = ClipEditSession(a)
-        session.pending = PendingSwitch(b, "معاينة B")
+        session.pendingSwitch = PendingSwitch(b, "معاينة B")
 
         // Activity جديدة بعد التدوير: آلة حالة جديدة، والجلسة المحتفظ بها تحمل الهدف.
         val ctl = ClipSwitchController()
-        val pending = session.pending!!
+        val pending = session.pendingSwitch!!
         val token = ctl.reopen(pending.targetId)
 
         assertEquals(SwitchPhase.DIALOG, ctl.phase)

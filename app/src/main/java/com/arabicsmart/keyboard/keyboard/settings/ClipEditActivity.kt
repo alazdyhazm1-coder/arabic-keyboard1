@@ -539,7 +539,7 @@ class ClipEditActivity : Activity() {
 
             SwitchRequest.CANCEL_PENDING -> {
                 closeSwitchDialog()
-                session.pending = null
+                session.pendingSwitch = null
                 restoreSelection()
             }
 
@@ -558,7 +558,7 @@ class ClipEditActivity : Activity() {
 
     private fun beginSwitch(target: Long) {
         closeSwitchDialog()
-        session.pending = null
+        session.pendingSwitch = null
 
         val token = switcher.seq
 
@@ -613,7 +613,7 @@ class ClipEditActivity : Activity() {
         val kind = ClipSwitchLogic.dialogKind(original, editText.text.toString())
         val builder = AlertDialog.Builder(this)
 
-        session.pending = PendingSwitch(target, previewB)
+        session.pendingSwitch = PendingSwitch(target, previewB)
 
         if (kind == DialogKind.CLEAN) {
             builder
@@ -635,10 +635,10 @@ class ClipEditActivity : Activity() {
 
     /** بعد إعادة إنشاء الشاشة: يُعاد عرض الحوار للهدف نفسه الذي رآه المستخدم، دون تنفيذ تلقائي. */
     private fun restorePendingDialog() {
-        val pendingSwitch = session.pending ?: return
+        val pendingSwitch = session.pendingSwitch ?: return
 
         if (!loaded || session.saving || switcher.phase != SwitchPhase.IDLE) {
-            session.pending = null
+            session.pendingSwitch = null
             return
         }
 
@@ -665,7 +665,7 @@ class ClipEditActivity : Activity() {
         }
 
         if (switcher.keepEditing(token)) {
-            session.pending = null
+            session.pendingSwitch = null
             restoreSelection()
         }
     }
@@ -676,7 +676,7 @@ class ClipEditActivity : Activity() {
             return
         }
 
-        session.pending = null
+        session.pendingSwitch = null
         switchTo(target)
     }
 
@@ -686,7 +686,7 @@ class ClipEditActivity : Activity() {
             return
         }
 
-        session.pending = null
+        session.pendingSwitch = null
 
         val text = editText.text.toString()
 
@@ -711,7 +711,7 @@ class ClipEditActivity : Activity() {
             return
         }
 
-        session.pending = null
+        session.pendingSwitch = null
 
         val action = ClipSwitchLogic.draftActionOnDiscard(session.sessionWroteDraft, session.olderDraft)
 
@@ -818,7 +818,7 @@ class ClipEditActivity : Activity() {
         if (switcher.phase == SwitchPhase.PREPARING) {
             // طلب انتقال في مرحلة المعاينة: يُلغى قبل قرار الرجوع.
             switcher.reset()
-            session.pending = null
+            session.pendingSwitch = null
         }
 
         val current = if (loaded) editText.text.toString() else original
