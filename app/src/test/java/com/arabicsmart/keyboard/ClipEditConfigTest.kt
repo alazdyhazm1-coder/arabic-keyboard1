@@ -265,14 +265,14 @@ class ClipEditConfigTest {
     }
 
     @Test
-    fun cardShareConfirmsInAStandaloneScreenThenReusesTheViewerSharePath() {
+    fun cardShareConfirmsInAStandaloneScreenThenUsesTheSharedShareEngine() {
         val s = service
-        val viewer = read(root + "clip/ClipViewerPanel.kt")
+        val engine = read(root + "clip/ClipShareEngine.kt")
 
-        // R9: التأكيد في شاشة مستقلة تعرضها الخدمة، ثم يعمل مسار العارض نفسه دون تأكيد ثانٍ.
-        assertTrue(s.contains("showShareConfirm { openViewer(id, null, true) }"))
-        assertTrue(viewer.contains("if (shareOnOpen)"))
-        assertEquals(1, Regex("ShareIntents\\.textShare").findAll(viewer).count())
+        // R10: مسار مشاركة واحد مشترك؛ المشاركة من القائمة لا تفتح العارض.
+        assertTrue(s.contains("requestShare(id, ViewerState.fromList(id))"))
+        assertFalse(s.contains("openViewer(id, null, true)"))
+        assertEquals(1, Regex("ShareIntents\\.textShare").findAll(engine).count())
     }
 
     @Test

@@ -153,11 +153,13 @@ class ShareConfigTest {
     }
 
     @Test
-    fun shareReturnOnlyOffersResumeAndNeverOpensTheViewerAutomatically() {
+    fun shareReturnRestoresAutomaticallyOnlyAfterTheFieldEvidenceMatches() {
         val service = read("src/main/java/com/arabicsmart/keyboard/keyboard/ime/ArabicImeService.kt")
 
-        assertTrue(service.contains("showClipList(restoreState)"))
-        assertFalse(service.contains("openViewer(restoreState"))
+        // R10: لا بطاقة استئناف؛ الاستعادة تلقائية لكن فقط عند تسليم ShareReturn لحالة مطابقة القرائن.
+        assertFalse(service.contains("showClipList(restoreState)"))
         assertTrue(service.contains("FieldKey.of("))
+        assertTrue(service.contains("shareReturn.consume(key, SystemClock.elapsedRealtime())"))
+        assertTrue(service.contains("openViewer(returnState.clipId, returnState)"))
     }
 }

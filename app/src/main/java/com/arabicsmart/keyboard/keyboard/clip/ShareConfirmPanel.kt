@@ -45,6 +45,8 @@ class ShareConfirmPanel(
 
     private val theme: KeyboardTheme get() = themeProvider()
     private val decision = OneShot()
+    private lateinit var body: TextView
+    private lateinit var buttonsRow: LinearLayout
 
     init {
         build()
@@ -76,6 +78,12 @@ class ShareConfirmPanel(
         return b
     }
 
+    /** بعد «متابعة»: الرسالة تصير حالة التجهيز ويختفي الزرّان فلا يتكرر القرار. */
+    private fun showPreparing() {
+        body.text = ViewerMessages.PREPARING_SHARE
+        buttonsRow.visibility = View.GONE
+    }
+
     private fun build() {
         view.orientation = LinearLayout.VERTICAL
         view.gravity = Gravity.CENTER
@@ -91,7 +99,7 @@ class ShareConfirmPanel(
         card.background = rounded(theme.color(ThemeSlot.LETTER_KEY_BG))
         card.setPadding(dp(12), dp(12), dp(12), dp(10))
 
-        val body = TextView(context)
+        body = TextView(context)
         body.text = ViewerMessages.SHARE_WARNING
         body.textSize = 14f
         body.setTextColor(theme.color(ThemeSlot.KEY_TEXT))
@@ -99,6 +107,7 @@ class ShareConfirmPanel(
 
         val row = LinearLayout(context)
         row.orientation = LinearLayout.HORIZONTAL
+        buttonsRow = row
 
         val rowParams = LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
@@ -108,6 +117,8 @@ class ShareConfirmPanel(
 
         val proceed = button(ViewerMessages.SHARE_PROCEED) {
             if (decision.tryFire()) {
+                // تبقى الشاشة حاجبة أثناء التجهيز؛ الإغلاق بيد الخدمة بعد إطلاق المشاركة أو فشلها.
+                showPreparing()
                 callbacks.onProceed()
             }
         }

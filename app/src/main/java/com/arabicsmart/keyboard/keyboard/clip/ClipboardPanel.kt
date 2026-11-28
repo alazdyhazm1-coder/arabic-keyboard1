@@ -35,8 +35,7 @@ class ClipboardPanel(
     private val context: Context,
     private val themeProvider: () -> KeyboardTheme,
     private val manager: ClipManager,
-    private val callbacks: Callbacks,
-    resume: ViewerState? = null
+    private val callbacks: Callbacks
 ) {
 
     interface Callbacks {
@@ -47,11 +46,8 @@ class ClipboardPanel(
         /** القلم في بطاقة العنصر: فتح شاشة التعديل المستقلة. */
         fun onEdit(id: Long)
 
-        /** المشاركة من بطاقة العنصر: تُنفَّذ عبر مسار المشاركة القائم في العارض. */
+        /** المشاركة من بطاقة العنصر: تأكيد مستقل ثم مسار المشاركة المشترك (تعود الواجهة تلقائيًا). */
         fun onShare(id: Long)
-
-        /** يطلب المستخدم صراحةً العودة إلى العارض المحفوظ قبل المشاركة. */
-        fun onResume(state: ViewerState)
     }
 
     /** جذر اللوحة: يحمل المحتوى وطبقة البطاقة المنبثقة فوقه (داخل نافذة لوحة المفاتيح نفسها). */
@@ -67,7 +63,6 @@ class ClipboardPanel(
     private var confirmDeleteId = NONE
     private var manageMode = false
     private var showDisclosure = false
-    private var resumePending: ViewerState? = resume
     private val selected = HashSet<Long>()
 
     private val adapter = ItemsAdapter()
@@ -100,7 +95,6 @@ class ClipboardPanel(
     private lateinit var captureButton: TextView
     private lateinit var pauseButton: TextView
     private lateinit var disclosureCard: LinearLayout
-    private lateinit var resumeCard: LinearLayout
     private lateinit var countText: TextView
     private lateinit var quotaText: TextView
     private lateinit var quotaFill: View
@@ -212,9 +206,6 @@ class ClipboardPanel(
 
         disclosureCard = buildDisclosure()
         content.addView(disclosureCard)
-
-        resumeCard = buildResumeCard()
-        content.addView(resumeCard)
 
         content.addView(buildStatusBlock())
 
@@ -328,46 +319,6 @@ class ClipboardPanel(
         bar.addView(pauseButton, weighted(pauseButton, 1.2f))
 
         return bar
-    }
-
-    /**
-     * اقتراح العودة إلى العارض بعد المشاركة. لا يُفتح العارض تلقائيًا لأن تطابق الحقل لا يمكن
-     * إثباته من واجهات Android؛ المستخدم هو من يؤكد السياق.
-     */
-    private fun buildResumeCard(): LinearLayout {
-        val card = LinearLayout(context)
-        card.orientation = LinearLayout.VERTICAL
-        card.background = rounded(color(ThemeSlot.LETTER_KEY_BG))
-        card.setPadding(dp(8), dp(6), dp(8), dp(6))
-        card.visibility = View.GONE
-
-        val body = text(12f, ThemeSlot.KEY_TEXT)
-        body.text = ViewerMessages.RESUME_PROMPT
-        card.addView(body)
-
-        val row = LinearLayout(context)
-        row.orientation = LinearLayout.HORIZONTAL
-
-        val resumeButton = button("متابعة العرض") {
-            val state = resumePending
-            resumePending = null
-            refreshChrome()
-
-            if (state != null) {
-                callbacks.onResume(state)
-            }
-        }
-
-        val dismiss = button("تجاهل") {
-            resumePending = null
-            refreshChrome()
-        }
-
-        row.addView(resumeButton, weighted(resumeButton))
-        row.addView(dismiss, weighted(dismiss))
-        card.addView(row)
-
-        return card
     }
 
     private fun buildDisclosure(): LinearLayout {
@@ -531,8 +482,6 @@ class ClipboardPanel(
 
         disclosureCard.visibility =
             if (showDisclosure && !settings.enabled) View.VISIBLE else View.GONE
-
-        resumeCard.visibility = if (resumePending != null) View.VISIBLE else View.GONE
 
         manageButton.text = if (manageMode) "إنهاء الإدارة" else "إدارة"
         manageBar.visibility = if (manageMode) View.VISIBLE else View.GONE

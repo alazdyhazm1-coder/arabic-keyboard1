@@ -68,10 +68,6 @@ object ViewerMessages {
         }
     }
 
-    const val RESUME_PROMPT =
-        "كنت تعرض مقطعًا قبل المشاركة. لا يمكن التأكد أن هذا هو الحقل نفسه، لذلك لم يُفتح " +
-            "العارض تلقائيًا. اضغط «متابعة العرض» إن أردت العودة إليه."
-
     fun invalidLine(lineCount: Int): String = "رقم سطر غير صالح (من 1 إلى $lineCount)."
 
     fun rangeLine(first: Int, last: Int, total: Int, startsMid: Boolean, endsMid: Boolean): String {

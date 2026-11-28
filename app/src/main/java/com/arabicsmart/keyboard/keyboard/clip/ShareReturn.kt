@@ -1,21 +1,33 @@
 package com.arabicsmart.keyboard.clip
 
-/** حالة العارض المحفوظة في الذاكرة فقط عند بدء مشاركة (لا نص ولا محتوى). */
+/** من أين بدأت المشاركة، وإليه تعود الواجهة تلقائيًا. */
+enum class ShareSource { LIST, VIEWER }
+
+/**
+ * حالة العودة من المشاركة (ذاكرة فقط، لا نص ولا محتوى): من العارض تحمل المقطع والدفعة وسجل التنقل
+ * وموضع التمرير، ومن القائمة تحمل [source] = LIST ومعرّف المقطع فقط (موضع القائمة محفوظ في اللوحة
+ * المحجوبة نفسها).
+ */
 class ViewerState(
     val clipId: Long,
     val batchStart: Long,
     val history: List<Long>,
     val scrollY: Int,
     val byteLength: Long,
-    val lineCount: Int
-)
+    val lineCount: Int,
+    val source: ShareSource = ShareSource.VIEWER
+) {
+    companion object {
+        fun fromList(clipId: Long): ViewerState =
+            ViewerState(clipId, 0L, emptyList(), 0, 0L, 0, ShareSource.LIST)
+    }
+}
 
 /**
- * يحمل حالة العارض أثناء نافذة المشاركة. تُسلَّم مرة واحدة فقط، وبشرط: مشاركة معلّقة،
- * وتطابق مفتاح الحقل (انظر [FieldKey]: قرائن EditorInfo فقط، وهي لا تثبت أن الحقل هو نفسه)،
- * وعدم انتهاء المدة (قيمة مؤقتة غير معتمدة). أي استدعاء لـ[consume] يستهلك الحالة حتى لو لم
- * تُسلَّم، فلا تظهر في سياق لاحق. التسليم لا يعني فتح العارض تلقائيًا: يعرضها المستدعي
- * اقتراحًا يؤكده المستخدم.
+ * يحمل حالة العودة أثناء نافذة المشاركة. تُسلَّم مرة واحدة فقط، وبشرط: مشاركة معلّقة،
+ * وتطابق مفتاح الحقل (انظر [FieldKey]: قرائن EditorInfo فقط)، وعدم انتهاء المدة (قيمة مؤقتة
+ * غير معتمدة). أي استدعاء لـ[consume] يستهلك الحالة حتى لو لم تُسلَّم، فلا تُستعاد واجهة قديمة في
+ * سياق لاحق. عند التسليم تعود الواجهة تلقائيًا بلا خطوة استئناف يدوية.
  */
 class ShareReturn(private val ttlMs: Long = ViewerLimits.SHARE_RETURN_TTL_MS) {
 

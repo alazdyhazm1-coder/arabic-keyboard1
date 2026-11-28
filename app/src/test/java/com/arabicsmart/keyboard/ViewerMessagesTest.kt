@@ -70,13 +70,6 @@ class ViewerMessagesTest {
     }
 
     @Test
-    fun resumePromptDoesNotClaimSameFieldAndSaysNotAutoOpened() {
-        assertTrue(ViewerMessages.RESUME_PROMPT.contains("لا يمكن التأكد"))
-        assertTrue(ViewerMessages.RESUME_PROMPT.contains("لم يُفتح"))
-        assertTrue(ViewerMessages.RESUME_PROMPT.contains("متابعة العرض"))
-    }
-
-    @Test
     fun lineLimitMessageMentionsTenThousand() {
         assertTrue(ViewerMessages.TOO_MANY_LINES.contains("10,000"))
     }

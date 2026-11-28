@@ -37,7 +37,11 @@ import com.arabicsmart.keyboard.clip.ClipUiTransitions
 import com.arabicsmart.keyboard.clip.ClipViewerPanel
 import com.arabicsmart.keyboard.clip.ViewerOverlay
 import com.arabicsmart.keyboard.clip.FieldKey
+import com.arabicsmart.keyboard.clip.ClipShareEngine
 import com.arabicsmart.keyboard.clip.ShareConfirmPanel
+import com.arabicsmart.keyboard.clip.ShareFlow
+import com.arabicsmart.keyboard.clip.ShareSource
+import com.arabicsmart.keyboard.clip.ViewerMessages
 import com.arabicsmart.keyboard.clip.ShareFiles
 import com.arabicsmart.keyboard.clip.ShareReturn
 import com.arabicsmart.keyboard.clip.ViewerState
@@ -68,6 +72,8 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
     private lateinit var shareFiles: ShareFiles
     private var viewerPanel: ClipViewerPanel? = null
     private val shareReturn = ShareReturn()
+    private val shareEngine by lazy { ClipShareEngine(this, clipManager) }
+    private val shareFlow = ShareFlow()
     private var shareFieldKey: String? = null
     private var inputToken = 0
     private val session = TextProcessingSession()
@@ -199,17 +205,8 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
         updatePairing(info, true)
 
         inputToken++
-        closeClipPanels()
-        clipCapture.newSession()
-        clipCapture.checkNow()
 
-        render()
-        refreshToolbar()
-
-        // العودة من نافذة المشاركة: عند وجود مشاركة معلّقة وتطابق القرائن وضمن المدة المؤقتة
-        // تُعرض قائمة الحافظة مع اقتراح «متابعة العرض» يؤكده المستخدم، ولا يُفتح العارض تلقائيًا.
-        // تُستهلك الحالة في أول بدء إدخال بعد المشاركة، فلا تظهر في سياق لاحق.
-        // قرائن EditorInfo فقط؛ لا تثبت أن الحقل هو نفسه (انظر FieldKey)، فلا استعادة تلقائية.
+        // العودة من نافذة المشاركة: الحالة تُسلَّم مرة واحدة فقط وبشرط تطابق قرائن الحقل وضمن المدة.
         val key = FieldKey.of(
             pkg,
             info?.fieldId ?: 0,
@@ -220,20 +217,38 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
         )
         shareFieldKey = key
 
-        val restoreState: ViewerState? = if (passwordField) {
+        val returnState: ViewerState? = if (passwordField) {
             shareReturn.cancel()
             null
         } else {
             shareReturn.consume(key, SystemClock.elapsedRealtime())
         }
 
-        if (restoreState != null) {
-            keyboardView?.post {
-                if (!passwordField && shareFieldKey == key) {
-                    showClipList(restoreState)
+        if (returnState != null && keyboardView?.isExclusiveOpen() == true && shareFlow.returned()) {
+            // الواجهة السابقة (قائمة بموضعها أو عارض بحالته) سليمة خلف شاشة التأكيد الحاجبة:
+            // يكفي إغلاق الحاجب لتعود تلقائيًا كما كانت، دون بطاقة استئناف.
+            keyboardView?.closeExclusive()
+        } else {
+            closeClipPanels()
+
+            if (returnState != null) {
+                // الواجهة لم تعد موجودة (أُعيد إنشاء نافذة الإدخال): تُعاد بناؤها من الحالة المحفوظة.
+                keyboardView?.post {
+                    if (!passwordField && shareFieldKey == key) {
+                        when (returnState.source) {
+                            ShareSource.LIST -> showClipList()
+                            ShareSource.VIEWER -> openViewer(returnState.clipId, returnState)
+                        }
+                    }
                 }
             }
         }
+
+        clipCapture.newSession()
+        clipCapture.checkNow()
+
+        render()
+        refreshToolbar()
     }
 
     /** الأقواس تعمل فقط للتطبيق الذي فعّلها وفي حقول النص العادية. */
@@ -724,7 +739,7 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
         else -> ClipUiMode.NORMAL
     }
 
-    private fun showClipList(resume: ViewerState? = null) {
+    private fun showClipList() {
         val view = keyboardView ?: return
 
         disposeViewer()
@@ -755,15 +770,10 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
                 }
 
                 override fun onShare(id: Long) {
-                    // تأكيد مستقل أولًا (القائمة تبقى محفوظة خلفه)؛ بعد «متابعة» يعمل مسار العارض نفسه.
-                    showShareConfirm { openViewer(id, null, true) }
+                    // مسار مشاركة واحد: تأكيد مستقل ثم تجهيز وإطلاق، والقائمة محفوظة خلفه بموضعها.
+                    requestShare(id, ViewerState.fromList(id))
                 }
-
-                override fun onResume(state: ViewerState) {
-                    openViewer(state.clipId, state)
-                }
-            },
-            resume
+            }
         )
 
         view.showPanel(panel.view)
@@ -771,6 +781,8 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
 
     /** يُغلق أي لوحة حافظة (قائمة أو عارض) ويُلغي عمليات العارض الجارية. */
     private fun closeClipPanels() {
+        shareEngine.cancel()
+        shareFlow.reset()
         keyboardView?.closeExclusive()
         disposeViewer()
         keyboardView?.closeOverlay()
@@ -822,13 +834,15 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
     }
 
     /**
-     * يعرض تأكيد المشاركة في شاشة مستقلة تحجب واجهة لوحة المفاتيح كلها. «إلغاء» يعيد ما كان ظاهرًا
-     * بحالته دون إرسال شيء؛ «متابعة» تغلق التأكيد ثم تُنفَّذ [proceed] (مرة واحدة فقط).
+     * مدخل المشاركة الوحيد (من القائمة ومن العارض): شاشة تأكيد مستقلة تحجب واجهة لوحة المفاتيح كلها
+     * (القائمة أو العارض محفوظان خلفها بحالتهما). «إلغاء» يغلقها فقط ولا يرسل شيئًا. «متابعة» تُبقيها
+     * حاجبة أثناء التجهيز، ولا تُغلق إلا إن فشل التجهيز أو الإطلاق (فتعود الواجهة السابقة مع رسالة)،
+     * أو عند العودة من المشاركة.
      */
-    private fun showShareConfirm(proceed: () -> Unit) {
+    private fun requestShare(id: Long, state: ViewerState) {
         val view = keyboardView ?: return
 
-        if (view.isExclusiveOpen()) {
+        if (shareFlow.coversKeyboard || view.isExclusiveOpen()) {
             return
         }
 
@@ -837,17 +851,22 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
             return
         }
 
+        if (!shareFlow.begin()) {
+            return
+        }
+
         val panel = ShareConfirmPanel(
             this,
             { view.currentTheme() },
             object : ShareConfirmPanel.Callbacks {
                 override fun onProceed() {
-                    view.closeExclusive()
-                    proceed()
+                    startShare(id, state)
                 }
 
                 override fun onCancel() {
-                    view.closeExclusive()
+                    if (shareFlow.cancel()) {
+                        view.closeExclusive()
+                    }
                 }
             }
         )
@@ -855,7 +874,57 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
         view.showExclusive(panel.view)
     }
 
-    private fun openViewer(id: Long, restore: ViewerState?, shareOnOpen: Boolean = false) {
+    private fun startShare(id: Long, state: ViewerState) {
+        val ticket = shareFlow.proceed()
+
+        if (ticket == ShareFlow.NONE) {
+            return
+        }
+
+        val key = shareFieldKey
+
+        if (key == null) {
+            abortShare(ticket, ViewerMessages.SHARE_FAILED)
+            return
+        }
+
+        shareEngine.prepare(id) { result ->
+            if (shareFlow.readyToLaunch(ticket)) {
+                when (result) {
+                    is ClipShareEngine.Result.Ready -> launchShare(ticket, result.intent, key, state)
+                    is ClipShareEngine.Result.Missing -> abortShare(ticket, ViewerMessages.CLIP_MISSING)
+                    is ClipShareEngine.Result.Failed -> abortShare(ticket, ViewerMessages.SHARE_FAILED)
+                }
+            }
+        }
+    }
+
+    private fun launchShare(ticket: Int, intent: Intent, key: String, state: ViewerState) {
+        // تُسجَّل الحالة قبل الإطلاق وتُلغى عند فشله؛ تبقى في الذاكرة فقط.
+        shareReturn.begin(key, state, SystemClock.elapsedRealtime())
+
+        if (!shareFlow.launched(ticket)) {
+            shareReturn.cancel()
+            return
+        }
+
+        try {
+            startActivity(intent)
+        } catch (e: Exception) {
+            shareReturn.cancel()
+            abortShare(ticket, ViewerMessages.SHARE_FAILED)
+        }
+    }
+
+    /** فشل التجهيز أو الإطلاق: تُزال الشاشة الحاجبة فتعود الواجهة السابقة كما كانت مع رسالة الفشل. */
+    private fun abortShare(ticket: Int, message: String) {
+        if (shareFlow.failed(ticket)) {
+            keyboardView?.closeExclusive()
+            setStatus(message, true)
+        }
+    }
+
+    private fun openViewer(id: Long, restore: ViewerState?) {
         val view = keyboardView ?: return
 
         if (passwordField) {
@@ -882,26 +951,10 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
                     setStatus(text, warning)
                 }
 
-                override fun onConfirmShare(proceed: () -> Unit) {
-                    showShareConfirm(proceed)
+                override fun onShareRequest(state: ViewerState) {
+                    requestShare(state.clipId, state)
                 }
-
-                override fun onShare(intent: Intent, state: ViewerState): Boolean {
-                    val key = shareFieldKey ?: return false
-
-                    // تُسجَّل الحالة قبل الإطلاق وتُلغى عند فشله؛ تبقى في الذاكرة فقط.
-                    shareReturn.begin(key, state, SystemClock.elapsedRealtime())
-
-                    return try {
-                        startActivity(intent)
-                        true
-                    } catch (e: Exception) {
-                        shareReturn.cancel()
-                        false
-                    }
-                }
-            },
-            shareOnOpen
+            }
         )
 
         viewerPanel = panel

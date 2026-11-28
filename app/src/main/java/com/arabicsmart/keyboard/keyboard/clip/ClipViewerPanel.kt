@@ -33,22 +33,18 @@ class ClipViewerPanel(
     private val manager: ClipManager,
     private val clipId: Long,
     restore: ViewerState?,
-    private val callbacks: Callbacks,
-    private val shareOnOpen: Boolean = false
+    private val callbacks: Callbacks
 ) {
 
     interface Callbacks {
         fun onBack()
         fun onStatus(text: String, warning: Boolean)
 
-        /** يطلق المشاركة ويحفظ سياق العودة؛ يعيد false إن تعذر الإطلاق. */
-        fun onShare(intent: Intent, state: ViewerState): Boolean
-
         /**
-         * يطلب عرض تأكيد المشاركة في شاشة مستقلة؛ تُستدعى [proceed] مرة واحدة فقط عند «متابعة»،
-         * ولا تُستدعى عند الإلغاء (يبقى العارض كما هو).
+         * يطلب المستخدم مشاركة المقطع الحالي: الخدمة تعرض التأكيد المستقل ثم تجهّز المشاركة وتطلقها
+         * عبر المسار المشترك (ClipShareEngine)، وتعيد العارض تلقائيًا بهذه الحالة بعد العودة.
          */
-        fun onConfirmShare(proceed: () -> Unit)
+        fun onShareRequest(state: ViewerState)
     }
 
     private sealed class OpenOutcome {
@@ -64,21 +60,11 @@ class ClipViewerPanel(
         object Failed : LoadOutcome()
     }
 
-    private sealed class PrepOutcome {
-        class Text(val text: String) : PrepOutcome()
-        class SharedFile(val file: File) : PrepOutcome()
-        object Missing : PrepOutcome()
-        object Failed : PrepOutcome()
-    }
-
     val view = LinearLayout(context)
 
     private val theme: KeyboardTheme get() = themeProvider()
     private val viewGate = OperationGate()
     private val actionGate = OperationGate()
-    private val shareFiles = ShareFiles(File(context.cacheDir, ShareFiles.DIR_NAME)) {
-        System.currentTimeMillis()
-    }
 
     private var restoreState: ViewerState? = restore
     private var disposed = false
@@ -386,11 +372,7 @@ class ClipViewerPanel(
 
                 beginFirstBatch(outcome.index)
 
-                // «مشاركة» من قائمة الحافظة: التأكيد جرى في الشاشة المستقلة قبل فتح العارض،
-                // فيبدأ التجهيز من مسار المشاركة نفسه دون مسار موازٍ ودون تأكيد ثانٍ.
-                if (shareOnOpen) {
-                    confirmShare()
-                }
+
             }
 
             is OpenOutcome.TooManyLines -> failOpen(ViewerMessages.TOO_MANY_LINES)
@@ -826,89 +808,8 @@ class ClipViewerPanel(
             return
         }
 
-        // التأكيد في شاشة مستقلة تعرضها الخدمة؛ لا بطاقة داخل العارض.
-        callbacks.onConfirmShare { confirmShare() }
-    }
-
-    private fun prepareJob(repo: ClipRepository, token: CancelToken): PrepOutcome {
-        shareFiles.cleanup()
-
-        val source = repo.openBody(clipId) ?: return PrepOutcome.Missing
-
-        return try {
-            when (val capped = ClipTextReader.readCapped(source, CopyPolicy.MAX) { token.isCancelled }) {
-                is CappedText.Text -> PrepOutcome.Text(capped.text)
-                is CappedText.Cancelled -> PrepOutcome.Failed
-
-                is CappedText.TooLong -> {
-                    val file = shareFiles.createFrom(source) { token.isCancelled }
-
-                    if (file == null) PrepOutcome.Failed else PrepOutcome.SharedFile(file)
-                }
-            }
-        } catch (e: Exception) {
-            PrepOutcome.Failed
-        } finally {
-            try {
-                source.close()
-            } catch (e: Exception) {
-                // لا شيء.
-            }
-        }
-    }
-
-    private fun confirmShare() {
-        if (disposed) {
-            return
-        }
-
-        val ticket = actionGate.begin()
-        say(ViewerMessages.PREPARING_SHARE, false)
-        refreshChrome()
-
-        manager.run<PrepOutcome>({ repo -> prepareJob(repo, ticket.token) }) { outcome ->
-            if (!disposed && actionGate.isCurrent(ticket)) {
-                launchShare(outcome)
-            }
-        }
-    }
-
-    private fun launchShare(outcome: PrepOutcome?) {
-        val intent: Intent? = try {
-            when (outcome) {
-                is PrepOutcome.Text -> ShareIntents.textShare(ViewerMessages.CHOOSER_TITLE, outcome.text)
-
-                is PrepOutcome.SharedFile ->
-                    ShareIntents.fileShare(context, ViewerMessages.CHOOSER_TITLE, outcome.file)
-
-                else -> null
-            }
-        } catch (e: Exception) {
-            null
-        }
-
-        if (intent == null) {
-            say(
-                if (outcome is PrepOutcome.Missing) ViewerMessages.CLIP_MISSING else ViewerMessages.SHARE_FAILED,
-                true
-            )
-            refreshChrome()
-            return
-        }
-
-        val launched = try {
-            callbacks.onShare(intent, snapshotState())
-        } catch (e: Exception) {
-            false
-        }
-
-        if (launched) {
-            say(null, false)
-        } else {
-            say(ViewerMessages.SHARE_FAILED, true)
-        }
-
-        refreshChrome()
+        // التأكيد والتجهيز والإطلاق كلها في الخدمة (مسار واحد مشترك مع القائمة).
+        callbacks.onShareRequest(snapshotState())
     }
 
     // ------------------------------------------------------------------

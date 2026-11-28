@@ -241,34 +241,38 @@ class ClipLiveRefreshTest {
     }
 
     @Test
-    fun sourceViewerNoLongerHasItsOwnConfirmCardAndKeepsASingleSharePath() {
+    fun sourceViewerOnlyRequestsShareAndTheEngineIsTheSinglePreparationPath() {
         val viewer = read("clip/ClipViewerPanel.kt")
+        val engine = read("clip/ClipShareEngine.kt")
 
         assertFalse(viewer.contains("confirmCard"))
         assertFalse(viewer.contains("confirmingShare"))
         assertFalse(viewer.contains("SHARE_WARNING"))
-        assertTrue(viewer.contains("callbacks.onConfirmShare { confirmShare() }"))
-        assertEquals(1, Regex("ShareIntents\\.textShare").findAll(viewer).count())
-        assertEquals(1, Regex("ShareIntents\\.fileShare").findAll(viewer).count())
-        assertEquals(1, Regex("shareFiles\\.createFrom").findAll(viewer).count())
+        assertFalse(viewer.contains("ShareIntents"))
+        assertFalse(viewer.contains("ShareFiles"))
+        assertFalse(viewer.contains("PrepOutcome"))
+        assertTrue(viewer.contains("callbacks.onShareRequest(snapshotState())"))
+        assertEquals(1, Regex("ShareIntents\\.textShare").findAll(engine).count())
+        assertEquals(1, Regex("ShareIntents\\.fileShare").findAll(engine).count())
+        assertEquals(1, Regex("shareFiles\\.createFrom").findAll(engine).count())
     }
 
     @Test
     fun sourceBothShareEntryPointsUseTheSameStandaloneConfirmation() {
         val service = read("ime/ArabicImeService.kt")
-        val show = section(service, "private fun showShareConfirm", "private fun openViewer")
+        val show = section(service, "private fun requestShare", "private fun startShare")
 
-        assertTrue(service.contains("showShareConfirm { openViewer(id, null, true) }"))
-        assertTrue(service.contains("showShareConfirm(proceed)"))
-        // التأكيد نفسه لا يُطلق Intent ولا يفتح العارض؛ الإلغاء يغلقه فقط.
+        assertTrue(service.contains("requestShare(id, ViewerState.fromList(id))"))
+        assertTrue(service.contains("requestShare(state.clipId, state)"))
+        // التأكيد نفسه لا يُطلق Intent ولا يفتح العارض؛ الإلغاء وحده يغلقه (وبشرط حالة التأكيد).
         assertFalse(show.contains("startActivity"))
         assertFalse(show.contains("openViewer("))
         assertTrue(show.contains("view.showExclusive(panel.view)"))
-        assertEquals(1, Regex("view\\.closeExclusive\\(\\)\\s*\\n\\s*proceed\\(\\)").findAll(show).count())
-        // لا يتجاوز أحد المسارين التأكيد: لا استدعاء مباشر لفتح العارض بنية المشاركة إلا بعده.
-        assertEquals(1, Regex("openViewer\\(id, null, true\\)").findAll(service).count())
-        // مسار إطلاق المشاركة الوحيد في الخدمة يبقى كما هو.
+        assertEquals(1, Regex("closeExclusive\\(\\)").findAll(show).count())
+        assertTrue(show.contains("if (shareFlow.cancel())"))
+        // مسار إطلاق المشاركة الوحيد في الخدمة.
         assertEquals(1, Regex("shareReturn\\.begin\\(").findAll(service).count())
+        assertEquals(1, Regex("startActivity\\(intent\\)").findAll(service).count())
     }
 
     @Test
