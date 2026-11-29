@@ -1051,7 +1051,8 @@ class ClipEditSwitchTest {
     @Test
     fun sourceServiceUsesExclusiveDeliverOrLaunchAndNoLogging() {
         val service = File(root + "ime/ArabicImeService.kt").readText(Charsets.UTF_8)
-        val body = section(service, "private fun openEditScreen", "private fun openViewer")
+        // يقتصر الفحص على openEditScreen: بعدها يأتي مسار المشاركة (R10) وله startActivity خاص به.
+        val body = section(service, "private fun openEditScreen", "private fun requestShare")
 
         assertTrue(body.contains("ClipEditHost.open(id) {"))
         // لا تسليم مستقل متبوع بإطلاق غير مشروط.
