@@ -3,7 +3,6 @@ package com.arabicsmart.keyboard.clip
 /** إعدادات الالتقاط وطوابع المقاطع المعالَجة (واجهة ليسهل اختبار التدفق دون Android). */
 interface CaptureSettings {
     val enabled: Boolean
-    val paused: Boolean
 
     /** طابع آخر مقطع بلغ نتيجة حفظ نهائية معروفة (حُفظ أو تكرر أو رُفض بحد). لا يُسجَّل عند الفشل. */
     var lastClipTimestamp: Long
@@ -51,7 +50,7 @@ class CaptureFlow(
     }
 
     fun check() {
-        when (CaptureGate.step(gate(), settings.enabled, settings.paused)) {
+        when (CaptureGate.step(gate(), settings.enabled)) {
             CaptureGate.Step.DEFER -> return
 
             CaptureGate.Step.MARK_SKIPPED -> {
@@ -75,7 +74,6 @@ class CaptureFlow(
 
         val skip = ClipPolicy.decide(
             enabled = true,
-            paused = false,
             passwordField = false,
             sensitive = clip.sensitive,
             own = clip.own,

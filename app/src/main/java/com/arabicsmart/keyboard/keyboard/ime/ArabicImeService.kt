@@ -29,6 +29,7 @@ import com.arabicsmart.keyboard.clip.ClipCapture
 import com.arabicsmart.keyboard.clip.ClipEditHost
 import com.arabicsmart.keyboard.clip.ClipManager
 import com.arabicsmart.keyboard.clip.ClipMessages
+import com.arabicsmart.keyboard.clip.ClipAction
 import com.arabicsmart.keyboard.clip.ClipPaster
 import com.arabicsmart.keyboard.clip.ClipboardPanel
 import com.arabicsmart.keyboard.clip.ClipUiMode
@@ -913,7 +914,11 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
         } catch (e: Exception) {
             shareReturn.cancel()
             abortShare(ticket, ViewerMessages.SHARE_FAILED)
+            return
         }
+
+        // نجاح الإطلاق فقط (لا نعرف إتمام المستلم). الفشل أعلاه لا يسجل شيئًا.
+        clipManager.recordAction(state.clipId, ClipAction.SHARE)
     }
 
     /** فشل التجهيز أو الإطلاق: تُزال الشاشة الحاجبة فتعود الواجهة السابقة كما كانت مع رسالة الفشل. */
@@ -969,7 +974,10 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
                 // لا مسار بديل ولا افتراض نجاح: رسالة واضحة فقط.
                 setStatus(ClipMessages.NO_INPUT_CONNECTION, true)
             } else {
-                clipPaster.paste(text, tokenAtClick)
+                // PASTE يُسجَّل عند اكتمال اللصق كاملًا فقط (لا عند التوقف أو تغيّر الحقل).
+                clipPaster.paste(text, tokenAtClick) {
+                    clipManager.recordAction(id, ClipAction.PASTE)
+                }
             }
         }
     }

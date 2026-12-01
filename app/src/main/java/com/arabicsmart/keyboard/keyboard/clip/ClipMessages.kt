@@ -10,7 +10,7 @@ object ClipMessages {
     const val EDIT_OPEN_FAILED = "تعذر فتح شاشة التعديل."
     const val NO_INPUT_CONNECTION = "تعذّر الإرسال: اتصال الإدخال غير متاح أو غير صالح."
     const val EMPTY_LIST = "لا توجد مقاطع محفوظة بعد."
-    const val EMPTY_LIST_DISABLED = "لا توجد مقاطع. فعّل الالتقاط لحفظ ما تنسخه."
+    const val EMPTY_LIST_DISABLED = "لا توجد مقاطع. فعّل حفظ المقاطع من إعدادات التطبيق."
     const val SAVE_FAILED = "تعذر حفظ المقطع."
     const val PASTE_CANCELLED_FIELD_CHANGED = "لم يُلصق شيء: تغيّر الحقل قبل بدء اللصق."
 

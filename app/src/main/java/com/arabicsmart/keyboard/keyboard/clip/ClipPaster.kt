@@ -19,14 +19,16 @@ class ClipPaster(
 ) {
 
     private var session: PasteSession? = null
+    private var onCompleted: (() -> Unit)? = null
 
     fun isPasting(): Boolean = session != null
 
     /**
      * [tokenAtClick] هو رمز الجلسة وقت ضغط المستخدم على المقطع (قبل قراءته في الخلفية).
-     * إن تغيّر الرمز أثناء القراءة لا يُرسل شيء.
+     * إن تغيّر الرمز أثناء القراءة لا يُرسل شيء. [onCompleted] تُستدعى مرة واحدة فقط عند اكتمال اللصق
+     * كاملًا (حالة COMPLETED)؛ لا تُستدعى عند التوقف أو تغيّر الحقل أو الخطأ.
      */
-    fun paste(text: String, tokenAtClick: Int) {
+    fun paste(text: String, tokenAtClick: Int, onCompleted: (() -> Unit)? = null) {
         if (session != null || text.isEmpty()) {
             return
         }
@@ -47,6 +49,7 @@ class ClipPaster(
         }
 
         session = created
+        this.onCompleted = onCompleted
         onStart()
         onActive(true)
 
@@ -90,6 +93,17 @@ class ClipPaster(
 
     private fun finish(finished: PasteSession) {
         session = null
+
+        val completion = onCompleted
+        onCompleted = null
+
+        if (finished.state == PasteSession.State.COMPLETED) {
+            try {
+                completion?.invoke()
+            } catch (e: Exception) {
+                // تسجيل الحداثة لا يعطّل تقرير اللصق.
+            }
+        }
 
         try {
             onActive(false)

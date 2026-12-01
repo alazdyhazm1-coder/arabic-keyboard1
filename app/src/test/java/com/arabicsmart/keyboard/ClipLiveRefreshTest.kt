@@ -27,7 +27,6 @@ class ClipLiveRefreshTest {
 
     private class LiveSettings : CaptureSettings {
         override var enabled = true
-        override var paused = false
         override var lastClipTimestamp = 0L
         override var lastSkippedTimestamp = 0L
     }

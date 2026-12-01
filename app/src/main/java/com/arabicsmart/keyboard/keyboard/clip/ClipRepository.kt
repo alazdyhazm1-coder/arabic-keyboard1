@@ -28,10 +28,8 @@ class ClipRepository(
         val existing = storage.findByHash(hash)
 
         if (existing != null) {
-            if (!existing.pinned) {
-                storage.touch(existing.id, now)
-            }
-
+            // 8.1 §8: لا يُحدَّث updated_at (معناه تحديث المحتوى). الحداثة من last_action_at يسجلها
+            // المستدعي بعد النجاح (saveCaptured / saveFromEditor).
             return SaveResult.Duplicate(existing.id)
         }
 
@@ -52,6 +50,8 @@ class ClipRepository(
             bodies.commitTemp(tempName, target)
             temp = null
 
+            val preview = UnicodeText.preview(text)
+
             val row = NewRow(
                 createdAt = now,
                 updatedAt = now,
@@ -59,8 +59,9 @@ class ClipRepository(
                 charCount = stats.codePoints,
                 byteCount = stats.bytes,
                 hash = hash,
-                preview = UnicodeText.preview(text),
-                bodyFile = target
+                preview = preview,
+                bodyFile = target,
+                previewTail = ClipPreview.tailForStore(text, stats.codePoints, preview)
             )
 
             val id = storage.inTransaction { storage.insert(row) }
@@ -87,6 +88,20 @@ class ClipRepository(
      * لا يُقصّ النص ولا يُغيَّر.
      */
     fun updateText(id: Long, text: String): UpdateResult {
+        val result = updateTextCore(id, text)
+
+        // تسجيل «تعديل» بعد نجاح العملية فقط: Updated على المقطع نفسه، وMergedInto على الناجي.
+        // NotFound وRejected وFailed لا تسجل (8.1 §8).
+        when (result) {
+            is UpdateResult.Updated -> recordAction(result.id, ClipAction.EDIT)
+            is UpdateResult.MergedInto -> recordAction(result.existingId, ClipAction.EDIT)
+            else -> Unit
+        }
+
+        return result
+    }
+
+    private fun updateTextCore(id: Long, text: String): UpdateResult {
         val meta = storage.get(id) ?: return UpdateResult.NotFound
         val stats = ClipLimits.statsOf(text)
 
@@ -157,13 +172,16 @@ class ClipRepository(
             bodies.commitTemp(tempName, target)
             temp = null
 
+            val preview = UnicodeText.preview(text)
+
             val update = ContentUpdate(
                 lineCount = stats.lines,
                 charCount = stats.codePoints,
                 byteCount = stats.bytes,
                 hash = hash,
-                preview = UnicodeText.preview(text),
-                bodyFile = target
+                preview = preview,
+                bodyFile = target,
+                previewTail = ClipPreview.tailForStore(text, stats.codePoints, preview)
             )
 
             val updated = storage.inTransaction { storage.updateContent(id, update) }
@@ -221,14 +239,104 @@ class ClipRepository(
     }
 
     fun snapshot(): ClipSnapshot {
-        val items = ClipOrdering.sorted(storage.all())
+        val all = storage.all()
+        val items = ClipOrdering.display(all)
 
         return ClipSnapshot(
             items = items,
             pinnedCount = items.count { it.pinned },
             usedBytes = storage.totalBytes(),
-            extraBytes = bodies.extraBytes()
+            extraBytes = bodies.extraBytes(),
+            recentId = ClipOrdering.recentId(all)
         )
+    }
+
+    /**
+     * يسجل آخر إجراء ناجح على المقطع (نسخ/لصق/تعديل/مشاركة) بختم رتيب، في معاملة واحدة.
+     * يُستدعى بعد نجاح العملية الفعلية فقط. لا يغيّر updated_at ولا التثبيت. يعيد false إن لم يوجد
+     * المقطع أو كان النوع غير صالح أو فشلت العملية.
+     */
+    fun recordAction(id: Long, action: Int): Boolean {
+        if (!ClipAction.isValid(action)) {
+            return false
+        }
+
+        return try {
+            storage.inTransaction {
+                if (storage.get(id) == null) {
+                    false
+                } else {
+                    val stamp = ClipOrdering.nextActionStamp(storage.maxActionAt(), clock())
+                    storage.recordAction(id, action, stamp)
+                }
+            }
+        } catch (e: Exception) {
+            false
+        }
+    }
+
+    /**
+     * حفظ نص التُقط من حافظة النظام: Saved وDuplicate يسجلان «نسخ» على المقطع الناتج أو الموجود
+     * بعد النجاح. Rejected وFailed لا يسجلان.
+     */
+    fun saveCaptured(text: String): SaveResult {
+        val result = save(text)
+
+        when (result) {
+            is SaveResult.Saved -> recordAction(result.id, ClipAction.COPY)
+            is SaveResult.Duplicate -> recordAction(result.id, ClipAction.COPY)
+            else -> Unit
+        }
+
+        return result
+    }
+
+    /**
+     * حفظ نص من محرر المقطع الجديد (NEW_CLIP). Saved وDuplicate يسجلان «تعديل» على المقطع الناتج أو
+     * الموجود؛ لا نسخة مكررة. Rejected وFailed لا يسجلان.
+     */
+    fun saveFromEditor(text: String): SaveResult {
+        val result = save(text)
+
+        when (result) {
+            is SaveResult.Saved -> recordAction(result.id, ClipAction.EDIT)
+            is SaveResult.Duplicate -> recordAction(result.id, ClipAction.EDIT)
+            else -> Unit
+        }
+
+        return result
+    }
+
+    /**
+     * ملء preview_tail للمقاطع القديمة (7.2): حتى [limit] صفًا في معاملة واحدة، بقراءة نطاقية لذيل
+     * الملف دون تحميل الجسم. ملف مفقود أو تالف يُعلَّم بـ"" فلا تتكرر المحاولة (تعالج reconcile
+     * الملفات اليتيمة). يعيد عدد الصفوف المعالجة؛ 0 يعني الانتهاء.
+     */
+    fun backfillPreviewTails(limit: Int = BACKFILL_BATCH): Int {
+        val pending = storage.all().filter { it.previewTail == null }.take(limit)
+
+        if (pending.isEmpty()) {
+            return 0
+        }
+
+        val tails = pending.map { Pair(it.id, tailFor(it)) }
+
+        storage.inTransaction { storage.setPreviewTails(tails) }
+
+        return pending.size
+    }
+
+    private fun tailFor(meta: ClipMeta): String {
+        if (ClipPreview.previewCoversAll(meta.charCount, meta.preview)) {
+            return ""
+        }
+
+        return try {
+            val source = bodies.openSource(meta.bodyFile) ?: return ""
+            source.use { ClipPreview.tailFromSource(it) }
+        } catch (e: Exception) {
+            ""
+        }
     }
 
     fun readText(id: Long): String? {
@@ -253,13 +361,6 @@ class ClipRepository(
         }
 
         storage.setPinned(id, pinned, if (pinned) ClipOrdering.nextPinPos(all) else 0)
-
-        return true
-    }
-
-    fun movePinned(id: Long, up: Boolean): Boolean {
-        val positions = ClipOrdering.movePinned(storage.all(), id, up) ?: return false
-        storage.inTransaction { storage.setPinPositions(positions) }
 
         return true
     }
@@ -315,5 +416,10 @@ class ClipRepository(
         } catch (e: Exception) {
             // لا تسجيل ولا إعادة رمي: التنظيف اللاحق يعالج ما تبقى.
         }
+    }
+
+    companion object {
+        /** صفوف كل معاملة في الملء الخلفي لـpreview_tail. */
+        const val BACKFILL_BATCH = 20
     }
 }

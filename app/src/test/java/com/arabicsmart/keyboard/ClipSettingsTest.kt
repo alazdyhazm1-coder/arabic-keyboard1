@@ -15,11 +15,10 @@ class ClipSettingsTest {
     val tmp = TemporaryFolder()
 
     @Test
-    fun captureIsOffAndNotPausedByDefault() {
+    fun captureIsOffByDefault() {
         val s = ClipSettings(File(tmp.root, "clips/settings.properties"))
 
         assertFalse(s.enabled)
-        assertFalse(s.paused)
         assertEquals(0L, s.lastClipTimestamp)
     }
 
@@ -29,13 +28,11 @@ class ClipSettingsTest {
         val first = ClipSettings(file)
 
         first.enabled = true
-        first.paused = true
         first.lastClipTimestamp = 123L
 
         val second = ClipSettings(file)
 
         assertTrue(second.enabled)
-        assertTrue(second.paused)
         assertEquals(123L, second.lastClipTimestamp)
     }
 
@@ -65,5 +62,60 @@ class ClipSettingsTest {
 
         assertEquals(77L, ClipSettings(file).lastSkippedTimestamp)
         assertEquals(5L, ClipSettings(file).lastClipTimestamp)
+    }
+
+    private fun legacyFile(vararg lines: String): File {
+        val file = File(tmp.root, "clips/settings.properties")
+        file.parentFile!!.mkdirs()
+        file.writeText(lines.joinToString("\n") + "\n")
+        return file
+    }
+
+    private fun text(file: File) = file.readText()
+
+    @Test
+    fun legacyPausedTrueTurnsCaptureOffAndRemovesTheKey() {
+        val file = legacyFile("enabled=1", "paused=1", "last_clip_timestamp=9")
+        val s = ClipSettings(file)
+
+        assertFalse(s.enabled)
+        assertEquals(9L, s.lastClipTimestamp)
+        assertFalse(text(file).contains("paused"))
+        assertFalse(ClipSettings(file).enabled)
+    }
+
+    @Test
+    fun legacyPausedFalseKeepsEnabledAndRemovesTheKey() {
+        val on = legacyFile("enabled=1", "paused=0")
+        assertTrue(ClipSettings(on).enabled)
+        assertFalse(text(on).contains("paused"))
+
+        val off = File(tmp.root, "other/settings.properties")
+        off.parentFile!!.mkdirs()
+        off.writeText("enabled=0\npaused=0\n")
+        assertFalse(ClipSettings(off).enabled)
+        assertFalse(text(off).contains("paused"))
+    }
+
+    @Test
+    fun missingPausedKeyLeavesEnabledAsIsAndWritesNothing() {
+        val file = legacyFile("enabled=1")
+        val before = text(file)
+
+        assertTrue(ClipSettings(file).enabled)
+        assertEquals(before, text(file))
+    }
+
+    @Test
+    fun migrationIsIdempotentAndNeverResumesCapture() {
+        val file = legacyFile("enabled=1", "paused=1")
+
+        repeat(3) { assertFalse(ClipSettings(file).enabled) }
+
+        val s = ClipSettings(file)
+        s.enabled = true
+
+        assertTrue(ClipSettings(file).enabled)
+        assertFalse(text(file).contains("paused"))
     }
 }

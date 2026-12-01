@@ -54,32 +54,4 @@ class ClipOrderingTest {
             ClipOrdering.nextPinPos(listOf(meta(1, true, 3), meta(2, true, 1), meta(3)))
         )
     }
-
-    @Test
-    fun movePinnedSwapsNeighboursAndRenumbers() {
-        val items = listOf(
-            meta(1, true, 0),
-            meta(2, true, 5),
-            meta(3, true, 9),
-            meta(4)
-        )
-
-        val up = ClipOrdering.movePinned(items, 3L, true)
-
-        assertEquals(listOf(1L to 0, 3L to 1, 2L to 2), up)
-
-        val down = ClipOrdering.movePinned(items, 1L, false)
-
-        assertEquals(listOf(2L to 0, 1L to 1, 3L to 2), down)
-    }
-
-    @Test
-    fun movePinnedRefusesEdgesAndUnpinned() {
-        val items = listOf(meta(1, true, 0), meta(2, true, 1), meta(3))
-
-        assertNull(ClipOrdering.movePinned(items, 1L, true))
-        assertNull(ClipOrdering.movePinned(items, 2L, false))
-        assertNull(ClipOrdering.movePinned(items, 3L, true))
-        assertNull(ClipOrdering.movePinned(items, 99L, true))
-    }
 }

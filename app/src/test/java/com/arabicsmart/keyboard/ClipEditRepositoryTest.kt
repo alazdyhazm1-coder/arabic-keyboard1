@@ -47,7 +47,8 @@ private class EditFakeStorage : ClipStorage {
         rows.add(
             ClipMeta(
                 id, row.createdAt, row.updatedAt, false, 0, row.lineCount,
-                row.charCount, row.byteCount, row.preview, row.bodyFile
+                row.charCount, row.byteCount, row.preview, row.bodyFile,
+                previewTail = row.previewTail
             )
         )
         hashes[id] = row.hash
@@ -81,7 +82,8 @@ private class EditFakeStorage : ClipStorage {
                 charCount = update.charCount,
                 byteCount = update.byteCount,
                 preview = update.preview,
-                bodyFile = update.bodyFile
+                bodyFile = update.bodyFile,
+                previewTail = update.previewTail
             )
         }
         hashes[id] = update.hash
@@ -99,6 +101,24 @@ private class EditFakeStorage : ClipStorage {
     override fun deleteAll() {
         rows.clear()
         hashes.clear()
+    }
+
+    override fun recordAction(id: Long, action: Int, at: Long): Boolean {
+        if (rows.none { it.id == id }) return false
+
+        replace(id) { it.copy(lastAction = action, lastActionAt = at) }
+
+        return true
+    }
+
+    override fun maxActionAt(): Long = rows.maxOfOrNull { it.lastActionAt } ?: 0L
+
+    override fun setPreviewTails(tails: List<Pair<Long, String>>) {
+        for ((id, tail) in tails) replace(id) { it.copy(previewTail = tail) }
+    }
+
+    override fun deleteMany(ids: Collection<Long>) {
+        for (id in ids) delete(id)
     }
 
     // يحاكي التراجع الكامل عند أي استثناء داخل المعاملة (كما تفعل SQLite).

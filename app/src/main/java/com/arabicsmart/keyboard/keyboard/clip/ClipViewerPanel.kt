@@ -651,6 +651,8 @@ class ClipViewerPanel(
         } else if (text.isEmpty()) {
             say(ViewerMessages.SELECT_FIRST, true)
         } else if (putOnClipboard(text)) {
+            // نسخ ناجح فقط يسجَّل «نسخ» على هذا المقطع.
+            manager.recordAction(clipId, ClipAction.COPY)
             say(ViewerMessages.copied(what, count), false)
         } else {
             say(ViewerMessages.COPY_FAILED, true)

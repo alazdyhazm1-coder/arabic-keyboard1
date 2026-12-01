@@ -15,7 +15,6 @@ import org.junit.Test
 
 private class FakeSettings : CaptureSettings {
     override var enabled = true
-    override var paused = false
     override var lastClipTimestamp = 0L
     override var lastSkippedTimestamp = 0L
 }
@@ -82,12 +81,12 @@ class CaptureFlowTest {
     }
 
     @Test
-    fun passwordFieldIsStillSkippedWhenCaptureIsDisabledOrPaused() {
-        for (mode in listOf("disabled", "paused")) {
+    fun passwordFieldIsStillSkippedWhenCaptureIsDisabled() {
+        for (mode in listOf("disabled")) {
             val r = CaptureFlowRig()
             r.action = Action.SKIP
 
-            if (mode == "disabled") r.settings.enabled = false else r.settings.paused = true
+            r.settings.enabled = false
 
             r.flow.check()
 
@@ -98,11 +97,11 @@ class CaptureFlowTest {
     }
 
     @Test
-    fun normalFieldWithCaptureDisabledOrPausedSavesNothingAndReadsNothing() {
-        for (mode in listOf("disabled", "paused")) {
+    fun normalFieldWithCaptureDisabledSavesNothingAndReadsNothing() {
+        for (mode in listOf("disabled")) {
             val r = CaptureFlowRig()
 
-            if (mode == "disabled") r.settings.enabled = false else r.settings.paused = true
+            r.settings.enabled = false
 
             r.flow.check()
 
@@ -112,12 +111,12 @@ class CaptureFlowTest {
     }
 
     @Test
-    fun aClipCopiedWhilePausedIsNotCapturedAfterResuming() {
+    fun aClipCopiedWhileDisabledIsNotCapturedAfterEnabling() {
         val r = CaptureFlowRig()
-        r.settings.paused = true
+        r.settings.enabled = false
         r.flow.check()
 
-        r.settings.paused = false
+        r.settings.enabled = true
         r.flow.check()
 
         assertTrue(r.saved.isEmpty())

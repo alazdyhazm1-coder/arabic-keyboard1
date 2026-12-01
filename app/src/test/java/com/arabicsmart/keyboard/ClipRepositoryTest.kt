@@ -44,7 +44,8 @@ private class FakeStorage(private val events: MutableList<String>) : ClipStorage
         rows.add(
             ClipMeta(
                 id, row.createdAt, row.updatedAt, false, 0, row.lineCount,
-                row.charCount, row.byteCount, row.preview, row.bodyFile
+                row.charCount, row.byteCount, row.preview, row.bodyFile,
+                previewTail = row.previewTail
             )
         )
         hashes[id] = row.hash
@@ -78,7 +79,8 @@ private class FakeStorage(private val events: MutableList<String>) : ClipStorage
                 charCount = update.charCount,
                 byteCount = update.byteCount,
                 preview = update.preview,
-                bodyFile = update.bodyFile
+                bodyFile = update.bodyFile,
+                previewTail = update.previewTail
             )
         }
         hashes[id] = update.hash
@@ -94,6 +96,24 @@ private class FakeStorage(private val events: MutableList<String>) : ClipStorage
     override fun deleteAll() {
         rows.clear()
         hashes.clear()
+    }
+
+    override fun recordAction(id: Long, action: Int, at: Long): Boolean {
+        if (rows.none { it.id == id }) return false
+
+        replace(id) { it.copy(lastAction = action, lastActionAt = at) }
+
+        return true
+    }
+
+    override fun maxActionAt(): Long = rows.maxOfOrNull { it.lastActionAt } ?: 0L
+
+    override fun setPreviewTails(tails: List<Pair<Long, String>>) {
+        for ((id, tail) in tails) replace(id) { it.copy(previewTail = tail) }
+    }
+
+    override fun deleteMany(ids: Collection<Long>) {
+        for (id in ids) delete(id)
     }
 
     override fun <T> inTransaction(block: () -> T): T = block()
@@ -226,16 +246,49 @@ class ClipRepositoryTest {
     }
 
     @Test
-    fun duplicateRaisesUnpinnedClipWithoutAddingAnother() {
+    fun duplicateAddsNoCopyAndDoesNotChangeUpdatedAt() {
         val first = repo.save("same") as SaveResult.Saved
         repo.save("other")
+        val before = storage.get(first.id)!!.updatedAt
         now += 5_000
 
         val again = repo.save("same")
 
         assertTrue(again is SaveResult.Duplicate)
+        assertEquals(first.id, (again as SaveResult.Duplicate).id)
         assertEquals(2, storage.rows.size)
-        assertEquals(now, storage.get(first.id)!!.updatedAt)
+        assertEquals(before, storage.get(first.id)!!.updatedAt)
+        assertEquals(0, storage.get(first.id)!!.lastAction)
+    }
+
+    @Test
+    fun capturedDuplicateRecordsCopyOnTheExistingClipOnly() {
+        val first = repo.save("same") as SaveResult.Saved
+        val other = repo.save("other") as SaveResult.Saved
+        val before = storage.get(first.id)!!.updatedAt
+        now += 5_000
+
+        val again = repo.saveCaptured("same")
+
+        assertTrue(again is SaveResult.Duplicate)
+        assertEquals(2, storage.rows.size)
+        assertEquals(com.arabicsmart.keyboard.clip.ClipAction.COPY, storage.get(first.id)!!.lastAction)
+        assertEquals(now, storage.get(first.id)!!.lastActionAt)
+        assertEquals(before, storage.get(first.id)!!.updatedAt)
+        assertEquals(0, storage.get(other.id)!!.lastAction)
+        assertEquals(first.id, repo.snapshot().recentId)
+    }
+
+    @Test
+    fun capturedNewClipRecordsCopyAndRejectedRecordsNothing() {
+        val saved = repo.saveCaptured("fresh") as SaveResult.Saved
+
+        assertEquals(com.arabicsmart.keyboard.clip.ClipAction.COPY, storage.get(saved.id)!!.lastAction)
+
+        val rejected = repo.saveCaptured("a".repeat(1_000_001))
+
+        assertTrue(rejected is SaveResult.Rejected)
+        assertEquals(1, storage.rows.size)
     }
 
     @Test
@@ -293,27 +346,6 @@ class ClipRepositoryTest {
 
         assertEquals(3L, snap.usedBytes)
         assertEquals(1234L, snap.extraBytes)
-    }
-
-    @Test
-    fun pinningAndMovingPinnedClips() {
-        val a = (repo.save("a") as SaveResult.Saved).id
-        val b = (repo.save("b") as SaveResult.Saved).id
-        val c = (repo.save("c") as SaveResult.Saved).id
-
-        repo.setPinned(a, true)
-        repo.setPinned(b, true)
-
-        assertEquals(listOf(a, b, c), repo.snapshot().items.map { it.id })
-
-        assertTrue(repo.movePinned(b, true))
-        assertEquals(listOf(b, a, c), repo.snapshot().items.map { it.id })
-
-        assertFalse(repo.movePinned(b, true))
-        assertFalse(repo.movePinned(c, true))
-
-        repo.setPinned(a, false)
-        assertEquals(1, repo.snapshot().pinnedCount)
     }
 
     @Test

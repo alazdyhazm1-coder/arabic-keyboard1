@@ -102,14 +102,12 @@ class SettingsActivity : Activity() {
                     .setMessage(ClipMessages.DISCLOSURE)
                     .setPositiveButton("تفعيل") { _, _ ->
                         clipManager.settings.enabled = true
-                        clipManager.settings.paused = false
                         button.isChecked = true
                     }
                     .setNegativeButton("إلغاء", null)
                     .show()
             } else if (!checked) {
                 clipManager.settings.enabled = false
-                clipManager.settings.paused = false
             }
         }
         root.addView(clipCapture)

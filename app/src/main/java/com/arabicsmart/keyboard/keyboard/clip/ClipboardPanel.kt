@@ -62,7 +62,6 @@ class ClipboardPanel(
     private var expandedId = NONE
     private var confirmDeleteId = NONE
     private var manageMode = false
-    private var showDisclosure = false
     private val selected = HashSet<Long>()
 
     private val adapter = ItemsAdapter()
@@ -92,9 +91,6 @@ class ClipboardPanel(
     }
 
     private lateinit var manageButton: TextView
-    private lateinit var captureButton: TextView
-    private lateinit var pauseButton: TextView
-    private lateinit var disclosureCard: LinearLayout
     private lateinit var countText: TextView
     private lateinit var quotaText: TextView
     private lateinit var quotaFill: View
@@ -204,9 +200,6 @@ class ClipboardPanel(
 
         content.addView(buildTopBar())
 
-        disclosureCard = buildDisclosure()
-        content.addView(disclosureCard)
-
         content.addView(buildStatusBlock())
 
         val frame = FrameLayout(context)
@@ -294,64 +287,11 @@ class ClipboardPanel(
             adapter.notifyDataSetChanged()
         }
 
-        captureButton = button("") {
-            val settings = manager.settings
-
-            if (settings.enabled) {
-                settings.enabled = false
-                settings.paused = false
-            } else {
-                showDisclosure = true
-            }
-
-            refreshChrome()
-        }
-
-        pauseButton = button("") {
-            manager.settings.paused = !manager.settings.paused
-            refreshChrome()
-        }
-
         bar.addView(back, weighted(back))
         bar.addView(title, weighted(title, 1.2f))
         bar.addView(manageButton, weighted(manageButton))
-        bar.addView(captureButton, weighted(captureButton, 1.4f))
-        bar.addView(pauseButton, weighted(pauseButton, 1.2f))
 
         return bar
-    }
-
-    private fun buildDisclosure(): LinearLayout {
-        val card = LinearLayout(context)
-        card.orientation = LinearLayout.VERTICAL
-        card.background = rounded(color(ThemeSlot.LETTER_KEY_BG))
-        card.setPadding(dp(8), dp(6), dp(8), dp(6))
-        card.visibility = View.GONE
-
-        val body = text(12f, ThemeSlot.KEY_TEXT)
-        body.text = ClipMessages.DISCLOSURE
-        card.addView(body)
-
-        val row = LinearLayout(context)
-        row.orientation = LinearLayout.HORIZONTAL
-
-        val enable = button("تفعيل الالتقاط") {
-            manager.settings.enabled = true
-            manager.settings.paused = false
-            showDisclosure = false
-            refreshChrome()
-        }
-
-        val cancel = button("إلغاء") {
-            showDisclosure = false
-            refreshChrome()
-        }
-
-        row.addView(enable, weighted(enable))
-        row.addView(cancel, weighted(cancel))
-        card.addView(row)
-
-        return card
     }
 
     private fun buildStatusBlock(): LinearLayout {
@@ -438,34 +378,9 @@ class ClipboardPanel(
         row1.addView(deleteUnpinned, weighted(deleteUnpinned, 1.2f))
         row1.addView(clearAll, weighted(clearAll, 1.2f))
 
-        val row2 = LinearLayout(context)
-        row2.orientation = LinearLayout.HORIZONTAL
-
-        val up = button("المثبت: أعلى") { moveSelected(true) }
-        val down = button("المثبت: أسفل") { moveSelected(false) }
-
-        row2.addView(up, weighted(up))
-        row2.addView(down, weighted(down))
-
         bar.addView(row1)
-        bar.addView(row2)
 
         return bar
-    }
-
-    private fun moveSelected(up: Boolean) {
-        if (selected.size != 1) {
-            return
-        }
-
-        val id = selected.first()
-        val meta = items.firstOrNull { it.id == id }
-
-        if (meta == null || !meta.pinned) {
-            return
-        }
-
-        manager.run({ it.movePinned(id, up) }) { reload() }
     }
 
     // ------------------------------------------------------------------
@@ -474,14 +389,6 @@ class ClipboardPanel(
 
     private fun refreshChrome() {
         val settings = manager.settings
-
-        captureButton.text = if (settings.enabled) "إيقاف الالتقاط" else "تفعيل الالتقاط"
-
-        pauseButton.visibility = if (settings.enabled) View.VISIBLE else View.GONE
-        pauseButton.text = if (settings.paused) "استئناف" else "إيقاف مؤقت"
-
-        disclosureCard.visibility =
-            if (showDisclosure && !settings.enabled) View.VISIBLE else View.GONE
 
         manageButton.text = if (manageMode) "إنهاء الإدارة" else "إدارة"
         manageBar.visibility = if (manageMode) View.VISIBLE else View.GONE

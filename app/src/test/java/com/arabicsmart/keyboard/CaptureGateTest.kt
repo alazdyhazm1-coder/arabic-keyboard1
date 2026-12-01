@@ -123,34 +123,16 @@ class CaptureGateTest {
         val s = CaptureGate.Step.values()
 
         for (enabled in listOf(true, false)) {
-            for (paused in listOf(true, false)) {
-                assertEquals(
-                    CaptureGate.Step.DEFER,
-                    CaptureGate.step(Action.DEFER, enabled, paused)
-                )
-                assertEquals(
-                    CaptureGate.Step.MARK_SKIPPED,
-                    CaptureGate.step(Action.SKIP, enabled, paused)
-                )
-            }
+            assertEquals(CaptureGate.Step.DEFER, CaptureGate.step(Action.DEFER, enabled))
+            assertEquals(CaptureGate.Step.MARK_SKIPPED, CaptureGate.step(Action.SKIP, enabled))
         }
 
         assertEquals(3, s.size)
     }
 
     @Test
-    fun normalFieldReadsOnlyWhenEnabledAndNotPaused() {
-        assertEquals(
-            CaptureGate.Step.READ_AND_SAVE,
-            CaptureGate.step(Action.CAPTURE, true, false)
-        )
-        assertEquals(
-            CaptureGate.Step.MARK_SKIPPED,
-            CaptureGate.step(Action.CAPTURE, false, false)
-        )
-        assertEquals(
-            CaptureGate.Step.MARK_SKIPPED,
-            CaptureGate.step(Action.CAPTURE, true, true)
-        )
+    fun normalFieldReadsOnlyWhenEnabled() {
+        assertEquals(CaptureGate.Step.READ_AND_SAVE, CaptureGate.step(Action.CAPTURE, true))
+        assertEquals(CaptureGate.Step.MARK_SKIPPED, CaptureGate.step(Action.CAPTURE, false))
     }
 }

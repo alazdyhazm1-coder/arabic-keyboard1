@@ -5,7 +5,6 @@ object ClipPolicy {
 
     enum class Skip {
         DISABLED,
-        PAUSED,
         PASSWORD_FIELD,
         SENSITIVE,
         OWN_CLIP,
@@ -34,14 +33,12 @@ object ClipPolicy {
     /** يعيد سبب التجاهل، أو null إن كان المقطع يُقبل للحفظ (قبل فحص الحدود). */
     fun decide(
         enabled: Boolean,
-        paused: Boolean,
         passwordField: Boolean,
         sensitive: Boolean,
         own: Boolean,
         text: CharSequence?
     ): Skip? {
         if (!enabled) return Skip.DISABLED
-        if (paused) return Skip.PAUSED
         if (passwordField) return Skip.PASSWORD_FIELD
         if (sensitive) return Skip.SENSITIVE
         if (own) return Skip.OWN_CLIP

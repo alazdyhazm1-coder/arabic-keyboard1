@@ -6,7 +6,7 @@ import java.util.Properties
 /**
  * إعدادات الحافظة في ملف داخل مجلد الحافظة المستبعد من النسخ الاحتياطي (لا SharedPreferences)،
  * كي لا تُستعاد حالة «الالتقاط مفعّل» على جهاز جديد دون المرور بنص الإفصاح.
- * القيم الافتراضية: الالتقاط معطّل وغير موقوف.
+ * القيم الافتراضية: الالتقاط معطّل.
  */
 class ClipSettings(private val file: File) : CaptureSettings {
 
@@ -27,6 +27,26 @@ class ClipSettings(private val file: File) : CaptureSettings {
         } catch (e: Exception) {
             // ملف تالف: نبدأ بالافتراضي.
         }
+
+        migrateLegacyPaused()
+    }
+
+    /**
+     * ترحيل 8.1 (§7.3): وظيفة الإيقاف المؤقت أُزيلت. paused=1 تعني enabled=0 ولا يُستأنف الالتقاط
+     * تلقائيًا؛ وإلا تبقى قيمة enabled كما هي. يُزال المفتاح القديم في الحالتين. متكرر بأمان: يعمل
+     * فقط إن وُجد المفتاح، فلا أثر له في التشغيلات التالية.
+     */
+    private fun migrateLegacyPaused() {
+        if (!props.containsKey(KEY_LEGACY_PAUSED)) {
+            return
+        }
+
+        if (props.getProperty(KEY_LEGACY_PAUSED) == "1") {
+            props.setProperty(KEY_ENABLED, "0")
+        }
+
+        props.remove(KEY_LEGACY_PAUSED)
+        persist()
     }
 
     private fun persist() {
@@ -55,10 +75,6 @@ class ClipSettings(private val file: File) : CaptureSettings {
         get() = getString(KEY_ENABLED) == "1"
         set(value) = put(KEY_ENABLED, if (value) "1" else "0")
 
-    override var paused: Boolean
-        get() = getString(KEY_PAUSED) == "1"
-        set(value) = put(KEY_PAUSED, if (value) "1" else "0")
-
     /** طابع آخر مقطع نظام عولج، كي لا يُلتقط المقطع نفسه ثانية بعد حذفه. */
     override var lastClipTimestamp: Long
         get() = getString(KEY_TIMESTAMP)?.toLongOrNull() ?: 0L
@@ -72,7 +88,8 @@ class ClipSettings(private val file: File) : CaptureSettings {
     companion object {
         private const val KEY_SKIPPED = "last_skipped_timestamp"
         private const val KEY_ENABLED = "enabled"
-        private const val KEY_PAUSED = "paused"
+        /** مفتاح قديم يُقرأ لغرض الترحيل فقط ثم يُحذف. */
+        private const val KEY_LEGACY_PAUSED = "paused"
         private const val KEY_TIMESTAMP = "last_clip_timestamp"
     }
 }

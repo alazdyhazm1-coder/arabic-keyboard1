@@ -1,27 +1,67 @@
 package com.arabicsmart.keyboard.clip
 
-import java.util.Collections
 
 /** ترتيب المقاطع والتثبيت (منطق نقي). المثبتة أولًا بترتيبها اليدوي، ثم الأحدث فالأقدم. */
 object ClipOrdering {
 
-    private val comparator = Comparator<ClipMeta> { a, b ->
-        when {
-            a.pinned != b.pinned -> if (a.pinned) -1 else 1
+    /** مثبتة: آخر إجراء تنازليًا، ثم pin_pos تصاعديًا (فاصل عند التعادل فقط)، ثم id. */
+    private val pinnedComparator = Comparator<ClipMeta> { a, b ->
+        val byAction = b.lastActionAt.compareTo(a.lastActionAt)
 
-            a.pinned -> {
-                val c = a.pinPos.compareTo(b.pinPos)
-                if (c != 0) c else a.id.compareTo(b.id)
-            }
-
-            else -> {
-                val c = b.updatedAt.compareTo(a.updatedAt)
-                if (c != 0) c else b.id.compareTo(a.id)
-            }
+        if (byAction != 0) {
+            byAction
+        } else {
+            val byPos = a.pinPos.compareTo(b.pinPos)
+            if (byPos != 0) byPos else a.id.compareTo(b.id)
         }
     }
 
+    /** غير مثبتة: آخر إجراء تنازليًا، ثم updated_at تنازليًا (سلوك R11 للقديم)، ثم id تنازليًا. */
+    private val unpinnedComparator = Comparator<ClipMeta> { a, b ->
+        val byAction = b.lastActionAt.compareTo(a.lastActionAt)
+
+        if (byAction != 0) {
+            byAction
+        } else {
+            val byUpdated = b.updatedAt.compareTo(a.updatedAt)
+            if (byUpdated != 0) byUpdated else b.id.compareTo(a.id)
+        }
+    }
+
+    private val comparator = Comparator<ClipMeta> { a, b ->
+        when {
+            a.pinned != b.pinned -> if (a.pinned) -1 else 1
+            a.pinned -> pinnedComparator.compare(a, b)
+            else -> unpinnedComparator.compare(a, b)
+        }
+    }
+
+    /** ترتيب المجموعات فقط: المثبتة ثم غير المثبتة (دون سطر الحداثة). */
     fun sorted(items: List<ClipMeta>): List<ClipMeta> = items.sortedWith(comparator)
+
+    /**
+     * معرّف مقطع سطر الحداثة: صاحب أكبر last_action_at بين من لهم إجراء مسجل (last_action != 0)،
+     * مثبتًا كان أو لا؛ null إن لم يوجد. محسوب من الحقول المخزنة فقط (لا مؤشر منفصل).
+     */
+    fun recentId(items: List<ClipMeta>): Long? =
+        items
+            .filter { it.lastAction != ClipAction.NONE }
+            .maxWithOrNull(compareBy<ClipMeta> { it.lastActionAt }.thenBy { it.id })
+            ?.id
+
+    /**
+     * ترتيب العرض (8.1 §6.1): سطر الحداثة، ثم بقية المثبتة، ثم بقية غير المثبتة. المقطع في سطر
+     * الحداثة يُستثنى من مجموعته فلا يظهر مرتين.
+     */
+    fun display(items: List<ClipMeta>): List<ClipMeta> {
+        val recent = recentId(items) ?: return sorted(items)
+        val head = items.first { it.id == recent }
+
+        return listOf(head) + sorted(items.filter { it.id != recent })
+    }
+
+    /** ختم إجراء رتيب: max(now, أكبر ختم حالي + 1) فلا يتعادل إجراءان حتى لو رجعت الساعة. */
+    fun nextActionStamp(maxActionAt: Long, now: Long): Long = maxOf(now, maxActionAt + 1L)
 
     /**
      * مواضع التثبيت بعد رفع المقطع المثبّت [id] إلى أول المثبتة (إعادة ترقيم من 0 مع بقاء ترتيب
@@ -50,28 +90,4 @@ object ClipOrdering {
     /** موضع تثبيت جديد: بعد آخر مثبت. */
     fun nextPinPos(items: List<ClipMeta>): Int =
         (items.filter { it.pinned }.maxOfOrNull { it.pinPos } ?: -1) + 1
-
-    /**
-     * يحرّك مقطعًا مثبتًا خطوة واحدة للأعلى أو الأسفل.
-     * يعيد (المعرّف، الموضع الجديد) لكل المثبتة بعد إعادة ترقيمها من 0،
-     * أو null إن لم يكن المقطع مثبتًا أو كان في الطرف.
-     */
-    fun movePinned(items: List<ClipMeta>, id: Long, up: Boolean): List<Pair<Long, Int>>? {
-        val pinned = sorted(items).filter { it.pinned }.toMutableList()
-        val index = pinned.indexOfFirst { it.id == id }
-
-        if (index < 0) {
-            return null
-        }
-
-        val target = if (up) index - 1 else index + 1
-
-        if (target < 0 || target >= pinned.size) {
-            return null
-        }
-
-        Collections.swap(pinned, index, target)
-
-        return pinned.mapIndexed { i, meta -> meta.id to i }
-    }
 }

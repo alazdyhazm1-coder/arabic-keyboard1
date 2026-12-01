@@ -24,10 +24,24 @@ class SqliteClipStorage(dbFile: File) : ClipStorage {
             database.beginTransaction()
 
             try {
-                database.execSQL(CREATE_TABLE)
-                database.execSQL(CREATE_ORDER_INDEX)
-                database.execSQL(CREATE_HASH_INDEX)
-                database.version = SCHEMA_VERSION
+                database.execSQL(ClipSchema.CREATE_TABLE_CURRENT)
+                database.execSQL(ClipSchema.CREATE_ORDER_INDEX)
+                database.execSQL(ClipSchema.CREATE_HASH_INDEX)
+                database.version = ClipSchema.CURRENT_VERSION
+                database.setTransactionSuccessful()
+            } finally {
+                database.endTransaction()
+            }
+        } else if (database.version == ClipSchema.VERSION_1) {
+            // ترقية R11 → 8.1: معاملة واحدة؛ عند الفشل تبقى قاعدة الإصدار 1 سليمة وتُعاد المحاولة لاحقًا.
+            database.beginTransaction()
+
+            try {
+                for (statement in ClipSchema.UPGRADE_1_TO_2) {
+                    database.execSQL(statement)
+                }
+
+                database.version = ClipSchema.VERSION_2
                 database.setTransactionSuccessful()
             } finally {
                 database.endTransaction()
@@ -47,7 +61,10 @@ class SqliteClipStorage(dbFile: File) : ClipStorage {
         charCount = c.getInt(6),
         byteCount = c.getLong(7),
         preview = c.getString(8),
-        bodyFile = c.getString(9)
+        bodyFile = c.getString(9),
+        lastAction = c.getInt(10),
+        lastActionAt = c.getLong(11),
+        previewTail = if (c.isNull(12)) null else c.getString(12)
     )
 
     override fun count(): Int = DatabaseUtils.queryNumEntries(db, "clips").toInt()
@@ -107,6 +124,9 @@ class SqliteClipStorage(dbFile: File) : ClipStorage {
         values.put("content_hash", row.hash)
         values.put("preview", row.preview)
         values.put("body_file", row.bodyFile)
+        values.put("last_action", ClipAction.NONE)
+        values.put("last_action_at", 0L)
+        values.put("preview_tail", row.previewTail)
 
         return db.insertOrThrow("clips", null, values)
     }
@@ -141,6 +161,7 @@ class SqliteClipStorage(dbFile: File) : ClipStorage {
         values.put("content_hash", update.hash)
         values.put("preview", update.preview)
         values.put("body_file", update.bodyFile)
+        values.put("preview_tail", update.previewTail)
 
         return db.update("clips", values, "id = ?", arrayOf(id.toString())) > 0
     }
@@ -151,6 +172,34 @@ class SqliteClipStorage(dbFile: File) : ClipStorage {
 
     override fun deleteAll() {
         db.delete("clips", null, null)
+    }
+
+    override fun recordAction(id: Long, action: Int, at: Long): Boolean {
+        val values = ContentValues()
+        values.put("last_action", action)
+        values.put("last_action_at", at)
+
+        return db.update("clips", values, "id = ?", arrayOf(id.toString())) > 0
+    }
+
+    override fun maxActionAt(): Long =
+        db.rawQuery("SELECT COALESCE(MAX(last_action_at), 0) FROM clips", null).use { c ->
+            if (c.moveToFirst()) c.getLong(0) else 0L
+        }
+
+    override fun setPreviewTails(tails: List<Pair<Long, String>>) {
+        for ((id, tail) in tails) {
+            val values = ContentValues()
+            values.put("preview_tail", tail)
+            db.update("clips", values, "id = ?", arrayOf(id.toString()))
+        }
+    }
+
+    override fun deleteMany(ids: Collection<Long>) {
+        // يُستدعى داخل inTransaction من المستودع: كلها أو لا شيء.
+        for (id in ids) {
+            db.delete("clips", "id = ?", arrayOf(id.toString()))
+        }
     }
 
     override fun <T> inTransaction(block: () -> T): T {
@@ -167,30 +216,11 @@ class SqliteClipStorage(dbFile: File) : ClipStorage {
     }
 
     companion object {
-        const val SCHEMA_VERSION = 1
+        const val SCHEMA_VERSION = ClipSchema.CURRENT_VERSION
 
         private const val COLUMNS =
             "id, created_at, updated_at, pinned, pin_pos, line_count, " +
-                "char_count, byte_count, preview, body_file"
-
-        private const val CREATE_TABLE =
-            "CREATE TABLE clips (" +
-                "id INTEGER PRIMARY KEY AUTOINCREMENT, " +
-                "created_at INTEGER NOT NULL, " +
-                "updated_at INTEGER NOT NULL, " +
-                "pinned INTEGER NOT NULL DEFAULT 0, " +
-                "pin_pos INTEGER NOT NULL DEFAULT 0, " +
-                "line_count INTEGER NOT NULL, " +
-                "char_count INTEGER NOT NULL, " +
-                "byte_count INTEGER NOT NULL, " +
-                "content_hash TEXT NOT NULL, " +
-                "preview TEXT NOT NULL, " +
-                "body_file TEXT NOT NULL)"
-
-        private const val CREATE_ORDER_INDEX =
-            "CREATE INDEX idx_clips_order ON clips(pinned DESC, pin_pos, updated_at DESC)"
-
-        private const val CREATE_HASH_INDEX =
-            "CREATE INDEX idx_clips_hash ON clips(content_hash)"
+                "char_count, byte_count, preview, body_file, " +
+                "last_action, last_action_at, preview_tail"
     }
 }

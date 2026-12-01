@@ -23,6 +23,19 @@ interface ClipStorage {
     fun updateContent(id: Long, update: ContentUpdate): Boolean
 
     fun deleteAll()
+
+    /** يسجل آخر إجراء وختمه على المقطع؛ false إن لم يوجد. عملية واحدة (8.1). */
+    fun recordAction(id: Long, action: Int, at: Long): Boolean
+
+    /** أكبر last_action_at بين كل المقاطع (0 إن لا شيء). */
+    fun maxActionAt(): Long
+
+    /** يكتب ذيل المعاينة لمقاطع (الملء الخلفي)؛ "" تعني لا ذيل مطلوب أو تعذر الاستخراج. */
+    fun setPreviewTails(tails: List<Pair<Long, String>>)
+
+    /** يحذف الصفوف؛ يُستدعى داخل [inTransaction] ليكون الحذف كله أو لا شيء. */
+    fun deleteMany(ids: Collection<Long>)
+
     fun <T> inTransaction(block: () -> T): T
 }
 

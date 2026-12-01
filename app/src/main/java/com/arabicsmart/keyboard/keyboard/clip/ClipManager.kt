@@ -89,6 +89,36 @@ class ClipManager private constructor(context: Context) {
             } catch (e: Exception) {
                 // لا تسجيل: يُعاد المحاولة عند أول عملية.
             }
+
+            backfillPreviewTails()
+        }
+    }
+
+    /**
+     * ملء ذيل المعاينة للمقاطع القديمة على خيط الحافظة نفسه (دفعات 20 صفًا)، ثم إشعار مجمع واحد
+     * إن عُولج شيء. فشل أي دفعة يوقف المهمة بلا إعادة محاولة محمومة (تُستأنف عند التشغيل التالي).
+     */
+    private fun backfillPreviewTails() {
+        var processed = 0
+
+        try {
+            val repo = repository()
+
+            while (true) {
+                val n = repo.backfillPreviewTails()
+
+                if (n <= 0) {
+                    break
+                }
+
+                processed += n
+            }
+        } catch (e: Exception) {
+            // لا تسجيل.
+        }
+
+        if (processed > 0) {
+            notifyChanged()
         }
     }
 
@@ -105,6 +135,18 @@ class ClipManager private constructor(context: Context) {
             }
 
             main.post { done(result) }
+        }
+    }
+
+    /**
+     * يسجل آخر إجراء ناجح لمقطع في خيط الحافظة، ثم إشعار واحد إن نجح التسجيل.
+     * يُستدعى بعد نجاح العملية الفعلية فقط.
+     */
+    fun recordAction(id: Long, action: Int) {
+        run({ it.recordAction(id, action) }) { ok ->
+            if (ok == true) {
+                notifyChanged()
+            }
         }
     }
 

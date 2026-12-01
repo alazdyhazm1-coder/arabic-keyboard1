@@ -14,12 +14,11 @@ class ClipPolicyTest {
 
     private fun decide(
         enabled: Boolean = true,
-        paused: Boolean = false,
         password: Boolean = false,
         sensitive: Boolean = false,
         own: Boolean = false,
         text: CharSequence? = "hello"
-    ) = ClipPolicy.decide(enabled, paused, password, sensitive, own, text)
+    ) = ClipPolicy.decide(enabled, password, sensitive, own, text)
 
     @Test
     fun ordinaryTextIsAccepted() {
@@ -29,11 +28,6 @@ class ClipPolicyTest {
     @Test
     fun disabledIsTheDefaultReason() {
         assertEquals(Skip.DISABLED, decide(enabled = false))
-    }
-
-    @Test
-    fun pausedIsSkipped() {
-        assertEquals(Skip.PAUSED, decide(paused = true))
     }
 
     @Test
@@ -62,7 +56,7 @@ class ClipPolicyTest {
     fun disabledWinsOverEveryOtherReason() {
         assertEquals(
             Skip.DISABLED,
-            decide(enabled = false, paused = true, password = true, sensitive = true, own = true, text = null)
+            decide(enabled = false, password = true, sensitive = true, own = true, text = null)
         )
     }
 
