@@ -8,7 +8,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
-private class BytesSource(private val data: ByteArray) : ClipByteSource {
+private class TailBytesSource(private val data: ByteArray) : ClipByteSource {
     /** مجموع البايتات المسلَّمة فعليًا عبر read (لا حدّ الموضع). */
     var totalBytesRead = 0L
     var readCalls = 0
@@ -28,7 +28,7 @@ private class BytesSource(private val data: ByteArray) : ClipByteSource {
 
 class ClipPreviewTailTest {
 
-    private fun tail(text: String) = ClipPreview.tailFromSource(BytesSource(text.toByteArray(Charsets.UTF_8)))
+    private fun tail(text: String) = ClipPreview.tailFromSource(TailBytesSource(text.toByteArray(Charsets.UTF_8)))
     private fun clusters(s: String): Int {
         var n = 0
         var i = 0
@@ -65,7 +65,7 @@ class ClipPreviewTailTest {
     @Test
     fun tailReadsOnlyNearTheEndNotWholeBody() {
         val text = "x".repeat(200_000)
-        val src = BytesSource(text.toByteArray())
+        val src = TailBytesSource(text.toByteArray())
 
         assertEquals(64, ClipPreview.tailFromSource(src).length)
         assertTrue(src.readCalls > 0)
@@ -77,7 +77,7 @@ class ClipPreviewTailTest {
     fun windowGrowsBoundedWhenTailNeedsMoreBytes() {
         // 100 ألف مجموعة من 4 بايتات: النافذة الأولى 1KB (256 مجموعة) تكفي 64+8.
         val text = "\uD83D\uDE00".repeat(100_000)
-        val src = BytesSource(text.toByteArray(Charsets.UTF_8))
+        val src = TailBytesSource(text.toByteArray(Charsets.UTF_8))
 
         val t = ClipPreview.tailFromSource(src)
 
@@ -88,7 +88,7 @@ class ClipPreviewTailTest {
     @Test
     fun hugeSingleClusterIsBoundedNeverReadsWholeFile() {
         val text = "a" + "\u0301".repeat(500_000)
-        val src = BytesSource(text.toByteArray(Charsets.UTF_8))
+        val src = TailBytesSource(text.toByteArray(Charsets.UTF_8))
 
         ClipPreview.tailFromSource(src)
 
@@ -124,12 +124,12 @@ class ClipPreviewTailTest {
         val bytes = ByteArray(5000) { 0x61 }
         bytes[bytes.size - 3] = 0xFF.toByte()
 
-        assertEquals("", ClipPreview.tailFromSource(BytesSource(bytes)))
+        assertEquals("", ClipPreview.tailFromSource(TailBytesSource(bytes)))
     }
 
     @Test
     fun emptyFileGivesEmpty() {
-        assertEquals("", ClipPreview.tailFromSource(BytesSource(ByteArray(0))))
+        assertEquals("", ClipPreview.tailFromSource(TailBytesSource(ByteArray(0))))
     }
 
     @Test

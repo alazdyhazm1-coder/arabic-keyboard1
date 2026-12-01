@@ -298,7 +298,7 @@ class CaptureFlowTest {
     fun theGateOrderIsExposedByStep() {
         assertEquals(
             CaptureGate.Step.MARK_SKIPPED,
-            CaptureGate.step(Action.SKIP, false, true)
+            CaptureGate.step(Action.SKIP, false)
         )
     }
 }
