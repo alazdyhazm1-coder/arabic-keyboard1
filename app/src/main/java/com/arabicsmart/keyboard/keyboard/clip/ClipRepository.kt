@@ -88,20 +88,6 @@ class ClipRepository(
      * لا يُقصّ النص ولا يُغيَّر.
      */
     fun updateText(id: Long, text: String): UpdateResult {
-        val result = updateTextCore(id, text)
-
-        // تسجيل «تعديل» بعد نجاح العملية فقط: Updated على المقطع نفسه، وMergedInto على الناجي.
-        // NotFound وRejected وFailed لا تسجل (8.1 §8).
-        when (result) {
-            is UpdateResult.Updated -> recordAction(result.id, ClipAction.EDIT)
-            is UpdateResult.MergedInto -> recordAction(result.existingId, ClipAction.EDIT)
-            else -> Unit
-        }
-
-        return result
-    }
-
-    private fun updateTextCore(id: Long, text: String): UpdateResult {
         val meta = storage.get(id) ?: return UpdateResult.NotFound
         val stats = ClipLimits.statsOf(text)
 
@@ -142,6 +128,7 @@ class ClipRepository(
         }
 
         if (selfSame) {
+            // النص المحفوظ هو نفسه: لا كتابة ولا تسجيل إجراء ولا تغيير updated_at (قرار 8.1).
             return UpdateResult.Updated(id)
         }
 
@@ -193,6 +180,10 @@ class ClipRepository(
 
             quietly { bodies.deleteBody(meta.bodyFile) }
 
+            // تعديل فعلي في المحتوى: يُسجَّل EDIT هنا فقط (8.1 §8). مسار «النص نفسه» أعلاه يعود
+            // قبل الوصول إلى هذه النقطة فلا يكتب شيئًا ولا يسجل إجراءً.
+            recordAction(id, ClipAction.EDIT)
+
             return UpdateResult.Updated(id)
         } catch (e: Exception) {
             temp?.let { quietly { bodies.deleteTemp(it) } }
@@ -234,6 +225,9 @@ class ClipRepository(
         }
 
         quietly { bodies.deleteBody(edited.bodyFile) }
+
+        // EDIT على المقطع الناجي بعد نجاح الدمج فقط (8.1 §8).
+        recordAction(target.id, ClipAction.EDIT)
 
         return UpdateResult.MergedInto(target.id)
     }

@@ -192,6 +192,56 @@ class ClipActionRecordingTest {
     }
 
     @Test
+    fun selfSameSaveRecordsNoEditAndChangesNothing() {
+        val id = saved("same text")
+        val other = saved("other")
+        val rowBefore = storage.get(id)!!
+        val bodiesBefore = LinkedHashMap(bodies.bodies)
+        now = 50_000L
+
+        val r = repo.updateText(id, "same text")
+
+        assertEquals(UpdateResult.Updated(id), r)
+        assertEquals(rowBefore, storage.get(id))
+        assertEquals(ClipAction.NONE, storage.get(id)!!.lastAction)
+        assertEquals(0L, storage.get(id)!!.lastActionAt)
+        assertEquals(rowBefore.updatedAt, storage.get(id)!!.updatedAt)
+        assertEquals(bodiesBefore, bodies.bodies)
+        assertEquals(0L, storage.maxActionAt())
+        assertNull(repo.snapshot().recentId)
+        assertEquals(ClipAction.NONE, storage.get(other)!!.lastAction)
+    }
+
+    @Test
+    fun selfSameSaveKeepsAnExistingActionStampUntouched() {
+        val id = saved("abc")
+        now = 4_000L
+        repo.recordAction(id, ClipAction.COPY)
+        val before = storage.get(id)!!
+        now = 9_000L
+
+        repo.updateText(id, "abc")
+
+        assertEquals(ClipAction.COPY, storage.get(id)!!.lastAction)
+        assertEquals(before.lastActionAt, storage.get(id)!!.lastActionAt)
+        assertEquals(before, storage.get(id))
+    }
+
+    @Test
+    fun realChangeAfterSelfSameStillRecordsEdit() {
+        val id = saved("v1")
+
+        repo.updateText(id, "v1")
+        assertEquals(ClipAction.NONE, storage.get(id)!!.lastAction)
+
+        now = 6_000L
+        repo.updateText(id, "v2")
+
+        assertEquals(ClipAction.EDIT, storage.get(id)!!.lastAction)
+        assertEquals(6_000L, storage.get(id)!!.lastActionAt)
+    }
+
+    @Test
     fun mergedIntoRecordsEditOnSurvivor() {
         val a = saved("same")
         val b = saved("other")
