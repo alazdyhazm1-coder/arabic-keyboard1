@@ -1,0 +1,159 @@
+package com.arabicsmart.keyboard
+
+import java.io.File
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/**
+ * فحوص بنيوية لمصدر ClipboardPanel (8.1 §4): ترتيب الشريط السفلي والصف وصفحة المعلومات.
+ * هي فحوص نصية على الشيفرة كبقية فحوص R11 البنيوية؛ لا تثبت المظهر ولا سلوك Android الفعلي (هاتف).
+ */
+class ClipPanelStructureTest {
+
+    private val root = "src/main/java/com/arabicsmart/keyboard/keyboard/"
+    private val panel get() = File(root + "clip/ClipboardPanel.kt").readText(Charsets.UTF_8)
+    private val service get() = File(root + "ime/ArabicImeService.kt").readText(Charsets.UTF_8)
+
+    private fun section(text: String, from: String, to: String): String {
+        val a = text.indexOf(from)
+        val b = text.indexOf(to, a + from.length)
+        assertTrue("section $from", a >= 0 && b > a)
+        return text.substring(a, b)
+    }
+
+    @Test
+    fun oldTextControlRowAndPermanentStatsAreGone() {
+        val p = panel
+
+        assertFalse(p.contains("buildTopBar"))
+        assertFalse(p.contains("content.addView(buildStatusBlock())"))
+        assertFalse(p.contains("button(\"رجوع\")"))
+        assertFalse(p.contains("button(\"إدارة\")"))
+        assertFalse(p.contains("manageButton.text"))
+    }
+
+    @Test
+    fun bottomBarHasFourIconsInTheSpecifiedOrderWithoutVisibleLabels() {
+        val bar = section(panel, "private fun buildBottomBar()", "private fun barIcon(")
+
+        val order = Regex("R\\.drawable\\.(ic_clip_[a-z]+)").findAll(bar).map { it.groupValues[1] }.toList()
+
+        assertEquals(listOf("ic_clip_back", "ic_clip_new", "ic_clip_manage", "ic_clip_info"), order)
+        assertTrue(bar.contains("for (button in listOf(back, create, manageButton, infoButton))"))
+        assertTrue(bar.contains("dp(BOTTOM_BAR_DP)"))
+        assertTrue(panel.contains("BOTTOM_BAR_DP = 48"))
+
+        val icon = section(panel, "private fun barIcon(", "/** يبدّل بين القائمة")
+
+        assertTrue(icon.contains("b.contentDescription = description"))
+        assertFalse(icon.contains("b.text"))
+        assertTrue(panel.contains("\"رجوع\""))
+        assertTrue(panel.contains("\"مقطع جديد\""))
+        assertTrue(panel.contains("\"إدارة\""))
+        assertTrue(panel.contains("\"معلومات الحافظة\""))
+    }
+
+    @Test
+    fun backKeepsItsCurrentBehaviourAndNewClipGoesThroughTheCallback() {
+        val bar = section(panel, "private fun buildBottomBar()", "private fun barIcon(")
+
+        assertTrue(bar.contains("callbacks.onBack()"))
+        assertTrue(bar.contains("callbacks.onNewClip()"))
+        assertTrue(service.contains("openEditScreen(ClipEditLogic.NEW_CLIP_KEY)"))
+        assertEquals(1, Regex("ClipEditActivity\\.intent\\(").findAll(service).count())
+    }
+
+    @Test
+    fun infoPageReplacesTheListInsideTheSameFrameAndIsReadOnly() {
+        val info = section(panel, "private fun buildInfoPage()", "private fun buildStatusBlock()")
+        val chrome = section(panel, "private fun refreshChrome()", "fun reload()")
+
+        assertTrue(chrome.contains("listView.visibility = if (infoOpen) View.GONE else View.VISIBLE"))
+        assertTrue(chrome.contains("infoPage.visibility = if (infoOpen) View.VISIBLE else View.GONE"))
+        assertTrue(panel.contains("frame.addView(\n            infoPage,"))
+        assertFalse(info.contains("Switch"))
+        assertFalse(info.contains("CheckBox"))
+        assertFalse(info.contains("setOnClickListener"))
+        assertFalse(info.contains("settings.enabled ="))
+        assertTrue(chrome.contains("يمكن تغيير ذلك من إعدادات التطبيق"))
+        assertFalse(panel.contains("startActivity"))
+    }
+
+    @Test
+    fun infoPageIsToggledByTheSameButtonAndBarStaysVisible() {
+        val toggle = section(panel, "private fun toggleInfo()", "private fun buildInfoPage()")
+
+        assertTrue(toggle.contains("infoOpen = !infoOpen"))
+        assertTrue(toggle.contains("refreshChrome()"))
+        // الشريط جزء من content لا من الإطار: لا يُخفى مع صفحة المعلومات.
+        assertTrue(panel.contains("content.addView(buildBottomBar())"))
+    }
+
+    @Test
+    fun rowOrderIsTextThenPinOrActionThenDots() {
+        val row = section(panel, "private fun rowView(", "/** معاينة الصف")
+        val text = row.indexOf("card.addView(column, LinearLayout.LayoutParams(0, fill, 1f))")
+        val lead = row.indexOf("card.addView(leadingIcon(meta)")
+        val more = row.indexOf("card.addView(moreButton(meta)")
+
+        assertTrue(text > 0 && lead > text && more > lead)
+        // لا دبوس قبل النص كما في R11.
+        assertFalse(row.substring(0, text).contains("pinButton(meta)"))
+    }
+
+    @Test
+    fun rowTextComesFromCompactPreviewNotFromTheOldPreviewAlone() {
+        val apply = section(panel, "private fun applyPreview(", "/** الدبوس، أو أيقونة آخر إجراء")
+        val row = section(panel, "private fun rowView(", "/** معاينة الصف")
+
+        assertTrue(apply.contains("CompactPreview.build(meta.preview, meta.previewTail, meta.charCount)"))
+        assertTrue(apply.contains("paint.measureText(candidate) <= available"))
+        assertFalse(apply.contains("textSize ="))
+        assertFalse(row.contains("preview.text = meta.preview"))
+        assertTrue(row.contains("applyPreview(preview, meta)"))
+    }
+
+    @Test
+    fun leadingIconIsDrivenByRecentIdAndPinChangeIsNotAnAction() {
+        val lead = section(panel, "private fun leadingIcon(", "private fun actionIcon(")
+
+        assertTrue(lead.contains("ClipRowIcons.kindFor(meta, recentId)"))
+        assertTrue(panel.contains("recentId = snapshot.recentId"))
+        assertFalse(panel.contains("recordAction(meta.id, ClipAction.PIN"))
+    }
+
+    @Test
+    fun deleteUnpinnedUsesAStandaloneConfirmationWithTheApprovedTextAndAtomicManagerCall() {
+        val confirm = section(panel, "private fun showDeleteUnpinnedConfirm()", "private fun closeConfirm()")
+
+        assertTrue(confirm.contains("تأكيد الحذف"))
+        assertTrue(confirm.contains("سيؤدي الاستمرار إلى حذف جميع المقاطع غير المثبتة من الحافظة. لن تتأثر المقاطع المثبتة."))
+        assertTrue(confirm.contains("button(\"حذف\")"))
+        assertTrue(confirm.contains("button(\"إلغاء\")"))
+        // لا حذف قبل «حذف»: الاستدعاء داخل زر الحذف فقط.
+        assertEquals(1, Regex("manager\\.deleteUnpinned").findAll(panel).count())
+        assertTrue(confirm.indexOf("manager.deleteUnpinned") > confirm.indexOf("button(\"حذف\")"))
+        assertFalse(panel.contains("confirmButton(\n            \"حذف غير المثبتة\""))
+        // «مسح الكل» يبقى منفصلًا بتأكيده الحالي.
+        assertTrue(panel.contains("\"تأكيد مسح الكل (مع المثبتة)\""))
+    }
+
+    @Test
+    fun greenKeyboardClipboardEntryButtonIsUntouched() {
+        val kb = File(root + "KeyboardView.kt").readText(Charsets.UTF_8)
+
+        assertTrue(kb.contains("ToolIds.CLIPBOARD"))
+    }
+
+    @Test
+    fun pausedAndCaptureTogglesAreNotInThePanelAnymore() {
+        val p = panel
+
+        assertFalse(p.contains("pauseButton"))
+        assertFalse(p.contains("captureButton"))
+        assertFalse(p.contains("settings.paused"))
+        assertFalse(p.contains("movePinned"))
+    }
+}

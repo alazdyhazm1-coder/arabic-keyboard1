@@ -268,6 +268,11 @@ class ClipEditActivity : Activity(), EditRequestTarget {
         val store = drafts
         val token = loadGate.next()
 
+        if (ClipEditLogic.isNewClip(id)) {
+            loadNewClip(id, store, token)
+            return
+        }
+
         manager.run<LoadResult>({ repo ->
             val stored = repo.readText(id)
 
@@ -294,6 +299,31 @@ class ClipEditActivity : Activity(), EditRequestTarget {
 
                 LoadResult(stored, choice, draft)
             }
+        }) { result ->
+            if (loadGate.isCurrent(token) && !isFinishing && !isDestroyed) {
+                onLoaded(result)
+            }
+        }
+    }
+
+    /**
+     * جلسة «مقطع جديد»: لا قراءة من القاعدة ولا سجل. الحقل يبدأ فارغًا، وتُستعاد مسودة هذا الهدف
+     * وحدها إن وُجدت (ملفها مستقل عن مسودات المقاطع القائمة).
+     */
+    private fun loadNewClip(id: Long, store: ClipDraftStore, token: Int) {
+        manager.run<LoadResult>({ _ ->
+            val read = store.read(id)
+
+            val draft = when (read) {
+                is ClipDraftStore.ReadResult.Valid -> read.draft
+                else -> null
+            }
+
+            if (read is ClipDraftStore.ReadResult.Invalid) {
+                store.delete(id)
+            }
+
+            LoadResult("", ClipEditLogic.chooseStart("", draft), draft)
         }) { result ->
             if (loadGate.isCurrent(token) && !isFinishing && !isDestroyed) {
                 onLoaded(result)
@@ -459,7 +489,13 @@ class ClipEditActivity : Activity(), EditRequestTarget {
         when (result) {
             is UpdateResult.Updated -> {
                 if (ClipSwitchLogic.afterIndependentSave(result, session.switchRejectedDuringSave) == AfterSave.STAY) {
-                    stayAfterSave()
+                    if (ClipEditLogic.isNewClip(clipId)) {
+                        // صار المقطع موجودًا فعلًا: تتابع الشاشة على معرّفه الحقيقي لا على مفتاح الجديد،
+                        // كي لا ينشئ حفظ لاحق مقطعًا آخر.
+                        switchTo(result.id)
+                    } else {
+                        stayAfterSave()
+                    }
                 } else {
                     finish()
                 }
@@ -604,7 +640,9 @@ class ClipEditActivity : Activity(), EditRequestTarget {
         val token = switcher.seq
 
         // معاينة قصيرة لعنوان B من بياناته الوصفية دون قراءة جسمه ودون إنشاء جلسة له.
-        manager.run<String?>({ repo -> repo.meta(target)?.preview }) { preview ->
+        manager.run<String?>({ repo ->
+            if (ClipEditLogic.isNewClip(target)) ClipEditMessages.NEW_CLIP_LABEL else repo.meta(target)?.preview
+        }) { preview ->
             onPreviewReady(token, target, preview)
         }
     }
@@ -650,7 +688,12 @@ class ClipEditActivity : Activity(), EditRequestTarget {
 
     /** الحوار مرتبط برمزه وهدفه المعروض فيه؛ أي طلب أحدث يغلقه ويُبطل أزراره. */
     private fun showSwitchDialog(token: Int, target: Long, previewB: String) {
-        val previewA = ClipEditMessages.previewOf(original)
+        val previewA = if (ClipEditLogic.isNewClip(clipId)) {
+            ClipEditMessages.NEW_CLIP_LABEL
+        } else {
+            ClipEditMessages.previewOf(original)
+        }
+
         val kind = ClipSwitchLogic.dialogKind(original, editText.text.toString())
         val builder = AlertDialog.Builder(this)
 
@@ -926,5 +969,8 @@ class ClipEditActivity : Activity(), EditRequestTarget {
         /** نية الفتح: معرّف العنصر فقط، ولا نص في أي حقل. */
         fun intent(context: Context, clipId: Long): Intent =
             Intent(context, ClipEditActivity::class.java).putExtra(EXTRA_CLIP_ID, clipId)
+
+        /** نية «مقطع جديد»: الـActivity نفسها بهدف NEW_CLIP؛ لا معرّف مقطع ولا نص. */
+        fun newClipIntent(context: Context): Intent = intent(context, ClipEditLogic.NEW_CLIP_KEY)
     }
 }

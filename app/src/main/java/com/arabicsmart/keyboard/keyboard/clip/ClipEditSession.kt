@@ -98,7 +98,12 @@ class ClipEditSaver(
 
     override fun run(clipId: Long, text: String, done: (UpdateResult?) -> Unit) {
         manager.run<UpdateResult>({ repo ->
-            val result = repo.updateText(clipId, text)
+            val result = if (ClipEditLogic.isNewClip(clipId)) {
+                // مقطع جديد: لا صف سابق؛ الحفظ عبر save() ويسجل EDIT. Duplicate لا ينشئ نسخة.
+                ClipEditLogic.updateResultOf(repo.saveFromEditor(text))
+            } else {
+                repo.updateText(clipId, text)
+            }
 
             if (ClipSwitchLogic.draftObsoleteAfter(result)) {
                 drafts.delete(clipId)

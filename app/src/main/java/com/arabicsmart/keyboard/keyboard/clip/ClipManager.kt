@@ -85,13 +85,57 @@ class ClipManager private constructor(context: Context) {
     fun start() {
         executor.execute {
             try {
-                repository().reconcile()
+                val repo = repository()
+                repo.reconcile()
+                cleanOrphanDrafts(repo.rowIds())
             } catch (e: Exception) {
                 // لا تسجيل: يُعاد المحاولة عند أول عملية.
             }
 
             backfillPreviewTails()
         }
+    }
+
+    /** مخزن المسودات (مجلد drafts) المشترك بين الخدمة وشاشة التعديل. */
+    fun draftStore(): ClipDraftStore = ClipDraftStore(File(ClipPaths.root(appContext), "drafts"))
+
+    /**
+     * حذف المسودات اليتيمة لمقاطع لم يعد لها صف (مهلة سماح لجلسة حية)، دون المساس بمسودة NEW_CLIP.
+     * فشل ملف واحد لا يوقف البقية.
+     */
+    private fun cleanOrphanDrafts(rowIds: Set<Long>) {
+        val dir = File(ClipPaths.root(appContext), "drafts")
+        val listed = dir.listFiles() ?: return
+
+        val files = listed.filter { it.isFile }.map { ClipDraftCleaner.DraftFile(it.name, it.lastModified()) }
+
+        for (name in ClipDraftCleaner.plan(files, rowIds, System.currentTimeMillis())) {
+            try {
+                File(dir, name).delete()
+            } catch (e: Exception) {
+                // يُعاد في المصالحة التالية.
+            }
+        }
+    }
+
+    /** حذف غير المثبتة ذريًا ثم تنظيف أجسامها ومسوداتها؛ المثبتات ومسوداتها لا تُمس. */
+    fun deleteUnpinned(done: (Int?) -> Unit) {
+        run<Int>({ repo -> cleanDrafts(repo.deleteUnpinnedIds()) }, done)
+    }
+
+    /** حذف المحدد ذريًا ثم تنظيف أجسامه ومسوداته. */
+    fun deleteSelected(ids: List<Long>, done: (Int?) -> Unit) {
+        run<Int>({ repo -> cleanDrafts(repo.deleteManyIds(ids)) }, done)
+    }
+
+    private fun cleanDrafts(deleted: List<Long>): Int {
+        val store = draftStore()
+
+        for (id in deleted) {
+            store.delete(id)
+        }
+
+        return deleted.size
     }
 
     /**

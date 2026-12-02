@@ -22,6 +22,7 @@ object ClipEditMessages {
     const val KEEP_EDITING = "متابعة التعديل"
     const val SAVE = "حفظ"
     const val BACK = "→  رجوع"
+    const val NEW_CLIP_LABEL = "مقطع جديد"
     const val CARD_LOADING = "جارٍ التحميل…"
     const val CARD_DELETE_CONFIRM = "اضغط الحذف مرة أخرى للتأكيد."
     const val DRAFT_RESTORED = "استُعيدت مسودة تعديلك غير المحفوظة."
@@ -75,6 +76,23 @@ object ClipEditLogic {
 
     /** معرّف «لا عنصر»: قيمة Intent الافتراضية عند غياب المعرّف. */
     const val NO_ID = -1L
+
+    /**
+     * مفتاح هدف «مقطع جديد» (NEW_CLIP) في جلسة التحرير ومسودتها. ليس معرّف SQLite ولا يُكتب في القاعدة
+     * ولا يُحجز AUTOINCREMENT به: يميّز الجلسة ومسودتها المستقلة (ملف خاص بها لا يختلط بمسودة مقطع
+     * قائم)، والحفظ يمر دومًا عبر ClipRepository.saveFromEditor فيُنشأ المعرّف الحقيقي عند نجاح الإدراج.
+     */
+    const val NEW_CLIP_KEY = Long.MIN_VALUE
+
+    fun isNewClip(key: Long): Boolean = key == NEW_CLIP_KEY
+
+    /** نتيجة حفظ مقطع جديد بصيغة نتائج الجلسة: Duplicate لا ينشئ نسخة ويُعامل كالدمج في الموجود. */
+    fun updateResultOf(saved: SaveResult): UpdateResult = when (saved) {
+        is SaveResult.Saved -> UpdateResult.Updated(saved.id)
+        is SaveResult.Duplicate -> UpdateResult.MergedInto(saved.id)
+        is SaveResult.Rejected -> UpdateResult.Rejected(saved.violation)
+        is SaveResult.Failed -> UpdateResult.Failed
+    }
 
     enum class Validation { OK, BLANK }
 

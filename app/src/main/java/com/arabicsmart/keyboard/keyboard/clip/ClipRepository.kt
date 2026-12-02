@@ -367,18 +367,39 @@ class ClipRepository(
     }
 
     fun deleteMany(ids: Collection<Long>) {
-        for (id in ids) {
-            delete(id)
+        deleteManyIds(ids)
+    }
+
+    /**
+     * يحذف المقاطع في معاملة SQLite واحدة (كلها أو لا شيء)، وبعد نجاحها فقط تُحذف ملفات الأجسام.
+     * فشل المعاملة يرمي ولا يحذف أي صف ولا أي ملف. فشل حذف ملف بعد نجاحها لا يعيد الصفوف؛
+     * تتولى reconcile() الملفات اليتيمة. يعيد المعرّفات المحذوفة فعلًا (لتنظيف مسوداتها).
+     */
+    fun deleteManyIds(ids: Collection<Long>): List<Long> {
+        val metas = ids.distinct().mapNotNull { storage.get(it) }
+
+        if (metas.isEmpty()) {
+            return emptyList()
         }
+
+        storage.inTransaction { storage.deleteMany(metas.map { it.id }) }
+
+        for (meta in metas) {
+            quietly { bodies.deleteBody(meta.bodyFile) }
+        }
+
+        return metas.map { it.id }
     }
 
     /** حذف كل غير المثبتة؛ يعيد عددها. المثبتة لا تُمسّ. */
-    fun deleteUnpinned(): Int {
-        val victims = storage.all().filter { !it.pinned }.map { it.id }
-        deleteMany(victims)
+    fun deleteUnpinned(): Int = deleteUnpinnedIds().size
 
-        return victims.size
-    }
+    /** كما [deleteUnpinned] لكن يعيد المعرّفات المحذوفة. المثبتات ومسوداتها لا تدخل القائمة أبدًا. */
+    fun deleteUnpinnedIds(): List<Long> =
+        deleteManyIds(storage.all().filter { !it.pinned }.map { it.id })
+
+    /** معرّفات صفوف الحافظة الحالية (لتخطيط تنظيف المسودات اليتيمة). */
+    fun rowIds(): Set<Long> = storage.all().map { it.id }.toSet()
 
     fun clearAll() {
         storage.deleteAll()

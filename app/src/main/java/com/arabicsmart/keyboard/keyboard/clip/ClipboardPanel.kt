@@ -40,6 +40,9 @@ class ClipboardPanel(
 
     interface Callbacks {
         fun onBack()
+
+        /** إنشاء مقطع جديد (قلم+): يفتح ClipEditActivity الحالية بوضع NEW_CLIP. */
+        fun onNewClip()
         fun onPaste(id: Long)
         fun onView(id: Long)
 
@@ -90,7 +93,13 @@ class ClipboardPanel(
         }
     }
 
-    private lateinit var manageButton: TextView
+    private lateinit var manageButton: ImageView
+    private lateinit var infoButton: ImageView
+    private lateinit var infoPage: ScrollView
+    private lateinit var captureStateText: TextView
+    private var infoOpen = false
+    private var recentId: Long? = null
+    private var confirmLayer: FrameLayout? = null
     private lateinit var countText: TextView
     private lateinit var quotaText: TextView
     private lateinit var quotaFill: View
@@ -198,10 +207,6 @@ class ClipboardPanel(
         content.setBackgroundColor(color(ThemeSlot.KEYBOARD_BG))
         content.setPadding(dp(4), dp(2), dp(4), dp(2))
 
-        content.addView(buildTopBar())
-
-        content.addView(buildStatusBlock())
-
         val frame = FrameLayout(context)
 
         listView = ListView(context)
@@ -240,10 +245,23 @@ class ClipboardPanel(
             )
         )
 
+        // صفحة المعلومات تستبدل القائمة مؤقتًا داخل الإطار نفسه (لا Activity ولا إعادة بناء للقائمة).
+        infoPage = buildInfoPage()
+        infoPage.visibility = View.GONE
+        frame.addView(
+            infoPage,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        )
+
         content.addView(frame, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
 
         manageBar = buildManageBar()
         content.addView(manageBar)
+
+        content.addView(buildBottomBar())
 
         view.addView(
             content,
@@ -266,18 +284,25 @@ class ClipboardPanel(
         refreshChrome()
     }
 
-    private fun buildTopBar(): LinearLayout {
+    /**
+     * الشريط السفلي الثابت (8.1 §4.2): أربع أيقونات متساوية بلا عناوين مرئية، من اليمين إلى اليسار:
+     * رجوع، مقطع جديد، إدارة، معلومات. الشريط ظاهر في القائمة وفي صفحة المعلومات.
+     */
+    private fun buildBottomBar(): LinearLayout {
         val bar = LinearLayout(context)
         bar.orientation = LinearLayout.HORIZONTAL
+        bar.layoutDirection = View.LAYOUT_DIRECTION_RTL
         bar.gravity = Gravity.CENTER_VERTICAL
 
-        val back = button("رجوع") { callbacks.onBack() }
+        val back = barIcon(R.drawable.ic_clip_back, "رجوع") { callbacks.onBack() }
 
-        val title = text(14f, ThemeSlot.KEY_TEXT)
-        title.text = "الحافظة"
-        title.gravity = Gravity.CENTER
+        val create = barIcon(R.drawable.ic_clip_new, "مقطع جديد") {
+            closeBar()
+            closeCard()
+            callbacks.onNewClip()
+        }
 
-        manageButton = button("إدارة") {
+        manageButton = barIcon(R.drawable.ic_clip_manage, "إدارة") {
             closeBar()
             manageMode = !manageMode
             selected.clear()
@@ -287,11 +312,66 @@ class ClipboardPanel(
             adapter.notifyDataSetChanged()
         }
 
-        bar.addView(back, weighted(back))
-        bar.addView(title, weighted(title, 1.2f))
-        bar.addView(manageButton, weighted(manageButton))
+        infoButton = barIcon(R.drawable.ic_clip_info, "معلومات الحافظة") { toggleInfo() }
+
+        for (button in listOf(back, create, manageButton, infoButton)) {
+            bar.addView(button, LinearLayout.LayoutParams(0, dp(BOTTOM_BAR_DP), 1f))
+        }
 
         return bar
+    }
+
+    private fun barIcon(icon: Int, description: String, onClick: () -> Unit): ImageView {
+        val b = ImageView(context)
+
+        b.setImageResource(icon)
+        b.setColorFilter(theme.toolStyle(ToolIds.CLIPBOARD).icon)
+        b.contentDescription = description
+        b.scaleType = ImageView.ScaleType.CENTER_INSIDE
+        b.setPadding(dp(12), dp(10), dp(12), dp(10))
+        b.isClickable = true
+        b.setOnClickListener { onClick() }
+
+        return b
+    }
+
+    /** يبدّل بين القائمة وصفحة المعلومات؛ القائمة نفسها تبقى كما هي فتعود بحالة تمريرها. */
+    private fun toggleInfo() {
+        closeBar()
+        closeCard()
+        closeConfirm()
+
+        infoOpen = !infoOpen
+        refreshChrome()
+    }
+
+    private fun buildInfoPage(): ScrollView {
+        val column = LinearLayout(context)
+        column.orientation = LinearLayout.VERTICAL
+        column.layoutDirection = View.LAYOUT_DIRECTION_RTL
+        column.setPadding(dp(8), dp(8), dp(8), dp(8))
+
+        val title = text(14f, ThemeSlot.KEY_TEXT)
+        title.text = "معلومات الحافظة"
+        column.addView(title)
+
+        column.addView(buildStatusBlock())
+
+        // قراءة فقط: التفعيل والإيقاف من إعدادات التطبيق لا من هنا.
+        captureStateText = text(12f, ThemeSlot.STATUS_TEXT)
+        captureStateText.setPadding(dp(4), dp(8), dp(4), dp(2))
+        column.addView(captureStateText)
+
+        val scroll = ScrollView(context)
+        scroll.addView(
+            column,
+            ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        )
+
+        return scroll
     }
 
     private fun buildStatusBlock(): LinearLayout {
@@ -353,17 +433,10 @@ class ClipboardPanel(
         ) {
             val ids = selected.toList()
             selected.clear()
-            manager.run({ it.deleteMany(ids) }) { reload() }
+            manager.deleteSelected(ids) { reload() }
         }
 
-        val deleteUnpinned = confirmButton(
-            "حذف غير المثبتة",
-            { "تأكيد حذف غير المثبتة" },
-            { true }
-        ) {
-            selected.clear()
-            manager.run({ it.deleteUnpinned() }) { reload() }
-        }
+        val deleteUnpinned = button("حذف غير المثبتة") { showDeleteUnpinnedConfirm() }
 
         val clearAll = confirmButton(
             "مسح الكل",
@@ -390,13 +463,25 @@ class ClipboardPanel(
     private fun refreshChrome() {
         val settings = manager.settings
 
-        manageButton.text = if (manageMode) "إنهاء الإدارة" else "إدارة"
-        manageBar.visibility = if (manageMode) View.VISIBLE else View.GONE
+        manageButton.background = if (manageMode) rounded(color(ThemeSlot.LETTER_KEY_BG), 12) else null
+        manageButton.contentDescription = if (manageMode) "إنهاء الإدارة" else "إدارة"
+        infoButton.background = if (infoOpen) rounded(color(ThemeSlot.LETTER_KEY_BG), 12) else null
+        infoButton.contentDescription = if (infoOpen) "العودة إلى القائمة" else "معلومات الحافظة"
+
+        manageBar.visibility = if (manageMode && !infoOpen) View.VISIBLE else View.GONE
+        listView.visibility = if (infoOpen) View.GONE else View.VISIBLE
+        infoPage.visibility = if (infoOpen) View.VISIBLE else View.GONE
+
+        captureStateText.text = if (settings.enabled) {
+            "التقاط الحافظة: مفعّل. يمكن تغيير ذلك من إعدادات التطبيق."
+        } else {
+            "التقاط الحافظة: معطّل. يمكن تغيير ذلك من إعدادات التطبيق."
+        }
 
         emptyText.text =
             if (settings.enabled) ClipMessages.EMPTY_LIST else ClipMessages.EMPTY_LIST_DISABLED
 
-        emptyText.visibility = if (items.isEmpty()) View.VISIBLE else View.GONE
+        emptyText.visibility = if (items.isEmpty() && !infoOpen) View.VISIBLE else View.GONE
     }
 
     fun reload() {
@@ -424,6 +509,7 @@ class ClipboardPanel(
     }
 
     private fun applySnapshot(snapshot: ClipSnapshot) {
+        recentId = snapshot.recentId
         countText.text = ClipMessages.countLine(snapshot.items.size, snapshot.pinnedCount)
         quotaText.text = ClipMessages.quotaLine(snapshot.usedBytes)
         extraText.text = ClipMessages.extraLine(snapshot.extraBytes)
@@ -466,13 +552,16 @@ class ClipboardPanel(
 
         parts.add(meta.lineCount.toString() + " سطر")
         parts.add(ClipMessages.sizeText(meta.byteCount))
-        parts.add(
-            DateUtils.getRelativeTimeSpanString(
-                meta.updatedAt,
-                System.currentTimeMillis(),
-                DateUtils.MINUTE_IN_MILLIS
-            ).toString()
-        )
+        // آخر إجراء ووقته (إن وُجد) منفصلان عن تاريخ تحديث المحتوى.
+        val action = ClipRowIcons.actionLabel(meta.lastAction)
+        val whenMillis = if (action != null && meta.lastActionAt > 0L) meta.lastActionAt else meta.updatedAt
+        val whenText = DateUtils.getRelativeTimeSpanString(
+            whenMillis,
+            System.currentTimeMillis(),
+            DateUtils.MINUTE_IN_MILLIS
+        ).toString()
+
+        parts.add(if (action != null && meta.lastActionAt > 0L) action + " " + whenText else whenText)
 
         return parts.joinToString(" · ")
     }
@@ -500,8 +589,6 @@ class ClipboardPanel(
             check.isFocusable = false
             check.setPadding(dp(8), 0, dp(8), 0)
             card.addView(check, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, fill))
-        } else {
-            card.addView(pinButton(meta), LinearLayout.LayoutParams(dp(PIN_WIDTH_DP), fill))
         }
 
         val column = LinearLayout(context)
@@ -509,16 +596,19 @@ class ClipboardPanel(
         column.setPadding(dp(8), dp(6), dp(8), dp(6))
 
         val preview = text(14f, ThemeSlot.KEY_TEXT)
-        preview.text = meta.preview
-        preview.maxLines = 2
-        preview.ellipsize = TextUtils.TruncateAt.END
+        applyPreview(preview, meta)
 
         val metaText = text(11f, ThemeSlot.STATUS_TEXT)
         metaText.text = metaLine(meta)
         metaText.isSingleLine = true
 
+        column.gravity = Gravity.CENTER_VERTICAL
         column.addView(preview)
-        column.addView(metaText)
+
+        // سطر البيانات الإضافي لوضع الإدارة فقط؛ الوضع العادي صف مختصر بسطر واحد.
+        if (manageMode) {
+            column.addView(metaText)
+        }
 
         // منطقة النص وحدها: لصق بالضغط العادي، وبطاقة العنصر بالضغط المطوّل.
         column.isClickable = true
@@ -548,12 +638,63 @@ class ClipboardPanel(
         card.addView(column, LinearLayout.LayoutParams(0, fill, 1f))
 
         if (!manageMode) {
+            // RTL: النص ← أيقونة التثبيت/آخر إجراء ← النقاط الثلاث، متجاورة بلا فراغات لمس.
+            card.addView(leadingIcon(meta), LinearLayout.LayoutParams(dp(PIN_WIDTH_DP), fill))
             card.addView(moreButton(meta), LinearLayout.LayoutParams(dp(MORE_WIDTH_DP), fill))
         }
+
+        card.minimumHeight = dp(ROW_MIN_DP)
 
         wrapper.addView(card)
 
         return wrapper
+    }
+
+    /** معاينة الصف 27+3+27 بقياس العرض الفعلي دون تصغير الخط (8.1 §5). */
+    private fun applyPreview(target: TextView, meta: ClipMeta) {
+        val rowWidth = if (listView.width > 0) listView.width else context.resources.displayMetrics.widthPixels
+        val reserved = if (manageMode) dp(48) else dp(PIN_WIDTH_DP + MORE_WIDTH_DP)
+        val available = (rowWidth - reserved - dp(24)).coerceAtLeast(dp(60)).toFloat()
+        val paint = target.paint
+
+        val result = CompactPreview.build(meta.preview, meta.previewTail, meta.charCount) { candidate ->
+            paint.measureText(candidate) <= available
+        }
+
+        target.text = result.text
+        target.isSingleLine = true
+        target.maxLines = 1
+        target.ellipsize =
+            if (result.mode == CompactPreview.Mode.FALLBACK) TextUtils.TruncateAt.END else null
+    }
+
+    /** الدبوس، أو أيقونة آخر إجراء بدله في سطر الحداثة (لا تظهران معًا). */
+    private fun leadingIcon(meta: ClipMeta): ImageView =
+        when (val kind = ClipRowIcons.kindFor(meta, recentId)) {
+            ClipRowIcons.Kind.PIN_ON, ClipRowIcons.Kind.PIN_OFF -> pinButton(meta)
+            else -> actionIcon(kind, meta)
+        }
+
+    private fun actionIcon(kind: ClipRowIcons.Kind, meta: ClipMeta): ImageView {
+        val b = ImageView(context)
+
+        b.setImageResource(
+            when (kind) {
+                ClipRowIcons.Kind.COPY -> R.drawable.ic_clip_copy
+                ClipRowIcons.Kind.PASTE -> R.drawable.ic_clip_paste
+                ClipRowIcons.Kind.EDIT -> R.drawable.ic_clip_edit
+                else -> R.drawable.ic_clip_share
+            }
+        )
+        b.scaleType = ImageView.ScaleType.CENTER_INSIDE
+        b.setPadding(dp(10), dp(8), dp(10), dp(8))
+        b.setColorFilter(color(ThemeSlot.POPUP_HIGHLIGHT))
+        b.contentDescription = "آخر إجراء: " + (ClipRowIcons.actionLabel(meta.lastAction) ?: "")
+
+        // عرض فقط: يستهلك اللمس فلا يصل إلى الصف، ولا يغيّر التثبيت (يُغيَّر من البطاقة المنبثقة).
+        b.isClickable = true
+
+        return b
     }
 
     /** أيقونة تثبيت مستقلة بجوار المقطع: ممتلئة بلون الإبراز عند التثبيت، وباهتة عند عدمه. */
@@ -796,6 +937,75 @@ class ClipboardPanel(
         return b
     }
 
+    /** حوار تأكيد مستقل (8.1 §10): لا يبدأ أي حذف قبل «حذف»، و«إلغاء» أو اللمس خارجه يغلقه فقط. */
+    private fun showDeleteUnpinnedConfirm() {
+        closeBar()
+        closeConfirm()
+
+        val layer = FrameLayout(context)
+        layer.setBackgroundColor(SCRIM_COLOR)
+        layer.isClickable = true
+        layer.setOnClickListener { closeConfirm() }
+
+        val box = LinearLayout(context)
+        box.orientation = LinearLayout.VERTICAL
+        box.layoutDirection = View.LAYOUT_DIRECTION_RTL
+        box.background = rounded(color(ThemeSlot.KEYBOARD_BG), 10)
+        box.setPadding(dp(14), dp(12), dp(14), dp(10))
+        box.isClickable = true
+
+        val title = text(15f, ThemeSlot.KEY_TEXT)
+        title.text = "تأكيد الحذف"
+
+        val message = text(13f, ThemeSlot.KEY_TEXT)
+        message.text = "سيؤدي الاستمرار إلى حذف جميع المقاطع غير المثبتة من الحافظة. لن تتأثر المقاطع المثبتة."
+        message.setPadding(0, dp(8), 0, dp(10))
+
+        val buttons = LinearLayout(context)
+        buttons.orientation = LinearLayout.HORIZONTAL
+
+        val delete = button("حذف") {
+            closeConfirm()
+            selected.clear()
+            manager.deleteUnpinned { reload() }
+        }
+
+        delete.background = rounded(DANGER_COLOR)
+
+        val cancel = button("إلغاء") { closeConfirm() }
+
+        buttons.addView(delete, weighted(delete))
+        buttons.addView(cancel, weighted(cancel))
+
+        box.addView(title)
+        box.addView(message)
+        box.addView(buttons)
+
+        layer.addView(
+            box,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.CENTER
+            ).also { it.setMargins(dp(16), 0, dp(16), 0) }
+        )
+
+        view.addView(
+            layer,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        )
+
+        confirmLayer = layer
+    }
+
+    private fun closeConfirm() {
+        confirmLayer?.let { view.removeView(it) }
+        confirmLayer = null
+    }
+
     private fun openCard(id: Long) {
         closeCard()
 
@@ -1009,6 +1219,8 @@ class ClipboardPanel(
         private const val BAR_GRAY = 0xE6424242.toInt()
         private const val BAR_BUTTON_DP = 44
         private const val PIN_WIDTH_DP = 44
+        private const val BOTTOM_BAR_DP = 48
+        private const val ROW_MIN_DP = 44
         private const val MORE_WIDTH_DP = 48
         private const val UNPINNED_ALPHA = 0.45f
 

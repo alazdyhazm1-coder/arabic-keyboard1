@@ -16,7 +16,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
-private class ActStorage : ClipStorage {
+internal class ActStorage : ClipStorage {
     val rows = ArrayList<ClipMeta>()
     val hashes = HashMap<Long, String>()
     var nextId = 1L
@@ -87,14 +87,33 @@ private class ActStorage : ClipStorage {
         for ((id, t) in tails) replace(id) { it.copy(previewTail = t) }
     }
 
+    var failDeleteMany = false
+
     override fun deleteMany(ids: Collection<Long>) {
-        for (id in ids) delete(id)
+        for (id in ids) {
+            delete(id)
+
+            if (failDeleteMany && rows.size < 99 && id == ids.last()) throw IllegalStateException("injected")
+        }
     }
 
-    override fun <T> inTransaction(block: () -> T): T = block()
+    override fun <T> inTransaction(block: () -> T): T {
+        val rowsBefore = ArrayList(rows)
+        val hashesBefore = HashMap(hashes)
+
+        try {
+            return block()
+        } catch (e: RuntimeException) {
+            rows.clear()
+            rows.addAll(rowsBefore)
+            hashes.clear()
+            hashes.putAll(hashesBefore)
+            throw e
+        }
+    }
 }
 
-private class ActBodies : ClipBodies {
+internal class ActBodies : ClipBodies {
     val bodies = LinkedHashMap<String, String>()
     val temps = LinkedHashMap<String, String>()
     var counter = 0
@@ -110,7 +129,12 @@ private class ActBodies : ClipBodies {
         bodies[finalName] = temps.remove(tempName)!!
     }
 
+    val deletedBodies = ArrayList<String>()
+    var failBodyDelete = false
+
     override fun deleteBody(name: String) {
+        if (failBodyDelete) throw java.io.IOException("injected")
+        deletedBodies.add(name)
         bodies.remove(name)
     }
 

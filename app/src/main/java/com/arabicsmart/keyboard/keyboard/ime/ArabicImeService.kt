@@ -27,6 +27,7 @@ import com.arabicsmart.keyboard.keyboard.SymbolsLayout
 import com.arabicsmart.keyboard.keyboard.ToolbarState
 import com.arabicsmart.keyboard.clip.ClipCapture
 import com.arabicsmart.keyboard.clip.ClipEditHost
+import com.arabicsmart.keyboard.clip.ClipEditLogic
 import com.arabicsmart.keyboard.clip.ClipManager
 import com.arabicsmart.keyboard.clip.ClipMessages
 import com.arabicsmart.keyboard.clip.ClipAction
@@ -768,6 +769,11 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
 
                 override fun onEdit(id: Long) {
                     openEditScreen(id)
+                }
+
+                override fun onNewClip() {
+                    // الـActivity نفسها بهدف NEW_CLIP: شاشة حية تتلقى الطلب عبر آلية الانتقال القائمة.
+                    openEditScreen(ClipEditLogic.NEW_CLIP_KEY)
                 }
 
                 override fun onShare(id: Long) {
