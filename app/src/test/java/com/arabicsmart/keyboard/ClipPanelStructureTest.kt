@@ -107,7 +107,7 @@ class ClipPanelStructureTest {
 
     @Test
     fun rowTextComesFromCompactPreviewNotFromTheOldPreviewAlone() {
-        val apply = section(panel, "private fun applyPreview(", "/** الدبوس، أو أيقونة آخر إجراء")
+        val apply = section(panel, "private fun applyPreview(", "private fun actionSlot(")
         val row = section(panel, "private fun rowView(", "/** معاينة الصف")
 
         assertTrue(apply.contains("CompactPreview.build(meta.preview, meta.previewTail, meta.charCount)"))
