@@ -125,8 +125,10 @@ class ClipEditConfigTest {
         assertTrue(a.contains("InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS"))
         assertTrue(a.contains("EditorInfo.IME_FLAG_NO_EXTRACT_UI"))
         assertTrue(a.contains("editText.gravity = Gravity.TOP"))
-        assertTrue(a.contains("View.TEXT_DIRECTION_FIRST_STRONG"))
-        assertTrue(a.contains("View.TEXT_ALIGNMENT_VIEW_START"))
+        // محدَّث بقرار 8.1-د (إصلاح اتجاه النص العربي والمختلط): كان FIRST_STRONG وVIEW_START.
+        // انظر ClipEditBidiConfigTest.
+        assertTrue(a.contains("View.TEXT_DIRECTION_ANY_RTL"))
+        assertTrue(a.contains("View.TEXT_ALIGNMENT_GRAVITY"))
         // يملأ المساحة بين الشريط العلوي وزر الحفظ: ارتفاع 0 ووزن 1.
         assertTrue(a.contains("LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)"))
     }

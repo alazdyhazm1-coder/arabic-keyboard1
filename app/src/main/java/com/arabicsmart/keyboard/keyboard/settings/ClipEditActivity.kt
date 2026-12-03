@@ -192,9 +192,15 @@ class ClipEditActivity : Activity(), EditRequestTarget {
             InputType.TYPE_TEXT_FLAG_MULTI_LINE or
             InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
         editText.imeOptions = EditorInfo.IME_FLAG_NO_EXTRACT_UI
-        editText.gravity = Gravity.TOP
-        editText.textDirection = View.TEXT_DIRECTION_FIRST_STRONG
-        editText.textAlignment = View.TEXT_ALIGNMENT_VIEW_START
+        // اتجاه ومحاذاة بحسب الفقرة لا بحسب الشاشة (8.1-د):
+        // - ANY_RTL: الفقرة RTL إن احتوت أي محرف عربي/عبري قوي، فلا تصير فقرة عربية تبدأ بكلمة أو اسم ملف
+        //   إنجليزي فقرة LTR (كان FIRST_STRONG يحسمها بأول حرف قوي فقط). الأرقام والرموز والأقواس وMarkdown
+        //   الخام محايدة فلا تغيّر الاتجاه، ويُحتفظ بترتيبها وفق خوارزمية BiDi دون المساس بسلسلة النص.
+        // - GRAVITY مع START: محاذاة «بداية الفقرة»؛ الفقرة العربية يمينًا دائمًا والإنجليزية الخالصة يسارًا،
+        //   مستقلة عن لغة الجهاز (VIEW_START كان يحاذي كل الفقرات إلى جهة واحدة بحسب اتجاه الشاشة).
+        editText.gravity = Gravity.TOP or Gravity.START
+        editText.textDirection = View.TEXT_DIRECTION_ANY_RTL
+        editText.textAlignment = View.TEXT_ALIGNMENT_GRAVITY
         editText.isSaveEnabled = false
         editText.isEnabled = false
 
