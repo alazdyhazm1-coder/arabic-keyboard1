@@ -34,6 +34,9 @@ import com.arabicsmart.keyboard.clip.ClipSwitchController
 import com.arabicsmart.keyboard.clip.ClipSwitchLogic
 import com.arabicsmart.keyboard.clip.DialogKind
 import com.arabicsmart.keyboard.clip.DraftAction
+import com.arabicsmart.keyboard.clip.EditFocusLogic
+import com.arabicsmart.keyboard.clip.FocusRestoreGate
+import com.arabicsmart.keyboard.clip.ImeVisibilityTracker
 import com.arabicsmart.keyboard.clip.ClipEditHost
 import com.arabicsmart.keyboard.clip.EditRequestTarget
 import com.arabicsmart.keyboard.clip.PendingSwitch
@@ -73,6 +76,10 @@ class ClipEditActivity : Activity(), EditRequestTarget {
 
     // بوابة صلاحية التحميل: نتيجة تحميل عنصر سابق لا تُطبَّق بعد الانتقال إلى عنصر آخر.
     private val loadGate = RequestGate()
+
+    // استعادة تركيز الحقل ولوحة المفاتيح بعد التدوير (تُسلَّح فقط من حالة محفوظة كان فيها الحقل مركّزًا).
+    private val focusGate = FocusRestoreGate()
+    private val imeTracker = ImeVisibilityTracker()
 
     // حالة الانتقال بين العناصر (نقية وقابلة للاختبار) وحوارها الظاهر.
     private val switcher = ClipSwitchController()
@@ -204,6 +211,13 @@ class ClipEditActivity : Activity(), EditRequestTarget {
         editText.isSaveEnabled = false
         editText.isEnabled = false
 
+        // الطلب المعلّق ينتظر وجود التخطيط؛ يُنفَّذ في الإطار التالي لا أثناء مرحلة التخطيط نفسها.
+        editText.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+            if (focusGate.isPending) {
+                editText.post { tryRestoreFocus() }
+            }
+        }
+
         // أول لمسة فقط تنقل المؤشر إلى نهاية النص (حتى فوق مساحة فارغة داخل الحقل)،
         // وبعدها تعمل اللمسات بطريقة التحرير الطبيعية.
         editText.setOnTouchListener { v, event ->
@@ -259,11 +273,23 @@ class ClipEditActivity : Activity(), EditRequestTarget {
         root.setOnApplyWindowInsetsListener { v, insets ->
             val (top, bottom) = verticalInsets(insets)
 
+            imeTracker.onInsets(isImeVisible(insets))
+
             v.setPadding(padding, padding + top, padding, padding + bottom)
             insets
         }
 
         setContentView(root)
+    }
+
+    /** هل لوحة المفاتيح ظاهرة بحسب إطارات النافذة؟ (API 30+ مباشرة، وقبله بمقارنة الإطار السفلي بالثابت). */
+    @Suppress("DEPRECATION")
+    private fun isImeVisible(insets: WindowInsets): Boolean {
+        if (Build.VERSION.SDK_INT >= 30) {
+            return insets.isVisible(WindowInsets.Type.ime())
+        }
+
+        return EditFocusLogic.legacyImeVisible(insets.systemWindowInsetBottom, insets.stableInsetBottom)
     }
 
     /** (أعلى، أسفل) = أشرطة النظام، وأسفلها يشمل لوحة المفاتيح عند ظهورها. */
@@ -399,6 +425,9 @@ class ClipEditActivity : Activity(), EditRequestTarget {
         )
 
         editText.setSelection(start, end)
+
+        // يُسلَّح قبل التفعيل: التركيز لا يُطلب على حقل معطّل، فيُنفَّذ حين تصير الواجهة جاهزة.
+        focusGate.arm(snapshot.hadFocus, snapshot.imeShown, start, end)
         markLoaded()
     }
 
@@ -410,6 +439,45 @@ class ClipEditActivity : Activity(), EditRequestTarget {
     private fun setEditable(enabled: Boolean) {
         editText.isEnabled = enabled
         saveButton.isEnabled = enabled && !session.saving
+
+        if (enabled && focusGate.isPending) {
+            editText.post { tryRestoreFocus() }
+        }
+    }
+
+    /**
+     * ينفّذ طلب استعادة التركيز المعلّق إن صارت الواجهة جاهزة (نافذة مركّزة + تخطيط + حقل مفعّل)،
+     * وإلا يبقى الطلب معلّقًا حتى المحاولة التالية (تخطيط، تفعيل الحقل، أو عودة تركيز النافذة).
+     */
+    private fun tryRestoreFocus() {
+        if (isFinishing || isDestroyed) {
+            return
+        }
+
+        val ready = EditFocusLogic.ready(
+            loaded = loaded,
+            enabled = editText.isEnabled,
+            attached = editText.isAttachedToWindow,
+            windowFocused = hasWindowFocus(),
+            hasLayout = editText.layout != null
+        )
+
+        val request = focusGate.takeIfReady(ready) ?: return
+
+        EditFocusRestorer.apply(editText, request)
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+
+        // فقد تركيز النافذة (تدوير/حوار/إيقاف) يخفي اللوحة بفعل النظام: لا يُحسب اختيارًا للمستخدم.
+        if (hasFocus) {
+            imeTracker.unfreeze()
+            window.decorView.requestApplyInsets()
+            tryRestoreFocus()
+        } else {
+            imeTracker.freeze()
+        }
     }
 
     private fun snapshot(): EditSnapshot? {
@@ -417,13 +485,17 @@ class ClipEditActivity : Activity(), EditRequestTarget {
             return null
         }
 
+        val focus = focusGate.effective(editText.hasFocus(), imeTracker.visible)
+
         return EditSnapshot(
             clipId,
             original,
             editText.text.toString(),
             editText.selectionStart,
             editText.selectionEnd,
-            firstTapDone
+            firstTapDone,
+            focus.hadFocus,
+            focus.imeShown
         )
     }
 
@@ -630,6 +702,7 @@ class ClipEditActivity : Activity(), EditRequestTarget {
 
     override fun onPause() {
         resumed = false
+        imeTracker.freeze()
 
         super.onPause()
     }

@@ -7,7 +7,11 @@ class EditSnapshot(
     val current: String,
     val selStart: Int,
     val selEnd: Int,
-    val firstTapDone: Boolean
+    val firstTapDone: Boolean,
+    /** هل كان الحقل مركّزًا لحظة الحفظ؟ (استعادة بعد تدوير فقط؛ المسودات على القرص لا تحمله). */
+    val hadFocus: Boolean = false,
+    /** هل كانت لوحة المفاتيح ظاهرة لحظة الحفظ؟ */
+    val imeShown: Boolean = false
 )
 
 /** رسائل شاشة التعديل وبطاقة العنصر (نقية). */
@@ -152,6 +156,8 @@ object EditStateCodec {
     const val KEY_SEL_START = "clip_edit_sel_start"
     const val KEY_SEL_END = "clip_edit_sel_end"
     const val KEY_FIRST_TAP = "clip_edit_first_tap"
+    const val KEY_HAD_FOCUS = "clip_edit_had_focus"
+    const val KEY_IME_SHOWN = "clip_edit_ime_shown"
 
     fun fitsBundle(snapshot: EditSnapshot): Boolean =
         snapshot.original.length.toLong() + snapshot.current.length.toLong() <= MAX_BUNDLE_CHARS
@@ -168,7 +174,9 @@ object EditStateCodec {
             KEY_CURRENT to snapshot.current,
             KEY_SEL_START to snapshot.selStart,
             KEY_SEL_END to snapshot.selEnd,
-            KEY_FIRST_TAP to snapshot.firstTapDone
+            KEY_FIRST_TAP to snapshot.firstTapDone,
+            KEY_HAD_FOCUS to snapshot.hadFocus,
+            KEY_IME_SHOWN to snapshot.imeShown
         )
     }
 
@@ -185,7 +193,10 @@ object EditStateCodec {
         val start = get(KEY_SEL_START) as? Int ?: return null
         val end = get(KEY_SEL_END) as? Int ?: return null
         val firstTap = get(KEY_FIRST_TAP) as? Boolean ?: false
+        // مفاتيح أقدم لا تحمل التركيز: تُقرأ «بلا تركيز» (سلوك ما قبل الإصلاح، آمن).
+        val hadFocus = get(KEY_HAD_FOCUS) as? Boolean ?: false
+        val imeShown = get(KEY_IME_SHOWN) as? Boolean ?: false
 
-        return EditSnapshot(id, original, current, start, end, firstTap)
+        return EditSnapshot(id, original, current, start, end, firstTap, hadFocus, imeShown)
     }
 }
