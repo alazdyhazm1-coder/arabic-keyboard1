@@ -60,7 +60,7 @@ class ClipEditActivity : Activity(), EditRequestTarget {
     private lateinit var manager: ClipManager
     private lateinit var drafts: ClipDraftStore
     private lateinit var session: ClipEditSession
-    private lateinit var editText: EditText
+    private lateinit var editText: FlingEditText
     private lateinit var saveButton: Button
 
     private var clipId = NO_ID
@@ -186,7 +186,7 @@ class ClipEditActivity : Activity(), EditRequestTarget {
             )
         )
 
-        editText = EditText(this)
+        editText = FlingEditText(this)
         editText.inputType = InputType.TYPE_CLASS_TEXT or
             InputType.TYPE_TEXT_FLAG_MULTI_LINE or
             InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS

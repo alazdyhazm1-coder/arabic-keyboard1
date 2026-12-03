@@ -57,4 +57,35 @@ class ClipRowIconsTest {
         assertNull(ClipRowIcons.actionLabel(ClipAction.NONE))
         assertNull(ClipRowIcons.actionLabel(99))
     }
+
+    // --- خانتان منفصلتان (8.1-ب): آخر إجراء يمين النص، والتثبيت بعده ---
+
+    @Test
+    fun pinSlotAlwaysReflectsStoredPinState() {
+        assertEquals(Kind.PIN_ON, ClipRowIcons.pinKindFor(meta(1, pinned = true)))
+        assertEquals(Kind.PIN_OFF, ClipRowIcons.pinKindFor(meta(1)))
+        assertEquals(
+            Kind.PIN_ON,
+            ClipRowIcons.pinKindFor(meta(1, pinned = true, action = ClipAction.COPY, at = 5))
+        )
+    }
+
+    @Test
+    fun actionSlotShowsPinFamilyMarkersAnywhereButOtherActionsOnlyInTheRecentRow() {
+        assertEquals(Kind.PIN_MARK, ClipRowIcons.actionKindFor(meta(1, pinned = true, action = ClipAction.PIN, at = 5), 99L))
+        assertEquals(Kind.UNPIN_MARK, ClipRowIcons.actionKindFor(meta(1, action = ClipAction.UNPIN_OLD, at = 5), 99L))
+        assertEquals(Kind.UNPIN_MARK, ClipRowIcons.actionKindFor(meta(1, action = ClipAction.UNPIN_RECENT, at = 5), 1L))
+        assertEquals(Kind.COPY, ClipRowIcons.actionKindFor(meta(1, action = ClipAction.COPY, at = 5), 1L))
+        assertNull(ClipRowIcons.actionKindFor(meta(1, action = ClipAction.COPY, at = 5), 99L))
+        assertNull(ClipRowIcons.actionKindFor(meta(1), 1L))
+        assertNull(ClipRowIcons.actionKindFor(meta(1, pinned = true), null))
+    }
+
+    @Test
+    fun editMarkerAndPinLabels() {
+        assertEquals(Kind.EDIT, ClipRowIcons.actionKindFor(meta(2, action = ClipAction.EDIT, at = 9), 2L))
+        assertEquals("تثبيت", ClipRowIcons.actionLabel(ClipAction.PIN))
+        assertEquals("إلغاء تثبيت", ClipRowIcons.actionLabel(ClipAction.UNPIN_OLD))
+        assertEquals("إلغاء تثبيت", ClipRowIcons.actionLabel(ClipAction.UNPIN_RECENT))
+    }
 }

@@ -198,12 +198,19 @@ class ClipActionRecordingTest {
     }
 
     @Test
-    fun pinChangeDoesNotRecordAnAction() {
+    fun pinChangeRecordsThePinMarkerAndNeverATextUpdate() {
+        // قرار 8.1-ب يحل محل قرار CP5: التثبيت يسجل علامة PIN (انظر ClipPinLogicTest)،
+        // ولا يغيّر updated_at ولا created_at.
         val id = saved("a")
+        val before = storage.get(id)!!
+
         repo.setPinned(id, true)
 
-        assertEquals(ClipAction.NONE, storage.get(id)!!.lastAction)
-        assertEquals(0L, storage.get(id)!!.lastActionAt)
+        val after = storage.get(id)!!
+        assertEquals(ClipAction.PIN, after.lastAction)
+        assertTrue(after.lastActionAt > 0L)
+        assertEquals(before.updatedAt, after.updatedAt)
+        assertEquals(before.createdAt, after.createdAt)
     }
 
     @Test

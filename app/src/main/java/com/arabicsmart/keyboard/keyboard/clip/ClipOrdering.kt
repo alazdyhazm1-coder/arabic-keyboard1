@@ -5,8 +5,14 @@ package com.arabicsmart.keyboard.clip
 object ClipOrdering {
 
     /** مثبتة: آخر إجراء تنازليًا، ثم pin_pos تصاعديًا (فاصل عند التعادل فقط)، ثم id. */
+    /**
+     * ختم الترتيب داخل مجموعة المثبتة: ختم تثبيت PIN لا يُحتسب (يُحتسب فقط في اختيار سطر الحداثة)،
+     * فيبقى ترتيب المثبتات وفق السياسة القائمة (آخر استخدام ثم pin_pos).
+     */
+    private fun pinnedGroupStamp(m: ClipMeta): Long = if (m.lastAction == ClipAction.PIN) 0L else m.lastActionAt
+
     private val pinnedComparator = Comparator<ClipMeta> { a, b ->
-        val byAction = b.lastActionAt.compareTo(a.lastActionAt)
+        val byAction = pinnedGroupStamp(b).compareTo(pinnedGroupStamp(a))
 
         if (byAction != 0) {
             byAction
@@ -40,12 +46,12 @@ object ClipOrdering {
     fun sorted(items: List<ClipMeta>): List<ClipMeta> = items.sortedWith(comparator)
 
     /**
-     * معرّف مقطع سطر الحداثة: صاحب أكبر last_action_at بين من لهم إجراء مسجل (last_action != 0)،
+     * معرّف مقطع سطر الحداثة: صاحب أكبر last_action_at بين من لهم إجراء صالح للحداثة ([ClipAction.isRecencyEligible])،
      * مثبتًا كان أو لا؛ null إن لم يوجد. محسوب من الحقول المخزنة فقط (لا مؤشر منفصل).
      */
     fun recentId(items: List<ClipMeta>): Long? =
         items
-            .filter { it.lastAction != ClipAction.NONE }
+            .filter { ClipAction.isRecencyEligible(it.lastAction) }
             .maxWithOrNull(compareBy<ClipMeta> { it.lastActionAt }.thenBy { it.id })
             ?.id
 

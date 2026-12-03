@@ -11,6 +11,7 @@ import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
+import android.view.ViewTreeObserver
 import android.widget.BaseAdapter
 import android.widget.Toast
 import android.widget.AbsListView
@@ -73,6 +74,7 @@ class ClipboardPanel(
     private var cardLayer: FrameLayout? = null
     private var cardClipId = NONE
     private var cardBody: TextView? = null
+    private var cardScroll: FlashScrollView? = null
     private var cardHint: TextView? = null
     private var cardPinButton: ImageView? = null
     private var cardDeleteButton: ImageView? = null
@@ -589,6 +591,9 @@ class ClipboardPanel(
             check.isFocusable = false
             check.setPadding(dp(8), 0, dp(8), 0)
             card.addView(check, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, fill))
+        } else {
+            // RTL: أقصى اليمين خانة آخر إجراء (محجوزة دائمًا كي يبدأ النص بمحاذاة واحدة)، ثم النص.
+            card.addView(actionSlot(meta), LinearLayout.LayoutParams(dp(ACTION_SLOT_DP), fill))
         }
 
         val column = LinearLayout(context)
@@ -638,8 +643,8 @@ class ClipboardPanel(
         card.addView(column, LinearLayout.LayoutParams(0, fill, 1f))
 
         if (!manageMode) {
-            // RTL: النص ← أيقونة التثبيت/آخر إجراء ← النقاط الثلاث، متجاورة بلا فراغات لمس.
-            card.addView(leadingIcon(meta), LinearLayout.LayoutParams(dp(PIN_WIDTH_DP), fill))
+            // بعد النص باتجاه اليسار: أيقونة التثبيت ثم النقاط الثلاث، متجاورتين بلا فراغ لمس.
+            card.addView(pinButton(meta), LinearLayout.LayoutParams(dp(PIN_WIDTH_DP), fill))
             card.addView(moreButton(meta), LinearLayout.LayoutParams(dp(MORE_WIDTH_DP), fill))
         }
 
@@ -653,7 +658,7 @@ class ClipboardPanel(
     /** معاينة الصف 27+3+27 بقياس العرض الفعلي دون تصغير الخط (8.1 §5). */
     private fun applyPreview(target: TextView, meta: ClipMeta) {
         val rowWidth = if (listView.width > 0) listView.width else context.resources.displayMetrics.widthPixels
-        val reserved = if (manageMode) dp(48) else dp(PIN_WIDTH_DP + MORE_WIDTH_DP)
+        val reserved = if (manageMode) dp(48) else dp(ACTION_SLOT_DP + PIN_WIDTH_DP + MORE_WIDTH_DP)
         val available = (rowWidth - reserved - dp(24)).coerceAtLeast(dp(60)).toFloat()
         val paint = target.paint
 
@@ -668,14 +673,12 @@ class ClipboardPanel(
             if (result.mode == CompactPreview.Mode.FALLBACK) TextUtils.TruncateAt.END else null
     }
 
-    /** الدبوس، أو أيقونة آخر إجراء بدله في سطر الحداثة (لا تظهران معًا). */
-    private fun leadingIcon(meta: ClipMeta): ImageView =
-        when (val kind = ClipRowIcons.kindFor(meta, recentId)) {
-            ClipRowIcons.Kind.PIN_ON, ClipRowIcons.Kind.PIN_OFF -> pinButton(meta)
-            else -> actionIcon(kind, meta)
-        }
-
-    private fun actionIcon(kind: ClipRowIcons.Kind, meta: ClipMeta): ImageView {
+    /**
+     * خانة آخر إجراء يمين النص دائمًا: علامة التثبيت/إلغاء التثبيت عند حاملها، وإجراء النسخ/اللصق/
+     * التعديل/المشاركة في سطر الحداثة، وإلا خانة فارغة بالعرض نفسه (لا انزياح للنص بين الصفوف).
+     */
+    private fun actionSlot(meta: ClipMeta): View {
+        val kind = ClipRowIcons.actionKindFor(meta, recentId) ?: return View(context)
         val b = ImageView(context)
 
         b.setImageResource(
@@ -683,15 +686,17 @@ class ClipboardPanel(
                 ClipRowIcons.Kind.COPY -> R.drawable.ic_clip_copy
                 ClipRowIcons.Kind.PASTE -> R.drawable.ic_clip_paste
                 ClipRowIcons.Kind.EDIT -> R.drawable.ic_clip_edit
+                ClipRowIcons.Kind.PIN_MARK -> R.drawable.ic_clip_pin
+                ClipRowIcons.Kind.UNPIN_MARK -> R.drawable.ic_clip_pin_off
                 else -> R.drawable.ic_clip_share
             }
         )
         b.scaleType = ImageView.ScaleType.CENTER_INSIDE
-        b.setPadding(dp(10), dp(8), dp(10), dp(8))
+        b.setPadding(dp(6), dp(8), dp(6), dp(8))
         b.setColorFilter(color(ThemeSlot.POPUP_HIGHLIGHT))
         b.contentDescription = "آخر إجراء: " + (ClipRowIcons.actionLabel(meta.lastAction) ?: "")
 
-        // عرض فقط: يستهلك اللمس فلا يصل إلى الصف، ولا يغيّر التثبيت (يُغيَّر من البطاقة المنبثقة).
+        // عرض فقط: يستهلك اللمس فلا يصل إلى الصف، ولا يغيّر التثبيت (يُغيَّر من أيقونة التثبيت أو البطاقة).
         b.isClickable = true
 
         return b
@@ -703,7 +708,7 @@ class ClipboardPanel(
 
         b.setImageResource(R.drawable.ic_clip_pin)
         b.scaleType = ImageView.ScaleType.CENTER_INSIDE
-        b.setPadding(dp(10), dp(8), dp(10), dp(8))
+        b.setPadding(dp(6), dp(8), dp(6), dp(8))
 
         if (meta.pinned) {
             b.setColorFilter(color(ThemeSlot.POPUP_HIGHLIGHT))
@@ -1041,7 +1046,7 @@ class ClipboardPanel(
         body.setPadding(dp(4), dp(4), dp(4), dp(4))
         body.textAlignment = View.TEXT_ALIGNMENT_TEXT_START
 
-        val scroll = ScrollView(context)
+        val scroll = FlashScrollView(context)
         scroll.addView(
             body,
             ViewGroup.LayoutParams(
@@ -1098,6 +1103,7 @@ class ClipboardPanel(
 
         cardLayer = layer
         cardBody = body
+        cardScroll = scroll
         cardHint = hint
 
         refreshCardState()
@@ -1111,6 +1117,7 @@ class ClipboardPanel(
 
         cardLayer = null
         cardBody = null
+        cardScroll = null
         cardHint = null
         cardPinButton = null
         cardDeleteButton = null
@@ -1131,8 +1138,43 @@ class ClipboardPanel(
 
             if (body != null && cardClipId == id) {
                 body.text = text ?: ClipMessages.CLIP_MISSING
+                flashScrollBarWhenMeasured()
             }
         }
+    }
+
+    /**
+     * بعد اكتمال تخطيط النص: إن كان أطول من مساحة العرض (maxScrollY > 0 بالقياس الفعلي) يُظهر مؤشر
+     * التمرير الأصلي ثانية واحدة (1000ms) ثم يختفي؛ وإلا لا يظهر. لا مقبض مخصص، والتمرير يبقى متاحًا.
+     * البطاقة نص للقراءة فقط (لا مؤشر كتابة فيها): لا يتحرك شيء تلقائيًا ولا يظهر مؤشر.
+     */
+    private fun flashScrollBarWhenMeasured() {
+        val scroll = cardScroll ?: return
+        val body = cardBody ?: return
+        val clipId = cardClipId
+
+        scroll.viewTreeObserver.addOnGlobalLayoutListener(object : ViewTreeObserver.OnGlobalLayoutListener {
+            override fun onGlobalLayout() {
+                val observer = scroll.viewTreeObserver
+
+                if (observer.isAlive) {
+                    observer.removeOnGlobalLayoutListener(this)
+                }
+
+                if (cardClipId != clipId || cardScroll !== scroll || scroll.height <= 0) {
+                    return
+                }
+
+                val viewport = ScrollMath.viewportHeight(scroll.height, scroll.paddingTop, scroll.paddingBottom)
+
+                if (ScrollMath.isScrollable(ScrollMath.maxScrollY(body.height, viewport))) {
+                    scroll.flashScrollBar(SCROLLBAR_FLASH_MS)
+                }
+            }
+        })
+
+        // التخطيط قد لا يتغير (نص بنفس الارتفاع): نضمن تمريرة قياس واحدة على الأقل.
+        scroll.requestLayout()
     }
 
     private fun refreshCardState() {
@@ -1218,7 +1260,9 @@ class ClipboardPanel(
 
         private const val BAR_GRAY = 0xE6424242.toInt()
         private const val BAR_BUTTON_DP = 44
-        private const val PIN_WIDTH_DP = 44
+        private const val PIN_WIDTH_DP = 36
+        private const val ACTION_SLOT_DP = 32
+        private const val SCROLLBAR_FLASH_MS = 1000
         private const val BOTTOM_BAR_DP = 48
         private const val ROW_MIN_DP = 44
         private const val MORE_WIDTH_DP = 48
@@ -1237,5 +1281,15 @@ class ClipboardPanel(
         private const val NONE = -1L
         private const val CONFIRM_MS = 4000L
         private const val DANGER_COLOR = 0xFFB71C1C.toInt()
+    }
+}
+
+/** ScrollView يُظهر مؤشر التمرير الأصلي لمدة محددة ثم يخفيه (awakenScrollBars محمية في View). */
+private class FlashScrollView(context: Context) : ScrollView(context) {
+
+    fun flashScrollBar(durationMs: Int) {
+        isVerticalScrollBarEnabled = true
+        isScrollbarFadingEnabled = true
+        awakenScrollBars(durationMs)
     }
 }

@@ -127,4 +127,39 @@ class ClipRecencyOrderingTest {
         assertEquals(51L, ClipOrdering.nextActionStamp(50, 50))
         assertEquals(1L, ClipOrdering.nextActionStamp(0, 0))
     }
+
+    @Test
+    fun unpinOldIsNeverTheRecentRowButUnpinRecentAndPinAre() {
+        val items = listOf(
+            meta(1, action = ClipAction.COPY, at = 10),
+            meta(2, action = ClipAction.UNPIN_OLD, at = 20)
+        )
+
+        assertEquals(1L, ClipOrdering.recentId(items))
+        assertEquals(listOf(1L, 2L), ids(ClipOrdering.display(items)))
+
+        val recentUnpin = listOf(meta(1, action = ClipAction.COPY, at = 10), meta(2, action = ClipAction.UNPIN_RECENT, at = 20))
+        assertEquals(2L, ClipOrdering.recentId(recentUnpin))
+
+        val pin = listOf(meta(1, action = ClipAction.COPY, at = 10), meta(2, pinned = true, action = ClipAction.PIN, at = 20))
+        assertEquals(2L, ClipOrdering.recentId(pin))
+    }
+
+    @Test
+    fun pinStampDoesNotReorderThePinnedGroupButUnpinStampPlacesFirstAmongUnpinned() {
+        val pinned = listOf(
+            meta(1, pinned = true, pinPos = 0),
+            meta(2, pinned = true, pinPos = 1),
+            meta(3, pinned = true, pinPos = 2, action = ClipAction.PIN, at = 50)
+        )
+
+        assertEquals(listOf(1L, 2L, 3L), ids(ClipOrdering.sorted(pinned)))
+
+        val unpinned = listOf(
+            meta(4, updated = 90),
+            meta(5, updated = 10, action = ClipAction.UNPIN_OLD, at = 50)
+        )
+
+        assertEquals(listOf(5L, 4L), ids(ClipOrdering.sorted(unpinned)))
+    }
 }

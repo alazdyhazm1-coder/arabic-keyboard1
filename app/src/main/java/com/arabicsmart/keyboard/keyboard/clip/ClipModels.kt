@@ -28,7 +28,27 @@ object ClipAction {
     const val EDIT = 3
     const val SHARE = 4
 
+    /**
+     * علامة «التثبيت» (قرار 8.1-ب): تُنقل إلى المقطع الذي وقع عليه آخر تثبيت أو إلغاء تثبيت، وتُزال من
+     * السابق؛ فلا توجد إلا علامة واحدة من هذه العائلة في الحافظة.
+     */
+    const val PIN = 5
+
+    /** إلغاء تثبيت مقطع هو في سطر الحداثة: يبقى في السطر ويحمل دبوسًا مشطوبًا. */
+    const val UNPIN_RECENT = 6
+
+    /** إلغاء تثبيت مقطع أقدم: أول موضع بعد المثبتات ودبوس مشطوب، ولا يدخل سطر الحداثة. */
+    const val UNPIN_OLD = 7
+
+    /** الأنواع التي يسجلها النسخ/اللصق/التعديل/المشاركة عبر ClipRepository.recordAction. */
     fun isValid(action: Int): Boolean = action in COPY..SHARE
+
+    fun isPinFamily(action: Int): Boolean = action == PIN || action == UNPIN_RECENT || action == UNPIN_OLD
+
+    /** هل يصلح هذا النوع لأن يكون صاحب سطر الحداثة؟ (إلغاء تثبيت مقطع أقدم لا يصلح.) */
+    fun isRecencyEligible(action: Int): Boolean =
+        action == COPY || action == PASTE || action == EDIT || action == SHARE ||
+            action == PIN || action == UNPIN_RECENT
 }
 
 /** صف جديد يُدرج في القاعدة بعد وجود ملف نصه النهائي. */

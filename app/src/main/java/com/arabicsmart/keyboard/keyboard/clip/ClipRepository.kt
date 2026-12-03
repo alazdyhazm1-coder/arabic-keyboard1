@@ -346,7 +346,22 @@ class ClipRepository(
         return bodies.openSource(meta.bodyFile)
     }
 
-    fun setPinned(id: Long, pinned: Boolean): Boolean {
+    /**
+     * تثبيت/إلغاء تثبيت في معاملة واحدة مع علامة «آخر إجراء تثبيت» (قرار 8.1-ب):
+     * - تثبيت: يصير المقطع سطر الحداثة بعلامة PIN.
+     * - إلغاء تثبيت مقطع هو في سطر الحداثة: يبقى فيه بعلامة UNPIN_RECENT (دبوس مشطوب).
+     * - إلغاء تثبيت مقطع أقدم: أول موضع بعد المثبتات بعلامة UNPIN_OLD، ولا يدخل سطر الحداثة.
+     * العلامة تنتقل من حاملها السابق (يُزال منها الإجراء): حامل PIN يفقد ختمه فيعود ترتيبه لسياسة pin_pos،
+     * وحامل إلغاء التثبيت يحتفظ بختمه فينزل درجة تحت المقطع الجديد. لا يتغير المحتوى ولا المعرّف ولا created_at.
+     */
+    fun setPinned(id: Long, pinned: Boolean): Boolean =
+        try {
+            storage.inTransaction { applyPinChange(id, pinned) }
+        } catch (e: Exception) {
+            false
+        }
+
+    private fun applyPinChange(id: Long, pinned: Boolean): Boolean {
         val all = storage.all()
         val meta = all.firstOrNull { it.id == id } ?: return false
 
@@ -354,7 +369,25 @@ class ClipRepository(
             return true
         }
 
+        val wasRecent = ClipOrdering.recentId(all) == id
+        val action = when {
+            pinned -> ClipAction.PIN
+            wasRecent -> ClipAction.UNPIN_RECENT
+            else -> ClipAction.UNPIN_OLD
+        }
+
         storage.setPinned(id, pinned, if (pinned) ClipOrdering.nextPinPos(all) else 0)
+
+        for (other in all) {
+            if (other.id == id || !ClipAction.isPinFamily(other.lastAction)) {
+                continue
+            }
+
+            val keepStamp = if (other.lastAction == ClipAction.PIN) 0L else other.lastActionAt
+            storage.recordAction(other.id, ClipAction.NONE, keepStamp)
+        }
+
+        storage.recordAction(id, action, ClipOrdering.nextActionStamp(storage.maxActionAt(), clock()))
 
         return true
     }

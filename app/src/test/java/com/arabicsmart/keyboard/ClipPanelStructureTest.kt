@@ -92,15 +92,17 @@ class ClipPanelStructureTest {
     }
 
     @Test
-    fun rowOrderIsTextThenPinOrActionThenDots() {
+    fun rowOrderIsActionSlotThenTextThenPinThenDots() {
         val row = section(panel, "private fun rowView(", "/** معاينة الصف")
+        val slot = row.indexOf("card.addView(actionSlot(meta)")
         val text = row.indexOf("card.addView(column, LinearLayout.LayoutParams(0, fill, 1f))")
-        val lead = row.indexOf("card.addView(leadingIcon(meta)")
+        val pin = row.indexOf("card.addView(pinButton(meta)")
         val more = row.indexOf("card.addView(moreButton(meta)")
 
-        assertTrue(text > 0 && lead > text && more > lead)
-        // لا دبوس قبل النص كما في R11.
-        assertFalse(row.substring(0, text).contains("pinButton(meta)"))
+        // RTL: أول إضافة = أقصى اليمين. آخر إجراء يمين النص دائمًا، لا يسار النص.
+        assertTrue(slot > 0 && text > slot && pin > text && more > pin)
+        assertTrue(panel.contains("ACTION_SLOT_DP = 32"))
+        assertTrue(panel.contains("PIN_WIDTH_DP = 36"))
     }
 
     @Test
@@ -116,12 +118,15 @@ class ClipPanelStructureTest {
     }
 
     @Test
-    fun leadingIconIsDrivenByRecentIdAndPinChangeIsNotAnAction() {
-        val lead = section(panel, "private fun leadingIcon(", "private fun actionIcon(")
+    fun actionSlotIsDrivenByRecentIdAndTheStoredActionAndStaysReservedWhenEmpty() {
+        val slot = section(panel, "private fun actionSlot(", "/** أيقونة تثبيت مستقلة")
 
-        assertTrue(lead.contains("ClipRowIcons.kindFor(meta, recentId)"))
+        assertTrue(slot.contains("ClipRowIcons.actionKindFor(meta, recentId)"))
+        assertTrue(slot.contains("?: return View(context)"))
+        assertTrue(slot.contains("R.drawable.ic_clip_pin_off"))
         assertTrue(panel.contains("recentId = snapshot.recentId"))
-        assertFalse(panel.contains("recordAction(meta.id, ClipAction.PIN"))
+        // أيقونة التثبيت تبقى خانة مستقلة تعكس الحالة المخزنة.
+        assertTrue(panel.contains("private fun pinButton(meta: ClipMeta): ImageView"))
     }
 
     @Test
@@ -155,5 +160,19 @@ class ClipPanelStructureTest {
         assertFalse(p.contains("captureButton"))
         assertFalse(p.contains("settings.paused"))
         assertFalse(p.contains("movePinned"))
+    }
+
+    @Test
+    fun cardFlashesTheNativeScrollBarForOneSecondOnlyWhenMeasuredScrollable() {
+        val flash = section(panel, "private fun flashScrollBarWhenMeasured()", "private fun refreshCardState()")
+
+        assertTrue(panel.contains("SCROLLBAR_FLASH_MS = 1000"))
+        assertTrue(flash.contains("addOnGlobalLayoutListener"))
+        assertTrue(flash.contains("ScrollMath.isScrollable(ScrollMath.maxScrollY(body.height, viewport))"))
+        assertTrue(flash.contains("scroll.flashScrollBar(SCROLLBAR_FLASH_MS)"))
+        assertTrue(panel.contains("awakenScrollBars(durationMs)"))
+        // لا مقبض مخصص ولا مؤشر كتابة في البطاقة.
+        assertFalse(panel.contains("EditText"))
+        assertFalse(panel.contains("onTouchEvent"))
     }
 }
