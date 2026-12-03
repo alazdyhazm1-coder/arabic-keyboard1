@@ -158,6 +158,33 @@ class FlingEditText(context: Context) : EditText(context) {
         }
     }
 
+    /** مستمع يُنادى بعد كل تغيّر في scrollY (لمزامنة مقبض التمرير). */
+    var onScrollPositionChanged: (() -> Unit)? = null
+
+    override fun onScrollChanged(horiz: Int, vert: Int, oldHoriz: Int, oldVert: Int) {
+        super.onScrollChanged(horiz, vert, oldHoriz, oldVert)
+        onScrollPositionChanged?.invoke()
+    }
+
+    /** أقصى تمرير ممكن الآن (0 إن لم يتجاوز النص المساحة المرئية). مصدر وحيد لحالة التمرير: scrollY هذا الحقل. */
+    fun scrollRangeY(): Int = maxScrollY()
+
+    /** يوقف أي انزلاق جارٍ فورًا (يُستخدم عند بدء سحب المقبض). */
+    fun abortFling() {
+        scroller.abortAnimation()
+        isScrollingOrFlinging = false
+    }
+
+    /** تمرير مباشر مقيّد إلى [y]؛ لا يمس المؤشر ولا التحديد. */
+    fun scrollToY(y: Int) {
+        scrollTo(0, ScrollMath.clampScroll(y, maxScrollY()))
+    }
+
+    /** يعلّم أن تمريرًا خارجيًا (المقبض) جارٍ فلا تُصحَّح مواضع المؤشر خلاله. */
+    fun setExternalScrolling(active: Boolean) {
+        isScrollingOrFlinging = active
+    }
+
     override fun onDetachedFromWindow() {
         scroller.abortAnimation()
         tracker?.recycle()

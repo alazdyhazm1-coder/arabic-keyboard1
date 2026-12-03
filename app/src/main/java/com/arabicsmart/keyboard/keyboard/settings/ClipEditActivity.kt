@@ -15,6 +15,7 @@ import android.view.WindowInsets
 import android.view.inputmethod.EditorInfo
 import android.widget.Button
 import android.widget.EditText
+import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
@@ -211,7 +212,29 @@ class ClipEditActivity : Activity(), EditRequestTarget {
             false
         }
 
-        root.addView(editText, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+        // حقل التحرير ومقبض التمرير في حاوية مشتركة: المقبض طبقة مستقلة على الحافة اليسرى (بصريًا)
+        // بعرض 28dp، والنص محجوز له حشوة بالعرض نفسه فلا يتداخل معه. الحاوية تأخذ مكان الحقل في الشريط.
+        val thumbWidth = dp(ScrollThumbView.TOUCH_TARGET_DP.toInt())
+
+        editText.setPadding(
+            editText.paddingLeft + thumbWidth,
+            editText.paddingTop,
+            editText.paddingRight,
+            editText.paddingBottom
+        )
+
+        val editFrame = FrameLayout(this)
+
+        editFrame.addView(
+            editText,
+            FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+        )
+        editFrame.addView(
+            ScrollThumbView(this, editText),
+            FrameLayout.LayoutParams(thumbWidth, ViewGroup.LayoutParams.MATCH_PARENT, Gravity.LEFT)
+        )
+
+        root.addView(editFrame, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
 
         saveButton = Button(this)
         saveButton.text = ClipEditMessages.SAVE
