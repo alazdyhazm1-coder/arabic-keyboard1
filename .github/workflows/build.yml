@@ -26,7 +26,10 @@ jobs:
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v6
         with:
-          gradle-version: "8.9"
+          gradle-version: "9.8.1"
+
+      - name: Show Gradle version
+        run: gradle --version
 
       - name: Set up Android SDK
         uses: android-actions/setup-android@v4
@@ -34,25 +37,41 @@ jobs:
           packages: platform-tools
 
       - name: Install SDK packages
-        run: sdkmanager "platforms;android-35" "build-tools;35.0.0"
+        run: sdkmanager "platforms;android-35" "build-tools;36.0.0"
 
       - name: Build debug APK
         run: gradle --no-daemon :app:testDebugUnitTest :app:assembleDebug
 
       - name: Verify APK exists
         run: |
-          APK="app/build/outputs/apk/debug/app-debug.apk"
-          if [ ! -f "$APK" ]; then
-            echo "::error::APK file was not found."
-            find app/build/outputs -type f -name "*.apk" -print || true
+          DIR="app/build/outputs/apk/debug"
+          echo "APK files under app/build/outputs:"
+          find app/build/outputs -type f -name "*.apk" -print
+          COUNT=$(find "$DIR" -maxdepth 1 -type f -name "*.apk" | wc -l)
+          if [ "$COUNT" -ne 1 ]; then
+            echo "::error::Expected exactly one APK in $DIR but found $COUNT."
             exit 1
           fi
-          ls -lh "$APK"
+          APK=$(find "$DIR" -maxdepth 1 -type f -name "*.apk")
+          if [ ! -s "$APK" ]; then
+            echo "::error::APK is missing or empty: $APK"
+            exit 1
+          fi
+          ls -l "$APK"
+          SHA=$(sha256sum "$APK" | cut -d' ' -f1)
+          SIZE=$(stat -c %s "$APK")
+          echo "SHA-256: $SHA"
+          {
+            echo "### Debug APK"
+            echo "- File: \`$APK\`"
+            echo "- Size: $SIZE bytes"
+            echo "- SHA-256: \`$SHA\`"
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload debug APK
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@v7.0.2
         with:
-          name: arabic-keyboard-debug-apk
-          path: app/build/outputs/apk/debug/app-debug.apk
+          name: arabic-smart-keyboard-debug-apk
+          path: app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
           retention-days: 14
