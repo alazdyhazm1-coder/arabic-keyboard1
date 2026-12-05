@@ -1,0 +1,249 @@
+package com.arabicsmart.keyboard.vault
+
+import android.os.Build
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyPermanentlyInvalidatedException
+import android.security.keystore.KeyProperties
+import android.security.keystore.UserNotAuthenticatedException
+import java.security.GeneralSecurityException
+import java.security.KeyStore
+import javax.crypto.AEADBadTagException
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.Mac
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
+
+/** أسماء مفاتيح Android Keystore (بإصدار صريح). لكل منها وظيفة واحدة ولا يُستخدم أحدها لغرض آخر. */
+object VaultAliases {
+
+    /** Pepper: HMAC-SHA256 غير قابل للتصدير، بلا مصادقة مستخدم (جزء من اشتقاق الرقم اليومي). */
+    const val PEPPER = "askb_vault_pepper_v1"
+
+    /** مفتاح الجهاز: AES-256-GCM مشروط بمصادقة المستخدم (صلاحية 30 ثانية)؛ لاستعادة VMK فقط. */
+    const val DEVICE = "askb_vault_device_v1"
+
+    /** توثيق سجل المحاولات الخاطئة: HMAC-SHA256 مستقل عن Pepper. */
+    const val ATTEMPTS = "askb_vault_attempts_v1"
+}
+
+private const val ANDROID_KEYSTORE = "AndroidKeyStore"
+
+private fun keyStore(): KeyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+
+/** يحوّل استثناءات Keystore إلى أنواع [VaultError] مميزة بتتبّع سلسلة الأسباب. */
+internal fun mapKeystoreException(e: Throwable): VaultException {
+    var cause: Throwable? = e
+    var depth = 0
+
+    while (cause != null && depth < 8) {
+        when (cause) {
+            is VaultException -> return cause
+            is KeyPermanentlyInvalidatedException ->
+                return VaultException(VaultError.KEY_INVALIDATED, "key permanently invalidated")
+            is UserNotAuthenticatedException ->
+                return VaultException(VaultError.AUTH_REQUIRED, "user authentication required")
+            is AEADBadTagException ->
+                return VaultException(VaultError.ENVELOPE_CORRUPT, "authentication failed")
+        }
+
+        cause = cause.cause
+        depth++
+    }
+
+    return VaultException(VaultError.CRYPTO_FAILURE, "keystore operation failed")
+}
+
+/** مفتاح HMAC-SHA256 في Keystore (Pepper أو توثيق المحاولات). غير قابل للتصدير؛ لا استبدال صامت. */
+class KeystoreHmacKey(private val alias: String, private val missingError: VaultError) : HmacKey {
+
+    override fun exists(): Boolean = try {
+        keyStore().containsAlias(alias)
+    } catch (e: GeneralSecurityException) {
+        false
+    }
+
+    override fun create() {
+        if (exists()) {
+            throw VaultException(VaultError.ALREADY_INITIALIZED, "key already exists")
+        }
+
+        try {
+            val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_HMAC_SHA256, ANDROID_KEYSTORE)
+
+            generator.init(
+                KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_SIGN)
+                    .setDigests(KeyProperties.DIGEST_SHA256)
+                    .build()
+            )
+            generator.generateKey()
+        } catch (e: Exception) {
+            throw VaultException(VaultError.CRYPTO_FAILURE, "cannot create hmac key")
+        }
+    }
+
+    override fun hmac(data: ByteArray): ByteArray {
+        try {
+            val key = keyStore().getKey(alias, null) as? SecretKey
+                ?: throw VaultException(missingError, "hmac key missing")
+
+            val mac = Mac.getInstance("HmacSHA256")
+            mac.init(key)
+
+            return mac.doFinal(data)
+        } catch (e: VaultException) {
+            throw e
+        } catch (e: Exception) {
+            throw VaultException(VaultError.CRYPTO_FAILURE, "hmac failed")
+        }
+    }
+
+    /** للاختبارات والإدارة: يحذف المفتاح. */
+    fun delete() {
+        try {
+            keyStore().deleteEntry(alias)
+        } catch (e: GeneralSecurityException) {
+            // لا شيء.
+        }
+    }
+
+    companion object {
+        fun pepper() = KeystoreHmacKey(VaultAliases.PEPPER, VaultError.PEPPER_MISSING)
+        fun attempts() = KeystoreHmacKey(VaultAliases.ATTEMPTS, VaultError.KEY_MISSING)
+    }
+}
+
+/**
+ * مفتاح الجهاز: AES-256-GCM في Keystore مشروط بمصادقة المستخدم.
+ *  - API 29: setUserAuthenticationRequired(true) + setUserAuthenticationValidityDurationSeconds(N) (مهمل في 30).
+ *  - API 30+: setUserAuthenticationParameters(N, AUTH_DEVICE_CREDENTIAL | AUTH_BIOMETRIC_STRONG).
+ * بلا كائن تشفير مرافق لنافذة المصادقة: بعد نجاح مصادقة النظام تُنفَّذ العملية ضمن مدة الصلاحية [validitySeconds].
+ * IV يولّده Keystore عند التشفير ويُحفظ داخل الغلاف.
+ */
+class KeystoreDeviceKey(
+    private val alias: String = VaultAliases.DEVICE,
+    private val validitySeconds: Int = DEFAULT_VALIDITY_SECONDS
+) {
+
+    fun exists(): Boolean = try {
+        keyStore().containsAlias(alias)
+    } catch (e: GeneralSecurityException) {
+        false
+    }
+
+    /** ينشئ المفتاح؛ يرمي NO_SECURE_LOCK_SCREEN إن لم يوجد قفل شاشة آمن. لا استبدال صامت. */
+    fun create() {
+        if (exists()) {
+            throw VaultException(VaultError.ALREADY_INITIALIZED, "key already exists")
+        }
+
+        try {
+            val builder = KeyGenParameterSpec.Builder(
+                alias,
+                KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
+            )
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                .setKeySize(256)
+                .setUserAuthenticationRequired(true)
+
+            applyAuthenticationValidity(builder)
+
+            val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE)
+
+            generator.init(builder.build())
+            generator.generateKey()
+        } catch (e: Exception) {
+            val message = e.message ?: ""
+
+            if (e is IllegalStateException || message.contains("lock screen", ignoreCase = true)) {
+                throw VaultException(VaultError.NO_SECURE_LOCK_SCREEN, "secure lock screen required")
+            }
+
+            throw VaultException(VaultError.CRYPTO_FAILURE, "cannot create device key")
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun applyAuthenticationValidity(builder: KeyGenParameterSpec.Builder) {
+        if (Build.VERSION.SDK_INT >= 30) {
+            builder.setUserAuthenticationParameters(
+                validitySeconds,
+                KeyProperties.AUTH_DEVICE_CREDENTIAL or KeyProperties.AUTH_BIOMETRIC_STRONG
+            )
+        } else {
+            builder.setUserAuthenticationValidityDurationSeconds(validitySeconds)
+        }
+    }
+
+    fun delete() {
+        try {
+            keyStore().deleteEntry(alias)
+        } catch (e: GeneralSecurityException) {
+            // لا شيء.
+        }
+    }
+
+    /** مُشفِّر الأغلفة بهذا المفتاح. أخطاء الاستعمال تُترجم إلى أنواع [VaultError] المميزة. */
+    fun cipher(): EnvelopeCipher = KeystoreEnvelopeCipher(alias)
+
+    companion object {
+        const val DEFAULT_VALIDITY_SECONDS = 30
+    }
+}
+
+private class KeystoreEnvelopeCipher(private val alias: String) : EnvelopeCipher {
+
+    private fun loadKey(): SecretKey {
+        try {
+            return keyStore().getKey(alias, null) as? SecretKey
+                ?: throw VaultException(VaultError.KEY_MISSING, "device key missing")
+        } catch (e: VaultException) {
+            throw e
+        } catch (e: Exception) {
+            throw mapKeystoreException(e)
+        }
+    }
+
+    override fun seal(aad: ByteArray, plain: ByteArray): ByteArray {
+        val key = loadKey()
+
+        try {
+            val cipher = Cipher.getInstance(TRANSFORMATION)
+
+            cipher.init(Cipher.ENCRYPT_MODE, key)
+            cipher.updateAAD(aad)
+
+            val encrypted = cipher.doFinal(plain)
+
+            return cipher.iv + encrypted
+        } catch (e: Exception) {
+            throw mapKeystoreException(e)
+        }
+    }
+
+    override fun open(aad: ByteArray, sealed: ByteArray): ByteArray {
+        if (sealed.size < IV_BYTES + TAG_BYTES) {
+            throw VaultException(VaultError.ENVELOPE_CORRUPT, "envelope too short")
+        }
+
+        val key = loadKey()
+
+        try {
+            val cipher = Cipher.getInstance(TRANSFORMATION)
+
+            cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(TAG_BYTES * 8, sealed, 0, IV_BYTES))
+            cipher.updateAAD(aad)
+
+            return cipher.doFinal(sealed, IV_BYTES, sealed.size - IV_BYTES)
+        } catch (e: Exception) {
+            throw mapKeystoreException(e)
+        }
+    }
+
+    companion object {
+        private const val TRANSFORMATION = "AES/GCM/NoPadding"
+        private const val IV_BYTES = 12
+        private const val TAG_BYTES = 16
+    }
+}

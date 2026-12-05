@@ -82,3 +82,107 @@ jobs:
           path: app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
           retention-days: 14
+
+  instrumented:
+    name: Instrumentation (API ${{ matrix.api-level }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+
+    strategy:
+      fail-fast: false
+      matrix:
+        api-level: [29, 30]
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v7
+
+      - name: Set up Java
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: "9.9.3"
+
+      - name: Verify selected Gradle version
+        shell: bash
+        run: |
+          echo "Gradle executable: $(command -v gradle)"
+          gradle --version | tee /tmp/gradle-version.txt
+          if ! grep -Fxq "Gradle 9.9.3" /tmp/gradle-version.txt; then
+            echo "::error::Expected Gradle 9.9.3, but a different Gradle version is active."
+            exit 1
+          fi
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          packages: platform-tools
+
+      - name: Install SDK packages
+        run: sdkmanager "platforms;android-35" "build-tools;36.0.0"
+
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Run instrumentation tests on the emulator
+        uses: reactivecircus/android-emulator-runner@v2.31.0
+        with:
+          api-level: ${{ matrix.api-level }}
+          target: default
+          arch: x86_64
+          disable-animations: true
+          script: gradle --no-daemon :app:connectedDebugAndroidTest
+
+      - name: Summarize instrumentation results (API ${{ matrix.api-level }})
+        if: always()
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import glob, os, xml.etree.ElementTree as ET
+          files = glob.glob("app/build/outputs/androidTest-results/**/TEST-*.xml", recursive=True)
+          tests = failures = errors = skipped = 0
+          for f in files:
+              root = ET.parse(f).getroot()
+              suites = [root] if root.tag == "testsuite" else list(root.iter("testsuite"))
+              for s in suites:
+                  tests += int(s.get("tests", 0))
+                  failures += int(s.get("failures", 0))
+                  errors += int(s.get("errors", 0))
+                  skipped += int(s.get("skipped", 0))
+          api = "${{ matrix.api-level }}"
+          lines = [
+              f"### Instrumentation results - API {api}",
+              f"- result files: {len(files)}",
+              f"- tests: {tests}",
+              f"- failures: {failures}",
+              f"- errors: {errors}",
+              f"- skipped (assumption not met, NOT verified): {skipped}",
+              f"- passed: {tests - failures - errors - skipped}",
+          ]
+          text = "\n".join(lines)
+          print(text)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as out:
+              out.write(text + "\n")
+          if not files:
+              print("::error::No instrumentation result files were produced.")
+              raise SystemExit(1)
+          PY
+
+      - name: Upload instrumentation reports on failure
+        if: failure()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: instrumentation-reports-api-${{ matrix.api-level }}
+          path: |
+            app/build/reports/androidTests/
+            app/build/outputs/androidTest-results/
+          if-no-files-found: warn
+          retention-days: 14

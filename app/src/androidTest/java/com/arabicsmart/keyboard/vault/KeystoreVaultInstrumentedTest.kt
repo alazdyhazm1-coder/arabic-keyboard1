@@ -1,0 +1,475 @@
+package com.arabicsmart.keyboard.vault
+
+import android.app.KeyguardManager
+import android.content.Context
+import android.os.ParcelFileDescriptor
+import android.security.keystore.KeyInfo
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
+import java.io.File
+import java.security.KeyStore
+import java.security.SecureRandom
+import javax.crypto.SecretKey
+import javax.crypto.SecretKeyFactory
+import org.junit.After
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
+import org.junit.Assume.assumeTrue
+import org.junit.Before
+import org.junit.Test
+import org.junit.runner.RunWith
+
+/**
+ * 8.2-A2 — اختبارات Android Keystore الفعلية على المحاكي (API 29 وAPI 30 في CI).
+ *
+ * ما يتطلب قفل شاشة آمنًا يُهيَّأ عبر أوامر shell من بيئة الاختبار فقط (locksettings) برقم اختباري
+ * يُمسح في النهاية، ولا يوجد أي أثر له في كود الإنتاج. وما يتطلب «نجاح مصادقة النظام» يعتمد على أن
+ * `locksettings verify` يمنح Keystore رمز مصادقة؛ إن لم يحدث على صورة المحاكي تُتخطى تلك الحالات عبر
+ * Assume (تظهر skipped لا passed) وتُوثَّق كغير متحققة. لا اختبار هنا يستخدم واجهة تأكيد بيانات
+ * الاعتماد المرئية ولا BiometricPrompt (الدفعة C + اختبار هاتف).
+ */
+@RunWith(AndroidJUnit4::class)
+class KeystoreVaultInstrumentedTest {
+
+    private val instrumentation = InstrumentationRegistry.getInstrumentation()
+    private val context: Context = instrumentation.targetContext
+    private val random = SecureRandom()
+
+    private val pepperAlias = "askb_test_pepper"
+    private val attemptsAlias = "askb_test_attempts"
+    private val deviceAlias = "askb_test_device"
+    private val testPin = "135790"
+    private var lockScreenSetByTest = false
+
+    private fun pepper() = KeystoreHmacKey(pepperAlias, VaultError.PEPPER_MISSING)
+    private fun attempts() = KeystoreHmacKey(attemptsAlias, VaultError.KEY_MISSING)
+
+    private fun deviceKey(validity: Int = KeystoreDeviceKey.DEFAULT_VALIDITY_SECONDS) =
+        KeystoreDeviceKey(deviceAlias, validity)
+
+    @Before
+    fun cleanKeys() {
+        pepper().delete()
+        attempts().delete()
+        deviceKey().delete()
+    }
+
+    @After
+    fun cleanUp() {
+        pepper().delete()
+        attempts().delete()
+        deviceKey().delete()
+        clearLockScreen()
+    }
+
+    // ---------------- أدوات البيئة ----------------
+
+    private fun shell(command: String): String {
+        val pfd = instrumentation.uiAutomation.executeShellCommand(command)
+
+        return ParcelFileDescriptor.AutoCloseInputStream(pfd).use { it.readBytes().toString(Charsets.UTF_8) }
+    }
+
+    private fun isDeviceSecure(): Boolean =
+        (context.getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager).isDeviceSecure
+
+    private fun requireLockScreen() {
+        if (!isDeviceSecure()) {
+            shell("locksettings set-pin $testPin")
+            lockScreenSetByTest = true
+        }
+
+        assumeTrue("could not enable a secure lock screen on this emulator image", isDeviceSecure())
+    }
+
+    private fun clearLockScreen() {
+        if (lockScreenSetByTest) {
+            shell("locksettings clear --old $testPin")
+            lockScreenSetByTest = false
+        }
+    }
+
+    /** يحاول منح Keystore رمز مصادقة عبر التحقق من بيانات الاعتماد؛ يتخطى الاختبار إن لم ينجح. */
+    private fun authenticateOrSkip(key: KeystoreDeviceKey) {
+        shell("locksettings verify --old $testPin")
+
+        try {
+            key.cipher().seal("probe".toByteArray(), ByteArray(32))
+        } catch (e: VaultException) {
+            assumeTrue(
+                "shell credential verification did not authorize Keystore use on this image (${e.error})",
+                false
+            )
+        }
+    }
+
+    private fun errorOf(block: () -> Unit): VaultError {
+        try {
+            block()
+        } catch (e: VaultException) {
+            return e.error
+        }
+
+        fail("expected VaultException")
+        throw IllegalStateException()
+    }
+
+    private fun androidKeyStore(): KeyStore = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+
+    // ---------------- Pepper (لا يتطلب قفل شاشة) ----------------
+
+    @Test
+    fun pepperKeyIsGeneratedInTheAndroidKeystore() {
+        val key = pepper()
+
+        assertFalse(key.exists())
+
+        key.create()
+
+        assertTrue(key.exists())
+        assertTrue(androidKeyStore().containsAlias(pepperAlias))
+    }
+
+    @Test
+    fun pepperKeySurvivesReloadingTheKeystoreAndGivesTheSameHmac() {
+        pepper().create()
+
+        val data = "input".toByteArray()
+        val first = pepper().hmac(data)
+
+        // مثيل KeyStore وكائن جديدان تمامًا.
+        val reloaded = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+
+        assertTrue(reloaded.containsAlias(pepperAlias))
+        assertArrayEquals(first, KeystoreHmacKey(pepperAlias, VaultError.PEPPER_MISSING).hmac(data))
+    }
+
+    @Test
+    fun pepperWorksThroughHmacAndIsInputSensitive() {
+        pepper().create()
+
+        val a = pepper().hmac("a".toByteArray())
+        val b = pepper().hmac("b".toByteArray())
+
+        assertEquals(32, a.size)
+        assertFalse(a.contentEquals(b))
+        assertArrayEquals(a, pepper().hmac("a".toByteArray()))
+    }
+
+    @Test
+    fun pepperRawKeyCannotBeExported() {
+        pepper().create()
+
+        val key = androidKeyStore().getKey(pepperAlias, null) as SecretKey
+
+        assertNull(key.encoded)
+
+        val info = SecretKeyFactory.getInstance(key.algorithm, "AndroidKeyStore").getKeySpec(key, KeyInfo::class.java)
+
+        assertNotNull(info)
+    }
+
+    @Test
+    fun anExistingPepperIsNeverReplacedSilently() {
+        pepper().create()
+
+        val before = pepper().hmac("x".toByteArray())
+
+        assertEquals(VaultError.ALREADY_INITIALIZED, errorOf { pepper().create() })
+        assertArrayEquals(before, pepper().hmac("x".toByteArray()))
+    }
+
+    @Test
+    fun aMissingPepperIsReportedAsPepperMissing() {
+        assertEquals(VaultError.PEPPER_MISSING, errorOf { pepper().hmac("x".toByteArray()) })
+
+        pepper().create()
+        pepper().delete()
+
+        assertEquals(VaultError.PEPPER_MISSING, errorOf { pepper().hmac("x".toByteArray()) })
+    }
+
+    @Test
+    fun pinDerivationUsesTheRealKeystorePepper() {
+        pepper().create()
+
+        val kdf = PinKdf(pepper())
+        val params = KdfParams(1, 100_000, ByteArray(16).also { random.nextBytes(it) })
+        val a = kdf.deriveWrapKey("123456".toCharArray(), params)
+
+        assertArrayEquals(a, kdf.deriveWrapKey("123456".toCharArray(), params))
+        assertFalse(a.contentEquals(kdf.deriveWrapKey("123457".toCharArray(), params)))
+
+        val salted = KdfParams(1, 100_000, ByteArray(16).also { random.nextBytes(it) })
+
+        assertFalse(a.contentEquals(kdf.deriveWrapKey("123456".toCharArray(), salted)))
+    }
+
+    // ---------------- الخزنة مع Pepper وتوثيق المحاولات الحقيقيين (بلا مصادقة جهاز) ----------------
+
+    private class SoftDevice : EnvelopeCipher {
+        private val key = ByteArray(32).also { SecureRandom().nextBytes(it) }
+        override fun seal(aad: ByteArray, plain: ByteArray) = AesGcmEnvelopeCipher(key).seal(aad, plain)
+        override fun open(aad: ByteArray, sealed: ByteArray) = AesGcmEnvelopeCipher(key).open(aad, sealed)
+    }
+
+    private fun realCore(dir: File) = VaultCore(
+        FileVaultStore(File(dir, "vault.bin")),
+        pepper(),
+        PinAttemptGuard(FileAttemptStorage(File(dir, "attempts.bin")), attempts()),
+        random,
+        100_000
+    )
+
+    private fun tempDir(): File = File(context.cacheDir, "vault-test-${System.nanoTime()}").also { it.mkdirs() }
+
+    private fun sameVmk(a: VaultSession, b: VaultSession): Boolean {
+        val fileKey = ByteArray(32).also { random.nextBytes(it) }
+        val wrapped = a.keyWrapper().wrap(fileKey, "probe".toByteArray())
+
+        return try {
+            b.keyWrapper().unwrap(wrapped, "probe".toByteArray()).contentEquals(fileKey)
+        } catch (e: java.io.IOException) {
+            false
+        }
+    }
+
+    @Test
+    fun wrongPinsNeverDeleteOrRegenerateRealKeystoreKeys() {
+        val dir = tempDir()
+        val core = realCore(dir)
+        val original = core.setup("123456".toCharArray(), SoftDevice())
+        val pepperBefore = pepper().hmac("probe".toByteArray())
+        val attemptsBefore = attempts().hmac("probe".toByteArray())
+        val record = File(dir, "vault.bin").readBytes()
+
+        repeat(3) {
+            assertEquals(VaultError.WRONG_PIN, errorOf { core.unlockWithPin("000000".toCharArray()) })
+        }
+
+        assertArrayEquals(pepperBefore, pepper().hmac("probe".toByteArray()))
+        assertArrayEquals(attemptsBefore, attempts().hmac("probe".toByteArray()))
+        assertArrayEquals(record, File(dir, "vault.bin").readBytes())
+        assertTrue(sameVmk(original, core.unlockWithPin("123456".toCharArray())))
+    }
+
+    @Test
+    fun attemptLockoutSurvivesRecreationWithTheRealKeystoreMac() {
+        val dir = tempDir()
+        val core = realCore(dir)
+
+        core.setup("123456".toCharArray(), SoftDevice())
+
+        repeat(5) {
+            assertEquals(VaultError.WRONG_PIN, errorOf { core.unlockWithPin("000000".toCharArray()) })
+        }
+
+        val recreated = realCore(dir)
+
+        assertEquals(VaultError.LOCKED_OUT, errorOf { recreated.unlockWithPin("123456".toCharArray()) })
+    }
+
+    @Test
+    fun aLostPepperKeyIsAKeystoreLevelMissingKeyNotAWrongPin() {
+        val dir = tempDir()
+        val core = realCore(dir)
+
+        core.setup("123456".toCharArray(), SoftDevice())
+        pepper().delete()
+
+        assertEquals(VaultError.PEPPER_MISSING, errorOf { core.unlockWithPin("123456".toCharArray()) })
+        assertEquals(VaultStatus.PEPPER_MISSING, core.status())
+        assertFalse(pepper().exists())
+    }
+
+    // ---------------- مفتاح الجهاز (يتطلب قفل شاشة آمنًا) ----------------
+
+    @Test
+    fun deviceKeyCreationIsRefusedWithoutASecureLockScreen() {
+        shell("locksettings clear --old $testPin")
+        assumeTrue("this image has a secure lock screen that the test cannot clear", !isDeviceSecure())
+
+        assertEquals(VaultError.NO_SECURE_LOCK_SCREEN, errorOf { deviceKey().create() })
+        assertFalse(deviceKey().exists())
+    }
+
+    @Test
+    fun deviceKeyIsAuthenticationBoundAndNotExportable() {
+        requireLockScreen()
+        deviceKey().create()
+
+        val key = androidKeyStore().getKey(deviceAlias, null) as SecretKey
+
+        assertNull(key.encoded)
+
+        val info = SecretKeyFactory.getInstance(key.algorithm, "AndroidKeyStore").getKeySpec(key, KeyInfo::class.java)
+            as KeyInfo
+
+        assertTrue(info.isUserAuthenticationRequired)
+        assertEquals(KeystoreDeviceKey.DEFAULT_VALIDITY_SECONDS, info.userAuthenticationValidityDurationSeconds)
+    }
+
+    @Test
+    fun anExistingDeviceKeyIsNeverReplacedSilently() {
+        requireLockScreen()
+        deviceKey().create()
+
+        assertEquals(VaultError.ALREADY_INITIALIZED, errorOf { deviceKey().create() })
+    }
+
+    @Test
+    fun deviceKeyIsUnusableOnceTheAuthenticationWindowHasExpired() {
+        requireLockScreen()
+
+        val key = deviceKey(validity = 1)
+
+        key.create()
+        Thread.sleep(2_500)
+
+        assertEquals(VaultError.AUTH_REQUIRED, errorOf { key.cipher().seal("a".toByteArray(), ByteArray(32)) })
+    }
+
+    @Test
+    fun aFailedCredentialVerificationDoesNotAuthorizeTheKey() {
+        requireLockScreen()
+
+        val key = deviceKey(validity = 1)
+
+        key.create()
+        Thread.sleep(2_500)
+        shell("locksettings verify --old 000000")
+
+        assertEquals(VaultError.AUTH_REQUIRED, errorOf { key.cipher().seal("a".toByteArray(), ByteArray(32)) })
+    }
+
+    @Test
+    fun aMissingDeviceKeyIsKeyMissing() {
+        assertEquals(VaultError.KEY_MISSING, errorOf { deviceKey().cipher().seal("a".toByteArray(), ByteArray(32)) })
+        assertEquals(VaultError.KEY_MISSING, errorOf { deviceKey().cipher().open("a".toByteArray(), ByteArray(60)) })
+    }
+
+    @Test
+    fun deviceKeyWrapsAndUnwrapsTheVmkAfterAuthentication() {
+        requireLockScreen()
+
+        val key = deviceKey()
+
+        key.create()
+        authenticateOrSkip(key)
+
+        val vmk = ByteArray(32).also { random.nextBytes(it) }
+        val aad = "aad".toByteArray()
+        val sealed = key.cipher().seal(aad, vmk)
+
+        assertEquals(12 + 32 + 16, sealed.size)
+        assertArrayEquals(vmk, key.cipher().open(aad, sealed))
+
+        val tampered = sealed.copyOf()
+        tampered[20] = (tampered[20].toInt() xor 1).toByte()
+
+        assertEquals(VaultError.ENVELOPE_CORRUPT, errorOf { key.cipher().open(aad, tampered) })
+        assertEquals(VaultError.ENVELOPE_CORRUPT, errorOf { key.cipher().open("other".toByteArray(), sealed) })
+    }
+
+    @Test
+    fun theAuthenticationWindowExpiresAfterItsValidity() {
+        requireLockScreen()
+
+        val key = deviceKey(validity = 3)
+
+        key.create()
+        authenticateOrSkip(key)
+
+        key.cipher().seal("a".toByteArray(), ByteArray(32))
+        Thread.sleep(4_500)
+
+        assertEquals(VaultError.AUTH_REQUIRED, errorOf { key.cipher().seal("a".toByteArray(), ByteArray(32)) })
+    }
+
+    @Test
+    fun theThirtySecondWindowHoldsAndThenExpires() {
+        requireLockScreen()
+
+        val key = deviceKey()
+
+        key.create()
+        authenticateOrSkip(key)
+
+        Thread.sleep(20_000)
+        key.cipher().seal("a".toByteArray(), ByteArray(32))
+
+        Thread.sleep(12_000)
+
+        assertEquals(VaultError.AUTH_REQUIRED, errorOf { key.cipher().seal("a".toByteArray(), ByteArray(32)) })
+    }
+
+    @Test
+    fun removingTheLockScreenInvalidatesOrRemovesTheDeviceKey() {
+        requireLockScreen()
+
+        val key = deviceKey()
+
+        key.create()
+
+        shell("locksettings clear --old $testPin")
+        lockScreenSetByTest = false
+        assumeTrue("the lock screen could not be removed on this image", !isDeviceSecure())
+
+        val error = errorOf { key.cipher().seal("a".toByteArray(), ByteArray(32)) }
+
+        // يختلف سلوك الإصدارات: إبطال صريح أو حذف المفتاح؛ كلاهما يجب ألا يُعرض كرقم خاطئ أو مصادقة مطلوبة.
+        assertTrue("unexpected error $error", error == VaultError.KEY_INVALIDATED || error == VaultError.KEY_MISSING)
+    }
+
+    // ---------------- تكامل الخزنة مع مفتاح الجهاز الحقيقي ----------------
+
+    @Test
+    fun resettingThePinThroughTheRealDeviceKeyKeepsTheVmk() {
+        requireLockScreen()
+
+        val dir = tempDir()
+        val key = deviceKey()
+
+        key.create()
+        authenticateOrSkip(key)
+
+        val core = realCore(dir)
+        val original = core.setup("123456".toCharArray(), key.cipher())
+
+        authenticateOrSkip(key)
+
+        val reset = core.resetPin(key.cipher(), "999999".toCharArray())
+
+        assertTrue(sameVmk(original, reset))
+        assertTrue(sameVmk(original, core.unlockWithPin("999999".toCharArray())))
+        assertEquals(VaultError.WRONG_PIN, errorOf { core.unlockWithPin("123456".toCharArray()) })
+    }
+
+    @Test
+    fun aFailedDeviceAuthenticationNeverResetsThePinOrChangesTheRecord() {
+        requireLockScreen()
+
+        val dir = tempDir()
+        val key = deviceKey(validity = 1)
+
+        key.create()
+        authenticateOrSkip(key)
+
+        val core = realCore(dir)
+
+        core.setup("123456".toCharArray(), key.cipher())
+
+        val record = File(dir, "vault.bin").readBytes()
+
+        Thread.sleep(2_500)
+
+        assertEquals(VaultError.AUTH_REQUIRED, errorOf { core.resetPin(key.cipher(), "999999".toCharArray()) })
+        assertArrayEquals(record, File(dir, "vault.bin").readBytes())
+        assertTrue(core.unlockWithPin("123456".toCharArray()).isOpen)
+    }
+}

@@ -1,0 +1,555 @@
+package com.arabicsmart.keyboard
+
+import com.arabicsmart.keyboard.vault.PinAttemptGuard
+import com.arabicsmart.keyboard.vault.VaultCore
+import com.arabicsmart.keyboard.vault.VaultError
+import com.arabicsmart.keyboard.vault.VaultException
+import com.arabicsmart.keyboard.vault.VaultRecord
+import com.arabicsmart.keyboard.vault.VaultSession
+import com.arabicsmart.keyboard.vault.VaultStatus
+import java.security.SecureRandom
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
+import org.junit.Test
+
+/**
+ * 8.2-A2 — منطق الخزنة بأغلفتها (VMK + PIN Envelope + Device Envelope). بدائل JCE لـKeystore؛
+ * هذه الاختبارات لا تثبت سلوك Android Keystore (انظر اختبارات Instrumentation).
+ */
+class VaultCoreTest {
+
+    private val random = SecureRandom()
+
+    private val store = MemoryVaultStore()
+    private val pepper = SoftHmacKey(VaultErrorHolder.PEPPER)
+    private val attemptsKey = SoftHmacKey(VaultErrorHolder.KEY)
+    private val attempts = MemoryAttemptStorage()
+    private val clock = FakeClock()
+    private val device = SoftDeviceCipher()
+
+    private fun guard() = PinAttemptGuard(attempts, attemptsKey, clock)
+
+    private fun core(iterations: Int = 100_000) = VaultCore(store, pepper, guard(), random, iterations)
+
+    private fun pin(text: String = "123456") = text.toCharArray()
+
+    private fun errorOf(block: () -> Unit): VaultError {
+        try {
+            block()
+        } catch (e: VaultException) {
+            return e.error
+        }
+
+        fail("expected VaultException")
+        throw IllegalStateException()
+    }
+
+    /** يثبت أن لجلستين نفس VMK: ما غلّفته إحداهما تفكه الأخرى. */
+    private fun sameVmk(a: VaultSession, b: VaultSession): Boolean {
+        val fileKey = ByteArray(32).also { random.nextBytes(it) }
+        val aad = "probe".toByteArray()
+        val wrapped = a.keyWrapper().wrap(fileKey, aad)
+
+        return try {
+            b.keyWrapper().unwrap(wrapped, aad).contentEquals(fileKey)
+        } catch (e: java.io.IOException) {
+            false
+        }
+    }
+
+    private fun setupVault(core: VaultCore = core()): VaultSession = core.setup(pin(), device)
+
+    // ---------------- الإعداد والفتح ----------------
+
+    @Test
+    fun statusBeforeAndAfterSetup() {
+        val core = core()
+
+        assertEquals(VaultStatus.UNINITIALIZED, core.status())
+
+        val session = setupVault(core)
+
+        assertEquals(VaultStatus.LOCKED, core.status())
+        assertEquals(VaultStatus.UNLOCKED, core.status(open = true))
+        assertEquals(VaultStatus.DEVICE_KEY_MISSING, core.status(deviceKeyExists = false))
+        assertTrue(session.isOpen)
+    }
+
+    @Test
+    fun theCorrectPinOpensTheVaultWithTheSameVmk() {
+        val core = core()
+        val first = setupVault(core)
+        val second = core.unlockWithPin(pin())
+
+        assertTrue(sameVmk(first, second))
+    }
+
+    @Test
+    fun aWrongPinIsRejectedWithoutASession() {
+        val core = core()
+        setupVault(core)
+
+        assertEquals(VaultError.WRONG_PIN, errorOf { core.unlockWithPin(pin("654321")) })
+    }
+
+    @Test
+    fun aMalformedPinIsRejectedAndNotCountedAsAFailure() {
+        val core = core()
+        setupVault(core)
+
+        val before = guard().snapshot().failures
+
+        assertEquals(VaultError.INVALID_PIN, errorOf { core.unlockWithPin(pin("12345")) })
+        assertEquals(VaultError.INVALID_PIN, errorOf { core.unlockWithPin(pin("abcdef")) })
+        assertEquals(before, guard().snapshot().failures)
+    }
+
+    @Test
+    fun thePinArrayIsWipedAfterUse() {
+        val core = core()
+        val pinArray = pin()
+
+        core.setup(pinArray, device)
+
+        assertTrue(pinArray.all { it == '\u0000' })
+
+        val attempt = pin()
+        core.unlockWithPin(attempt)
+
+        assertTrue(attempt.all { it == '\u0000' })
+
+        val wrong = pin("000000")
+
+        try {
+            core.unlockWithPin(wrong)
+        } catch (e: VaultException) {
+            // المتوقع.
+        }
+
+        assertTrue(wrong.all { it == '\u0000' })
+    }
+
+    @Test
+    fun setupNeverOverwritesAnExistingVault() {
+        val core = core()
+        val first = setupVault(core)
+        val snapshot = store.data!!.copyOf()
+
+        assertEquals(VaultError.ALREADY_INITIALIZED, errorOf { core.setup(pin("111111"), device) })
+        assertArrayEquals(snapshot, store.data)
+        assertTrue(sameVmk(first, core.unlockWithPin(pin())))
+    }
+
+    @Test
+    fun aCorruptExistingRecordIsNeverReplacedBySetup() {
+        store.data = ByteArray(40) { 7 }
+        val core = core()
+
+        assertEquals(VaultError.ALREADY_INITIALIZED, errorOf { core.setup(pin(), device) })
+        assertEquals(VaultStatus.ENVELOPE_CORRUPT, core.status())
+        assertEquals(VaultError.ENVELOPE_CORRUPT, errorOf { core.unlockWithPin(pin()) })
+        assertArrayEquals(ByteArray(40) { 7 }, store.data)
+    }
+
+    @Test
+    fun unlockingAnUninitializedVaultDoesNotCreateOne() {
+        val core = core()
+
+        assertEquals(VaultError.NOT_INITIALIZED, errorOf { core.unlockWithPin(pin()) })
+        assertEquals(VaultError.NOT_INITIALIZED, errorOf { core.unlockWithDevice(device) })
+        assertEquals(null, store.data)
+    }
+
+    @Test
+    fun setupFailingOnTheDeviceSideLeavesNoVaultBehind() {
+        val core = core()
+        device.failure = VaultError.AUTH_REQUIRED
+
+        assertEquals(VaultError.AUTH_REQUIRED, errorOf { core.setup(pin(), device) })
+        assertEquals(null, store.data)
+        assertEquals(VaultStatus.UNINITIALIZED, core.status())
+
+        device.failure = null
+        val session = core.setup(pin(), device)
+
+        assertTrue(session.isOpen)
+    }
+
+    // ---------------- تغيير الرقم ----------------
+
+    @Test
+    fun changingThePinKeepsTheVmkAndTheDeviceEnvelope() {
+        val core = core()
+        val original = setupVault(core)
+        val before = VaultRecord.decode(store.data!!)
+
+        core.changePin(pin("123456"), pin("246810"))
+
+        val after = VaultRecord.decode(store.data!!)
+
+        assertArrayEquals(before.deviceEnvelope, after.deviceEnvelope)
+        assertFalse(before.pinEnvelope.contentEquals(after.pinEnvelope))
+        assertTrue(sameVmk(original, core.unlockWithPin(pin("246810"))))
+    }
+
+    @Test
+    fun theOldPinFailsAfterAChangeAndTheNewOneWorks() {
+        val core = core()
+        setupVault(core)
+
+        core.changePin(pin("123456"), pin("246810"))
+
+        assertEquals(VaultError.WRONG_PIN, errorOf { core.unlockWithPin(pin("123456")) })
+        assertTrue(core.unlockWithPin(pin("246810")).isOpen)
+    }
+
+    @Test
+    fun changingThePinNeedsTheOldOne() {
+        val core = core()
+        setupVault(core)
+        val snapshot = store.data!!.copyOf()
+
+        assertEquals(VaultError.WRONG_PIN, errorOf { core.changePin(pin("000000"), pin("246810")) })
+        assertArrayEquals(snapshot, store.data)
+        assertTrue(core.unlockWithPin(pin("123456")).isOpen)
+    }
+
+    @Test
+    fun changingThePinUsesAFreshSaltAndNeverTouchesContent() {
+        val core = core()
+        setupVault(core)
+        val before = VaultRecord.decode(store.data!!).pinEnvelope
+
+        core.changePin(pin("123456"), pin("123456"))
+
+        val after = VaultRecord.decode(store.data!!).pinEnvelope
+
+        // الرقم نفسه لكن ملح جديد ⇒ غلاف مختلف.
+        assertFalse(before.contentEquals(after))
+        assertTrue(core.unlockWithPin(pin("123456")).isOpen)
+    }
+
+    @Test
+    fun aFailedStoreWriteDuringAChangeLeavesTheOldPinWorking() {
+        val core = core()
+        setupVault(core)
+        val snapshot = store.data!!.copyOf()
+
+        store.failWrites = true
+
+        assertEquals(VaultError.STORE_FAILURE, errorOf { core.changePin(pin("123456"), pin("246810")) })
+
+        store.failWrites = false
+
+        assertArrayEquals(snapshot, store.data)
+        assertTrue(core.unlockWithPin(pin("123456")).isOpen)
+        assertEquals(VaultError.WRONG_PIN, errorOf { core.unlockWithPin(pin("246810")) })
+    }
+
+    // ---------------- الاستعادة بمصادقة الجهاز ----------------
+
+    @Test
+    fun theDeviceEnvelopeOpensTheSameVmkWithoutThePin() {
+        val core = core()
+        val original = setupVault(core)
+
+        assertTrue(sameVmk(original, core.unlockWithDevice(device)))
+    }
+
+    @Test
+    fun resettingThePinThroughTheDeviceKeepsTheVmk() {
+        val core = core()
+        val original = setupVault(core)
+
+        val reset = core.resetPin(device, pin("999999"))
+
+        assertTrue(sameVmk(original, reset))
+        assertTrue(sameVmk(original, core.unlockWithPin(pin("999999"))))
+        assertEquals(VaultError.WRONG_PIN, errorOf { core.unlockWithPin(pin("123456")) })
+    }
+
+    @Test
+    fun aFailedDeviceAuthenticationChangesNothing() {
+        val core = core()
+        setupVault(core)
+        val snapshot = store.data!!.copyOf()
+
+        for (failure in listOf(
+            VaultError.AUTH_REQUIRED,
+            VaultError.AUTH_CANCELED,
+            VaultError.AUTH_FAILED,
+            VaultError.KEY_INVALIDATED,
+            VaultError.KEY_MISSING
+        )) {
+            device.failure = failure
+
+            assertEquals(failure, errorOf { core.resetPin(device, pin("999999")) })
+            assertEquals(failure, errorOf { core.unlockWithDevice(device) })
+            assertArrayEquals(snapshot, store.data)
+        }
+
+        device.failure = null
+
+        assertTrue(core.unlockWithPin(pin("123456")).isOpen)
+    }
+
+    @Test
+    fun anInvalidatedDeviceKeyDoesNotBlockThePinPath() {
+        val core = core()
+        setupVault(core)
+        device.failure = VaultError.KEY_INVALIDATED
+
+        assertTrue(core.unlockWithPin(pin("123456")).isOpen)
+        assertEquals(VaultError.KEY_INVALIDATED, errorOf { core.unlockWithDevice(device) })
+    }
+
+    @Test
+    fun aDifferentDeviceKeyCannotOpenTheDeviceEnvelope() {
+        val core = core()
+        setupVault(core)
+
+        assertEquals(VaultError.ENVELOPE_CORRUPT, errorOf { core.unlockWithDevice(SoftDeviceCipher()) })
+        assertEquals(VaultError.ENVELOPE_CORRUPT, errorOf { core.resetPin(SoftDeviceCipher(), pin("999999")) })
+    }
+
+    @Test
+    fun resettingThroughTheDeviceResetsTheFailureCounter() {
+        val core = core()
+        setupVault(core)
+
+        repeat(6) {
+            try {
+                core.unlockWithPin(pin("000000"))
+            } catch (e: VaultException) {
+                // متوقع.
+            }
+        }
+
+        assertTrue(guard().snapshot().failures >= 5)
+
+        core.resetPin(device, pin("999999"))
+
+        assertEquals(0, guard().snapshot().failures)
+    }
+
+    // ---------------- فقد Pepper ----------------
+
+    @Test
+    fun aLostPepperIsADistinctErrorNotAWrongPinAndIsNotCounted() {
+        val core = core()
+        setupVault(core)
+
+        pepper.lose()
+
+        val before = guard().snapshot().failures
+
+        assertEquals(VaultError.PEPPER_MISSING, errorOf { core.unlockWithPin(pin()) })
+        assertEquals(before, guard().snapshot().failures)
+        assertEquals(VaultStatus.PEPPER_MISSING, core.status())
+    }
+
+    @Test
+    fun aLostPepperStillAllowsTheDevicePathAndRecoveryRecreatesIt() {
+        val core = core()
+        val original = setupVault(core)
+        val snapshot = store.data!!.copyOf()
+
+        pepper.lose()
+
+        assertTrue(sameVmk(original, core.unlockWithDevice(device)))
+        assertArrayEquals(snapshot, store.data)
+
+        val recovered = core.resetPin(device, pin("777777"))
+
+        assertTrue(pepper.exists())
+        assertTrue(sameVmk(original, recovered))
+        assertTrue(sameVmk(original, core.unlockWithPin(pin("777777"))))
+    }
+
+    @Test
+    fun aLostPepperIsNeverReplacedSilentlyByUnlockOrSetup() {
+        val core = core()
+        setupVault(core)
+
+        pepper.lose()
+
+        errorOf { core.unlockWithPin(pin()) }
+        errorOf { core.setup(pin(), device) }
+
+        assertFalse(pepper.exists())
+    }
+
+    @Test
+    fun aLostAttemptsKeyBlocksThePinPathButNotTheDevicePath() {
+        val core = core()
+        setupVault(core)
+
+        attemptsKey.lose()
+
+        assertEquals(VaultError.KEY_MISSING, errorOf { core.unlockWithPin(pin()) })
+        assertTrue(core.unlockWithDevice(device).isOpen)
+
+        core.resetPin(device, pin("888888"))
+
+        assertTrue(core.unlockWithPin(pin("888888")).isOpen)
+    }
+
+    // ---------------- تلف الأغلفة ----------------
+
+    @Test
+    fun aTamperedPinEnvelopeIsRejectedAndTheDevicePathStillWorks() {
+        val core = core()
+        val original = setupVault(core)
+        val record = VaultRecord.decode(store.data!!)
+        val bad = record.pinEnvelope.copyOf()
+        bad[bad.size - 5] = (bad[bad.size - 5].toInt() xor 0x01).toByte()
+        store.data = VaultRecord(bad, record.deviceEnvelope).encode()
+
+        assertEquals(VaultError.WRONG_PIN, errorOf { core.unlockWithPin(pin()) })
+        assertTrue(sameVmk(original, core.unlockWithDevice(device)))
+    }
+
+    @Test
+    fun aTamperedDeviceEnvelopeIsRejectedAndThePinPathStillWorks() {
+        val core = core()
+        val original = setupVault(core)
+        val record = VaultRecord.decode(store.data!!)
+        val bad = record.deviceEnvelope.copyOf()
+        bad[bad.size - 5] = (bad[bad.size - 5].toInt() xor 0x01).toByte()
+        store.data = VaultRecord(record.pinEnvelope, bad).encode()
+
+        assertEquals(VaultError.ENVELOPE_CORRUPT, errorOf { core.unlockWithDevice(device) })
+        assertTrue(sameVmk(original, core.unlockWithPin(pin())))
+    }
+
+    @Test
+    fun envelopesOfDifferentVaultsAreInconsistent() {
+        val core = core()
+        setupVault(core)
+        val record = VaultRecord.decode(store.data!!)
+
+        val otherStore = MemoryVaultStore()
+        val otherCore = VaultCore(otherStore, SoftHmacKey().also { it.create() }, guard(), random, 100_000)
+        otherCore.setup(pin(), SoftDeviceCipher())
+
+        val other = VaultRecord.decode(otherStore.data!!)
+
+        store.data = VaultRecord(record.pinEnvelope, other.deviceEnvelope).encode()
+
+        assertEquals(VaultStatus.ENVELOPE_CORRUPT, core.status())
+        assertEquals(VaultError.ENVELOPE_CORRUPT, errorOf { core.unlockWithPin(pin()) })
+    }
+
+    @Test
+    fun garbageOrTruncatedRecordsAreCorrupt() {
+        val core = core()
+        setupVault(core)
+        val good = store.data!!
+
+        for (bad in listOf(ByteArray(0), ByteArray(5), good.copyOf(good.size - 1), good.copyOf(good.size + 1))) {
+            store.data = bad
+
+            assertEquals(VaultStatus.ENVELOPE_CORRUPT, core.status())
+            assertEquals(VaultError.ENVELOPE_CORRUPT, errorOf { core.unlockWithPin(pin()) })
+        }
+    }
+
+    @Test
+    fun anUnsupportedKdfVersionOrIterationsInAStoredEnvelopeIsRefusedWithoutDeriving() {
+        val core = core()
+        setupVault(core)
+        val record = VaultRecord.decode(store.data!!)
+
+        val badVersion = record.pinEnvelope.copyOf()
+        badVersion[28] = 2
+        store.data = VaultRecord(badVersion, record.deviceEnvelope).encode()
+
+        assertEquals(VaultError.UNSUPPORTED_VERSION, errorOf { core.unlockWithPin(pin()) })
+
+        val badIterations = record.pinEnvelope.copyOf()
+        java.nio.ByteBuffer.wrap(badIterations).putInt(29, 5)
+        store.data = VaultRecord(badIterations, record.deviceEnvelope).encode()
+
+        assertEquals(VaultError.INVALID_PARAMS, errorOf { core.unlockWithPin(pin()) })
+    }
+
+    // ---------------- حفظ المفاتيح عند الفشل ----------------
+
+    @Test
+    fun wrongPinsNeverDeleteOrRegenerateKeysOrChangeTheRecord() {
+        val core = core()
+        val original = setupVault(core)
+        val snapshot = store.data!!.copyOf()
+        val probe = pepper.hmac(ByteArray(4))
+
+        repeat(3) {
+            assertEquals(VaultError.WRONG_PIN, errorOf { core.unlockWithPin(pin("000000")) })
+        }
+
+        assertTrue(pepper.exists())
+        assertArrayEquals(probe, pepper.hmac(ByteArray(4)))
+        assertArrayEquals(snapshot, store.data)
+        assertTrue(sameVmk(original, core.unlockWithPin(pin("123456"))))
+    }
+
+    // ---------------- ترحيل المحاولات عبر العمليات ----------------
+
+    @Test
+    fun theAttemptDelayAppliesToPinUnlockButNotToTheDevicePath() {
+        val core = core()
+        setupVault(core)
+
+        repeat(5) {
+            assertEquals(VaultError.WRONG_PIN, errorOf { core.unlockWithPin(pin("000000")) })
+        }
+
+        // الخامسة فاشلة ⇒ تأخير 30 ثانية؛ حتى الرقم الصحيح يُرفض أثناءه.
+        val locked = try {
+            core.unlockWithPin(pin("123456"))
+            null
+        } catch (e: VaultException) {
+            e
+        }
+
+        assertNotNull(locked)
+        assertEquals(VaultError.LOCKED_OUT, locked!!.error)
+        assertEquals(30_000L, locked.retryAfterMillis)
+
+        // مصادقة الجهاز لا تتأثر بالتأخير.
+        assertTrue(core.unlockWithDevice(device).isOpen)
+
+        clock.now += 30_000L
+
+        assertTrue(core.unlockWithPin(pin("123456")).isOpen)
+        assertEquals(0, guard().snapshot().failures)
+    }
+
+    @Test
+    fun noAmountOfWrongAttemptsDeletesTheVault() {
+        val core = core()
+        val original = setupVault(core)
+        val snapshot = store.data!!.copyOf()
+
+        repeat(25) {
+            clock.now += 1_000_000L
+
+            errorOf { core.unlockWithPin(pin("000000")) }
+        }
+
+        assertArrayEquals(snapshot, store.data)
+
+        clock.now += 1_000_000L
+
+        assertTrue(sameVmk(original, core.unlockWithPin(pin("123456"))))
+    }
+}
+
+/** أنواع أخطاء المفاتيح المستخدمة في بدائل الاختبار (تطابق ما يستخدمه Keystore الفعلي). */
+private object VaultErrorHolder {
+    val PEPPER = VaultError.PEPPER_MISSING
+    val KEY = VaultError.KEY_MISSING
+}
