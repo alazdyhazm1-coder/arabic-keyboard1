@@ -26,10 +26,17 @@ jobs:
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v6
         with:
-          gradle-version: "9.8.1"
+          gradle-version: "9.9.3"
 
-      - name: Show Gradle version
-        run: gradle --version
+      - name: Verify selected Gradle version
+        shell: bash
+        run: |
+          echo "Gradle executable: $(command -v gradle)"
+          gradle --version | tee /tmp/gradle-version.txt
+          if ! grep -Fxq "Gradle 9.9.3" /tmp/gradle-version.txt; then
+            echo "::error::Expected Gradle 9.9.3, but a different Gradle version is active."
+            exit 1
+          fi
 
       - name: Set up Android SDK
         uses: android-actions/setup-android@v4
