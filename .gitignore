@@ -1,0 +1,9 @@
+# Android signing material — never commit private keys or encoded copies
+*.jks
+*.keystore
+*.p12
+*.pfx
+*.jks.base64.txt
+*.keystore.base64.txt
+/arabic-smart-keyboard-signing/
+/signing/
