@@ -97,6 +97,15 @@ jobs:
       - name: Check out source
         uses: actions/checkout@v7
 
+      - name: Free disk space for the emulator
+        shell: bash
+        run: |
+          echo "Before cleanup:"
+          df -h /
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          echo "After cleanup:"
+          df -h /
+
       - name: Set up Java
         uses: actions/setup-java@v6
         with:
@@ -126,6 +135,9 @@ jobs:
       - name: Install SDK packages
         run: sdkmanager "platforms;android-35" "build-tools;36.0.0"
 
+      - name: Compile instrumentation tests before booting the emulator
+        run: gradle --no-daemon :app:assembleDebugAndroidTest
+
       - name: Enable KVM
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
@@ -140,6 +152,15 @@ jobs:
           arch: x86_64
           disable-animations: true
           script: gradle --no-daemon :app:connectedDebugAndroidTest
+
+      - name: Diagnostics after a failed emulator run
+        if: failure()
+        shell: bash
+        run: |
+          df -h /
+          ls -la ~/.android/avd 2>/dev/null || true
+          ls -la ~/.android/avd/test.avd 2>/dev/null || true
+          ps aux | grep -i "[e]mulator" || true
 
       - name: Summarize instrumentation results (API ${{ matrix.api-level }})
         if: always()
