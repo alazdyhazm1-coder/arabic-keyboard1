@@ -6,6 +6,7 @@ import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.KeyProperties
 import android.security.keystore.UserNotAuthenticatedException
 import java.security.GeneralSecurityException
+import java.security.UnrecoverableKeyException
 import java.security.KeyStore
 import javax.crypto.AEADBadTagException
 import javax.crypto.Cipher
@@ -35,6 +36,7 @@ private fun keyStore(): KeyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply 
 internal fun mapKeystoreException(e: Throwable): VaultException {
     var cause: Throwable? = e
     var depth = 0
+    var keyCannotBeRecovered = false
 
     while (cause != null && depth < 8) {
         when (cause) {
@@ -45,10 +47,19 @@ internal fun mapKeystoreException(e: Throwable): VaultException {
                 return VaultException(VaultError.AUTH_REQUIRED, "user authentication required")
             is AEADBadTagException ->
                 return VaultException(VaultError.ENVELOPE_CORRUPT, "authentication failed")
+            is UnrecoverableKeyException -> keyCannotBeRecovered = true
         }
 
         cause = cause.cause
         depth++
+    }
+
+    // AndroidKeyStore distinguishes an absent alias (getKey() returns null, handled as KEY_MISSING)
+    // from an existing entry whose key blob cannot be recovered (UnrecoverableKeyException).
+    // The latter occurs, for example, after the secure lock screen is removed and its protected
+    // key material is discarded. Do not collapse this state into a generic CRYPTO_FAILURE.
+    if (keyCannotBeRecovered) {
+        return VaultException(VaultError.KEY_INVALIDATED, "keystore key is no longer recoverable")
     }
 
     return VaultException(VaultError.CRYPTO_FAILURE, "keystore operation failed")
