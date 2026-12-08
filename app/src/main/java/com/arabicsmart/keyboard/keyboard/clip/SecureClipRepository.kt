@@ -1,0 +1,637 @@
+package com.arabicsmart.keyboard.clip
+
+import com.arabicsmart.keyboard.crypto.CryptoException
+import com.arabicsmart.keyboard.crypto.KeyWrapper
+import com.arabicsmart.keyboard.vault.VaultSession
+import java.io.IOException
+import java.security.SecureRandom
+
+/** نقاط تسلسل الكتابة/الترحيل (لاختبارات الانقطاع). في الإنتاج الخطّاف فارغ. */
+fun interface StepHook {
+    fun at(point: String)
+
+    companion object {
+        val NONE = StepHook { }
+    }
+}
+
+object SecurePoints {
+    const val AFTER_RESERVE = "after_reserve"
+    const val AFTER_TEMP_WRITE = "after_temp_write"
+    const val AFTER_COMMIT = "after_commit"
+    const val AFTER_VERIFY = "after_verify"
+    const val AFTER_META = "after_meta"
+    const val AFTER_ACTIVATE = "after_activate"
+
+    const val MIG_AFTER_BEGIN = "mig_after_begin"
+    const val MIG_AFTER_TEMP_WRITE = "mig_after_temp_write"
+    const val MIG_AFTER_COMMIT = "mig_after_commit"
+    const val MIG_AFTER_VERIFY = "mig_after_verify"
+    const val MIG_AFTER_ACTIVATE = "mig_after_activate"
+    const val MIG_AFTER_SOURCE_DELETE = "mig_after_source_delete"
+
+    val CREATE_POINTS = listOf(AFTER_RESERVE, AFTER_TEMP_WRITE, AFTER_COMMIT, AFTER_VERIFY, AFTER_META, AFTER_ACTIVATE)
+
+    val MIGRATE_POINTS = listOf(
+        MIG_AFTER_BEGIN,
+        MIG_AFTER_TEMP_WRITE,
+        MIG_AFTER_COMMIT,
+        MIG_AFTER_VERIFY,
+        MIG_AFTER_ACTIVATE,
+        MIG_AFTER_SOURCE_DELETE
+    )
+}
+
+/** مواد قفل مقطع جديد: DEK وغلافه (يُجهَّزان من مسار المصادقة، الدفعة C). */
+class LockMaterial(val dek: ByteArray, val dekWrap: ByteArray)
+
+sealed class SecureSaveResult {
+    data class Saved(val id: Long) : SecureSaveResult()
+    data class Duplicate(val id: Long) : SecureSaveResult()
+    data class Rejected(val violation: ClipLimits.Violation) : SecureSaveResult()
+    data class Denied(val reason: ClipAccessDeniedException.Reason) : SecureSaveResult()
+    object Failed : SecureSaveResult()
+}
+
+sealed class MigrateResult {
+    object Migrated : MigrateResult()
+    object NotMigratable : MigrateResult()
+    object Failed : MigrateResult()
+    data class Denied(val reason: ClipAccessDeniedException.Reason) : MigrateResult()
+}
+
+class DeleteReport(val deleted: List<Long>, val skippedLocked: Int)
+
+/** عرض مقطع في القائمة؛ [content] null عند الحجب (مقفل/لا جلسة/غير مقروء). */
+class SecureClipView(val meta: ClipMeta, val content: ClipMetaPlain?, val status: Status) {
+    enum class Status { VISIBLE, HIDDEN_LOCKED, HIDDEN_NO_SESSION, UNREADABLE }
+}
+
+class SecureReconcileReport(
+    val plan: ClipReconcilerV3.Plan,
+    val activated: List<Long>,
+    val aborted: List<Long>,
+    val deferred: List<Long>,
+    val corrupt: List<Long>
+)
+
+/**
+ * مستودع التخزين المشفر (8.2-B1): ينشئ مقاطع مشفرة بتسلسل D3، يقرأها بالصيغة المسجلة لا بالتخمين،
+ * يحجب البيانات الوصفية، ويمرر كل وصول عبر [ClipAccessAuthority]. لا يغيّر سلوك [ClipRepository]
+ * القائم للمقاطع القديمة. يُستدعى من خيط واحد.
+ *
+ * ما لا يفعله في B1 (دفعات لاحقة): ترحيل جماعي، تعديل نص مقطع مشفر، قفل مقطع قائم، مسودات، مشاركة.
+ */
+class SecureClipRepository(
+    private val storage: ClipStorage,
+    private val rows: SecureRowStorage,
+    private val legacyBodies: ClipBodies,
+    private val enc: EncryptedBodies,
+    private val authority: ClipAccessAuthority,
+    private val legacyHasher: (String) -> String,
+    private val clock: () -> Long,
+    private val random: SecureRandom = SecureRandom(),
+    private val hook: StepHook = StepHook.NONE
+) {
+
+    // ---------------- الإنشاء (D3) ----------------
+
+    /**
+     * التسلسل الإلزامي: (1) حجز المعرّف بسجل PENDING/إنشاء في معاملة قصيرة، (2) معرّف ملف عشوائي،
+     * (3) كتابة الملف المشفر خارج المعاملات بـfsync، (4) نقل ذري، (5) تحقق كامل من الكتل ومطابقة
+     * النص، (6) تشفير البيانات الوصفية، (7) ACTIVE في معاملة قصيرة. لا يظهر السجل قبل ACTIVE.
+     * عند فشل عادي يُنظَّف المؤقت والملف والسجل المعلق؛ عند انقطاع حقيقي تتولى المصالحة.
+     */
+    fun createClip(text: String, session: VaultSession?, lock: LockMaterial? = null): SecureSaveResult {
+        val stats = ClipLimits.statsOf(text)
+
+        ClipLimits.checkPerClip(stats)?.let {
+            return SecureSaveResult.Rejected(it)
+        }
+
+        val keys = try {
+            authority.keysForNew(0L, session, lock?.dek)
+        } catch (e: ClipAccessDeniedException) {
+            return SecureSaveResult.Denied(e.reason)
+        }
+
+        keys.use { k ->
+            val hash = SecureContentHasher.hash(k.hashKey, text)
+
+            if (lock == null) {
+                findDuplicate(text, hash, k)?.let {
+                    return SecureSaveResult.Duplicate(it)
+                }
+            }
+
+            ClipLimits.checkCapacity(stats, storage.count(), usedBytes(), true)?.let {
+                return SecureSaveResult.Rejected(it)
+            }
+
+            return writeNew(text, stats, hash, k, lock)
+        }
+    }
+
+    private fun writeNew(
+        text: String,
+        stats: ClipLimits.TextStats,
+        hash: String,
+        k: ClipKeys,
+        lock: LockMaterial?
+    ): SecureSaveResult {
+        val now = clock()
+        val fileId = randomBytes(16)
+        val dest = enc.newFileName()
+        var id = -1L
+        var activated = false
+
+        try {
+            id = storage.inTransaction { rows.reserveCreate(now, fileId, dest, lock != null) }
+            hook.at(SecurePoints.AFTER_RESERVE)
+
+            val bytes = text.toByteArray(Charsets.UTF_8)
+
+            enc.writeTemp(dest, id, fileId, bytes, k.wrapper)
+            hook.at(SecurePoints.AFTER_TEMP_WRITE)
+
+            enc.commit(dest)
+            hook.at(SecurePoints.AFTER_COMMIT)
+
+            verifyFile(dest, id, k.wrapper, bytes)
+            hook.at(SecurePoints.AFTER_VERIFY)
+
+            val blob = ClipMetaCodec.seal(metaOf(text, stats, hash), k.metaKey, id, fileId, random)
+            hook.at(SecurePoints.AFTER_META)
+
+            val ok = storage.inTransaction { rows.activateCreate(id, blob, lock?.dekWrap) }
+
+            if (!ok) {
+                throw IllegalStateException("activation rejected")
+            }
+
+            activated = true
+            hook.at(SecurePoints.AFTER_ACTIVATE)
+
+            return SecureSaveResult.Saved(id)
+        } catch (e: Exception) {
+            if (!activated) {
+                ClipReconcileExecutor.quietly { enc.deleteTemp(dest) }
+                ClipReconcileExecutor.quietly { enc.delete(dest) }
+
+                if (id >= 0L) {
+                    val reserved = id
+                    ClipReconcileExecutor.quietly { storage.inTransaction { rows.deletePendingCreate(reserved) } }
+                }
+
+                return SecureSaveResult.Failed
+            }
+
+            return SecureSaveResult.Saved(id)
+        }
+    }
+
+    private fun metaOf(text: String, stats: ClipLimits.TextStats, hash: String): ClipMetaPlain {
+        val preview = UnicodeText.preview(text)
+
+        return ClipMetaPlain(
+            preview,
+            ClipPreview.tailForStore(text, stats.codePoints, preview),
+            stats.lines,
+            stats.codePoints,
+            stats.bytes,
+            hash
+        )
+    }
+
+    private fun verifyFile(dest: String, id: Long, wrapper: KeyWrapper, expected: ByteArray) {
+        enc.open(dest, id, wrapper).use { source ->
+            if (source.length != expected.size.toLong()) {
+                throw CryptoException("length mismatch")
+            }
+
+            if (expected.isNotEmpty()) {
+                val back = ClipStreams.readRange(source, 0L, source.length) { false }
+                    ?: throw CryptoException("unreadable")
+
+                if (!back.contentEquals(expected)) {
+                    throw CryptoException("content mismatch")
+                }
+            }
+        }
+    }
+
+    private fun usedBytes(): Long {
+        var total = storage.totalBytes()
+
+        for (meta in storage.all()) {
+            if (meta.storageState == StorageState.ACTIVE) {
+                total += enc.peekHeader(meta.bodyFile)?.plainLength ?: 0L
+            }
+        }
+
+        return total
+    }
+
+    /** اكتشاف التكرار في المقاطع المسموح بالوصول إليها فقط؛ لا يلمس المقفلة ولا يفكها. */
+    private fun findDuplicate(text: String, hash: String, keys: ClipKeys): Long? {
+        storage.findByHash(legacyHasher(text))?.let {
+            if (!it.locked) {
+                return it.id
+            }
+        }
+
+        for (meta in storage.all()) {
+            if (meta.storageState != StorageState.ACTIVE || meta.locked) {
+                continue
+            }
+
+            val secure = rows.readSecure(meta.id) ?: continue
+            val blob = secure.metaBlob ?: continue
+            val fileId = secure.fileId ?: continue
+
+            val plain = try {
+                ClipMetaCodec.open(blob, keys.metaKey, meta.id, fileId)
+            } catch (e: CryptoException) {
+                continue
+            }
+
+            if (plain.contentHash == hash) {
+                return meta.id
+            }
+        }
+
+        return null
+    }
+
+    // ---------------- القراءة والعرض ----------------
+
+    fun list(session: VaultSession?): List<SecureClipView> = storage.all().map { viewOf(it, session) }
+
+    private fun viewOf(meta: ClipMeta, session: VaultSession?): SecureClipView {
+        if (meta.storageState != StorageState.ACTIVE) {
+            val legacy = ClipMetaPlain(meta.preview, meta.previewTail, meta.lineCount, meta.charCount, meta.byteCount, "")
+
+            return SecureClipView(meta, if (meta.locked) null else legacy, if (meta.locked) hiddenStatus(meta) else VISIBLE)
+        }
+
+        val keys = try {
+            authority.openKeys(meta, session)
+        } catch (e: ClipAccessDeniedException) {
+            return SecureClipView(meta, null, hiddenStatus(meta))
+        }
+
+        keys.use { k ->
+            val secure = rows.readSecure(meta.id)
+            val blob = secure?.metaBlob
+            val fileId = secure?.fileId
+
+            if (blob == null || fileId == null) {
+                return SecureClipView(meta, null, SecureClipView.Status.UNREADABLE)
+            }
+
+            return try {
+                SecureClipView(meta, ClipMetaCodec.open(blob, k.metaKey, meta.id, fileId), VISIBLE)
+            } catch (e: CryptoException) {
+                SecureClipView(meta, null, SecureClipView.Status.UNREADABLE)
+            }
+        }
+    }
+
+    private fun hiddenStatus(meta: ClipMeta) =
+        if (meta.locked) SecureClipView.Status.HIDDEN_LOCKED else SecureClipView.Status.HIDDEN_NO_SESSION
+
+    /**
+     * نص مقطع. يرمي [ClipAccessDeniedException] دون تصريح/جلسة، و[IOException] عند فشل مصادقة الكتل
+     * أو فقد الملف (لا بيانات جزئية). الصيغة تُختار من حالة التخزين المسجلة.
+     */
+    fun readText(id: Long, session: VaultSession?): String? {
+        val source = openBody(id, session) ?: return null
+
+        source.use {
+            val length = it.length
+            val bytes = ClipStreams.readRange(it, 0L, length) { false } ?: throw IOException("unreadable")
+
+            return String(bytes, Charsets.UTF_8)
+        }
+    }
+
+    fun openBody(id: Long, session: VaultSession?): ClipByteSource? {
+        val meta = storage.get(id) ?: return null
+
+        authority.requireAccess(meta)
+
+        if (meta.storageState != StorageState.ACTIVE) {
+            return legacyBodies.openSource(meta.bodyFile)
+        }
+
+        val keys = authority.openKeys(meta, session)
+
+        try {
+            return AccessScopedSource(enc.open(meta.bodyFile, meta.id, keys.wrapper), keys)
+        } catch (e: Exception) {
+            keys.close()
+            throw e
+        }
+    }
+
+    // ---------------- الحذف ----------------
+
+    /** يحذف المسموح به فقط؛ المقفل بلا تصريح لا يُمس ويُعاد عدده. */
+    fun deleteMany(ids: Collection<Long>): DeleteReport {
+        val metas = ids.distinct().mapNotNull { storage.get(it) }
+        val allowed = metas.filter { authority.isAllowed(it) }
+        val skipped = metas.size - allowed.size
+
+        if (allowed.isNotEmpty()) {
+            storage.inTransaction { storage.deleteMany(allowed.map { it.id }) }
+        }
+
+        for (meta in allowed) {
+            authority.revoke(meta.id)
+            ClipReconcileExecutor.quietly { deleteFilesOf(meta) }
+        }
+
+        return DeleteReport(allowed.map { it.id }, skipped)
+    }
+
+    /** حذف فردي؛ يرمي [ClipAccessDeniedException] لمقطع مقفل بلا تصريح. */
+    fun delete(id: Long) {
+        val meta = storage.get(id) ?: return
+
+        authority.requireAccess(meta)
+        deleteMany(listOf(id))
+    }
+
+    fun deleteUnpinned(): DeleteReport = deleteMany(storage.all().filter { !it.pinned }.map { it.id })
+
+    private fun deleteFilesOf(meta: ClipMeta) {
+        if (meta.storageState == StorageState.ACTIVE) {
+            enc.delete(meta.bodyFile)
+        } else {
+            legacyBodies.deleteBody(meta.bodyFile)
+            meta.pendingDest?.let {
+                enc.delete(it)
+                enc.deleteTemp(it)
+            }
+        }
+    }
+
+    // ---------------- ترحيل مقطع واحد (أساس B2) ----------------
+
+    /**
+     * ترحيل مقطع قديم واحد: PENDING/ترحيل ← كتابة وتحقق ← ACTIVE ← حذف المصدر القديم بعد الاعتماد فقط.
+     * أي فشل قبل الاعتماد يُرجع المقطع إلى LEGACY ويترك المصدر القديم سليمًا. ليس ترحيلًا جماعيًا.
+     */
+    fun migrateOne(id: Long, session: VaultSession?): MigrateResult {
+        val meta = storage.get(id) ?: return MigrateResult.NotMigratable
+
+        if (meta.storageState != StorageState.LEGACY_PLAINTEXT || meta.locked) {
+            return MigrateResult.NotMigratable
+        }
+
+        val text = legacyBodies.readText(meta.bodyFile) ?: return MigrateResult.Failed
+
+        val keys = try {
+            authority.keysForNew(id, session, null)
+        } catch (e: ClipAccessDeniedException) {
+            return MigrateResult.Denied(e.reason)
+        }
+
+        keys.use { k ->
+            val stats = ClipLimits.statsOf(text)
+            val bytes = text.toByteArray(Charsets.UTF_8)
+            val fileId = randomBytes(16)
+            val dest = enc.newFileName()
+            val source = meta.bodyFile
+            var activated = false
+
+            val begun = storage.inTransaction { rows.beginMigration(id, fileId, source, dest) }
+
+            if (!begun) {
+                return MigrateResult.Failed
+            }
+
+            try {
+                hook.at(SecurePoints.MIG_AFTER_BEGIN)
+
+                enc.writeTemp(dest, id, fileId, bytes, k.wrapper)
+                hook.at(SecurePoints.MIG_AFTER_TEMP_WRITE)
+
+                enc.commit(dest)
+                hook.at(SecurePoints.MIG_AFTER_COMMIT)
+
+                verifyFile(dest, id, k.wrapper, bytes)
+                hook.at(SecurePoints.MIG_AFTER_VERIFY)
+
+                val hash = SecureContentHasher.hash(k.hashKey, text)
+                val blob = ClipMetaCodec.seal(metaOf(text, stats, hash), k.metaKey, id, fileId, random)
+                val ok = storage.inTransaction { rows.activateMigration(id, blob) }
+
+                if (!ok) {
+                    throw IllegalStateException("activation rejected")
+                }
+
+                activated = true
+                hook.at(SecurePoints.MIG_AFTER_ACTIVATE)
+            } catch (e: Exception) {
+                if (!activated) {
+                    ClipReconcileExecutor.quietly { storage.inTransaction { rows.abortMigration(id) } }
+                    ClipReconcileExecutor.quietly { enc.deleteTemp(dest) }
+                    ClipReconcileExecutor.quietly { enc.delete(dest) }
+
+                    return MigrateResult.Failed
+                }
+            }
+
+            // المصدر القديم لا يُحذف إلا بعد اعتماد النسخة المشفرة.
+            ClipReconcileExecutor.quietly { legacyBodies.deleteBody(source) }
+            hook.at(SecurePoints.MIG_AFTER_SOURCE_DELETE)
+
+            return MigrateResult.Migrated
+        }
+    }
+
+    // ---------------- المصالحة العميقة ----------------
+
+    /**
+     * مصالحة كاملة: الجزء الآمن بلا مفاتيح، ثم إتمام/إجهاض العمليات المعلقة بتحقق فعلي بالمفاتيح.
+     * بلا جلسة (أو لمقطع مقفل بلا تصريح) تبقى العمليات المعلقة كما هي ولا يُحذف شيء بسببها.
+     * null عند تعذر قراءة أحد المجلدين.
+     */
+    fun reconcile(session: VaultSession?): SecureReconcileReport? {
+        val legacyFiles = legacyBodies.listFiles() ?: return null
+        val encFiles = enc.list() ?: return null
+
+        val plan = ClipReconcilerV3.plan(
+            storage.allIncludingHidden(),
+            legacyFiles,
+            encFiles,
+            { name, temp -> enc.peekHeader(name, temp) },
+            clock()
+        )
+
+        ClipReconcileExecutor.executeKeyless(plan, storage, rows, legacyBodies, enc)
+
+        val activated = ArrayList<Long>()
+        val aborted = ArrayList<Long>(plan.abortMigrations)
+        val deferred = ArrayList<Long>()
+        val corrupt = ArrayList<Long>()
+
+        for (id in plan.needsKey) {
+            val meta = storage.getIncludingHidden(id) ?: continue
+
+            if (meta.locked) {
+                deferred.add(id)
+                continue
+            }
+
+            val keys = try {
+                authority.keysForNew(id, session, null)
+            } catch (e: ClipAccessDeniedException) {
+                deferred.add(id)
+                continue
+            }
+
+            keys.use { k ->
+                when (completePending(meta, k)) {
+                    Outcome.ACTIVATED -> activated.add(id)
+                    Outcome.ABORTED -> aborted.add(id)
+                    Outcome.CORRUPT -> corrupt.add(id)
+                    Outcome.DEFERRED -> deferred.add(id)
+                }
+            }
+        }
+
+        return SecureReconcileReport(plan, activated, aborted, deferred, corrupt)
+    }
+
+    private enum class Outcome { ACTIVATED, ABORTED, CORRUPT, DEFERRED }
+
+    private fun completePending(meta: ClipMeta, k: ClipKeys): Outcome {
+        val id = meta.id
+        val dest = meta.pendingDest ?: meta.bodyFile
+        val fileId = rows.readSecure(id)?.fileId ?: return Outcome.CORRUPT
+
+        val destText = decodeDestination(id, dest, meta.fileIdHex, k)
+
+        if (meta.pendingKind == PendingKind.CREATE) {
+            if (destText == null) {
+                return Outcome.CORRUPT
+            }
+
+            return if (activate(id, destText, fileId, k, migrate = false)) Outcome.ACTIVATED else Outcome.CORRUPT
+        }
+
+        val sourceText = ClipReconcileExecutor.run { legacyBodies.readText(meta.pendingSource ?: meta.bodyFile) }
+
+        if (destText != null && (sourceText == null || sourceText == destText)) {
+            val ok = activate(id, destText, fileId, k, migrate = true)
+
+            if (ok) {
+                ClipReconcileExecutor.quietly { legacyBodies.deleteBody(meta.pendingSource ?: meta.bodyFile) }
+            }
+
+            return if (ok) Outcome.ACTIVATED else Outcome.CORRUPT
+        }
+
+        if (sourceText != null) {
+            // المصدر القديم سليم والوجهة غير صالحة/مختلفة: إجهاض آمن إلى LEGACY.
+            ClipReconcileExecutor.quietly { storage.inTransaction { rows.abortMigration(id) } }
+            ClipReconcileExecutor.quietly { enc.deleteTemp(dest) }
+            ClipReconcileExecutor.quietly { enc.delete(dest) }
+
+            return Outcome.ABORTED
+        }
+
+        // لا مصدر ولا وجهة صالحة: لا حذف ولا إجهاض (قد تكون آخر نسخة).
+        return Outcome.CORRUPT
+    }
+
+    /** يفك الوجهة (أو المؤقت فيُنقل بعد التحقق) ويعيد نصها، أو null إن لم تكن صالحة لهذا السجل. */
+    private fun decodeDestination(id: Long, dest: String, fileIdHex: String?, k: ClipKeys): String? {
+        try {
+            if (!enc.exists(dest)) {
+                if (!enc.tempExists(dest)) {
+                    return null
+                }
+
+                val tempHeader = enc.peekHeader(dest, true)
+
+                if (tempHeader == null || tempHeader.clipId != id || tempHeader.fileIdHex != fileIdHex) {
+                    return null
+                }
+
+                val tempText = enc.openTemp(dest, id, k.wrapper).use { source ->
+                    val bytes = ClipStreams.readRange(source, 0L, source.length) { false } ?: return null
+                    String(bytes, Charsets.UTF_8)
+                }
+
+                enc.commit(dest)
+
+                return tempText
+            }
+
+            val header = enc.peekHeader(dest)
+
+            if (header == null || header.clipId != id || header.fileIdHex != fileIdHex || !header.sizeConsistent) {
+                return null
+            }
+
+            return enc.open(dest, id, k.wrapper).use { source ->
+                val bytes = ClipStreams.readRange(source, 0L, source.length) { false } ?: return null
+                String(bytes, Charsets.UTF_8)
+            }
+        } catch (e: IOException) {
+            return null
+        }
+    }
+
+    private fun activate(id: Long, text: String, fileId: ByteArray, k: ClipKeys, migrate: Boolean): Boolean {
+        return try {
+            val stats = ClipLimits.statsOf(text)
+            val blob = ClipMetaCodec.seal(metaOf(text, stats, SecureContentHasher.hash(k.hashKey, text)), k.metaKey, id, fileId, random)
+
+            storage.inTransaction {
+                if (migrate) rows.activateMigration(id, blob) else rows.activateCreate(id, blob, null)
+            }
+        } catch (e: Exception) {
+            false
+        }
+    }
+
+    private fun randomBytes(size: Int): ByteArray {
+        val bytes = ByteArray(size)
+        random.nextBytes(bytes)
+
+        return bytes
+    }
+
+    private companion object {
+        val VISIBLE = SecureClipView.Status.VISIBLE
+    }
+}
+
+/** مصدر يفحص صلاحية الوصول عند كل قراءة: بعد سحب التصريح أو إغلاق الجلسة تُرفض القراءة. */
+private class AccessScopedSource(
+    private val inner: ClipByteSource,
+    private val keys: ClipKeys
+) : ClipByteSource {
+
+    override val length: Long get() = inner.length
+
+    override fun read(position: Long, buffer: ByteArray, offset: Int, count: Int): Int {
+        if (!keys.isValid()) {
+            throw CryptoException("access revoked")
+        }
+
+        return inner.read(position, buffer, offset, count)
+    }
+
+    override fun close() {
+        try {
+            inner.close()
+        } finally {
+            keys.close()
+        }
+    }
+}

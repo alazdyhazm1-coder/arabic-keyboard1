@@ -9,8 +9,21 @@ class ClipRepository(
     private val storage: ClipStorage,
     private val bodies: ClipBodies,
     private val hasher: (String) -> String,
-    private val clock: () -> Long
+    private val clock: () -> Long,
+    /**
+     * التفويض المركزي للمقاطع المقفلة فرديًا (8.2-B1). بدونه (null) يُعامَل كل مقطع مقفل كمحجوب: لا قراءة
+     * ولا تعديل ولا حذف ولا تثبيت ولا تسجيل إجراء عليه.
+     */
+    private val authority: ClipAccessAuthority? = null,
+    /** ملفات الأجسام المشفرة، لحذفها مع سجلاتها وللمصالحة؛ null = لا مقاطع مشفرة معروفة. */
+    private val enc: EncryptedBodies? = null
 ) {
+
+    /** هل تُسمح العملية التنظيمية على [meta]؟ المقفل يتطلب تصريحًا صالحًا لمعرّفه من [authority]. */
+    private fun allowed(meta: ClipMeta): Boolean = !meta.locked || authority?.hasGrant(meta.id) == true
+
+    /** المقاطع المشفرة النشطة لا يقرؤها هذا المستودع (تُقرأ عبر SecureClipRepository بمفاتيحها). */
+    private fun isEncrypted(meta: ClipMeta): Boolean = meta.storageState == StorageState.ACTIVE
 
     /**
      * تسلسل الحفظ الذري: ملف مؤقت ثم إعادة تسمية ذرية ثم سجل القاعدة.
@@ -89,6 +102,11 @@ class ClipRepository(
      */
     fun updateText(id: Long, text: String): UpdateResult {
         val meta = storage.get(id) ?: return UpdateResult.NotFound
+
+        if (isEncrypted(meta) || !allowed(meta)) {
+            return UpdateResult.Failed
+        }
+
         val stats = ClipLimits.statsOf(text)
 
         ClipLimits.checkPerClip(stats)?.let {
@@ -257,7 +275,9 @@ class ClipRepository(
 
         return try {
             storage.inTransaction {
-                if (storage.get(id) == null) {
+                val existing = storage.get(id)
+
+                if (existing == null || !allowed(existing)) {
                     false
                 } else {
                     val stamp = ClipOrdering.nextActionStamp(storage.maxActionAt(), clock())
@@ -335,6 +355,11 @@ class ClipRepository(
 
     fun readText(id: Long): String? {
         val meta = storage.get(id) ?: return null
+
+        if (isEncrypted(meta) || !allowed(meta)) {
+            return null
+        }
+
         return bodies.readText(meta.bodyFile)
     }
 
@@ -343,6 +368,11 @@ class ClipRepository(
     /** مصدر بايتات جسم المقطع للعارض (قراءة نطاقية/تدفقية)؛ null إن لم يوجد. يغلقه المستدعي. */
     fun openBody(id: Long): ClipByteSource? {
         val meta = storage.get(id) ?: return null
+
+        if (isEncrypted(meta) || !allowed(meta)) {
+            return null
+        }
+
         return bodies.openSource(meta.bodyFile)
     }
 
@@ -364,6 +394,10 @@ class ClipRepository(
     private fun applyPinChange(id: Long, pinned: Boolean): Boolean {
         val all = storage.all()
         val meta = all.firstOrNull { it.id == id } ?: return false
+
+        if (!allowed(meta)) {
+            return false
+        }
 
         if (meta.pinned == pinned) {
             return true
@@ -395,8 +429,25 @@ class ClipRepository(
     fun delete(id: Long) {
         val meta = storage.get(id) ?: return
 
+        if (!allowed(meta)) {
+            return
+        }
+
         storage.delete(id)
-        quietly { bodies.deleteBody(meta.bodyFile) }
+        quietly { deleteFilesOf(meta) }
+    }
+
+    /** يحذف ملفات المقطع حسب حالته المسجلة (قديم صريح أو مشفر أو ترحيل معلق). */
+    private fun deleteFilesOf(meta: ClipMeta) {
+        if (isEncrypted(meta)) {
+            enc?.delete(meta.bodyFile)
+        } else {
+            bodies.deleteBody(meta.bodyFile)
+            meta.pendingDest?.let {
+                enc?.delete(it)
+                enc?.deleteTemp(it)
+            }
+        }
     }
 
     fun deleteMany(ids: Collection<Long>) {
@@ -408,40 +459,66 @@ class ClipRepository(
      * فشل المعاملة يرمي ولا يحذف أي صف ولا أي ملف. فشل حذف ملف بعد نجاحها لا يعيد الصفوف؛
      * تتولى reconcile() الملفات اليتيمة. يعيد المعرّفات المحذوفة فعلًا (لتنظيف مسوداتها).
      */
-    fun deleteManyIds(ids: Collection<Long>): List<Long> {
-        val metas = ids.distinct().mapNotNull { storage.get(it) }
+    fun deleteManyIds(ids: Collection<Long>): List<Long> = deleteManyReport(ids).deleted
+
+    /**
+     * كما [deleteManyIds] لكن المقاطع المقفلة فرديًا بلا تصريح لا تُحذف (حتى لو كانت غير مثبتة) ويُعاد
+     * عددها في [DeleteReport.skippedLocked]؛ لا يتجاوز الحذف الجماعي التفويض المركزي.
+     */
+    fun deleteManyReport(ids: Collection<Long>): DeleteReport {
+        val found = ids.distinct().mapNotNull { storage.get(it) }
+        val metas = found.filter { allowed(it) }
+        val skipped = found.size - metas.size
 
         if (metas.isEmpty()) {
-            return emptyList()
+            return DeleteReport(emptyList(), skipped)
         }
 
         storage.inTransaction { storage.deleteMany(metas.map { it.id }) }
 
         for (meta in metas) {
-            quietly { bodies.deleteBody(meta.bodyFile) }
+            quietly { deleteFilesOf(meta) }
         }
 
-        return metas.map { it.id }
+        return DeleteReport(metas.map { it.id }, skipped)
     }
 
     /** حذف كل غير المثبتة؛ يعيد عددها. المثبتة لا تُمسّ. */
     fun deleteUnpinned(): Int = deleteUnpinnedIds().size
 
     /** كما [deleteUnpinned] لكن يعيد المعرّفات المحذوفة. المثبتات ومسوداتها لا تدخل القائمة أبدًا. */
-    fun deleteUnpinnedIds(): List<Long> =
-        deleteManyIds(storage.all().filter { !it.pinned }.map { it.id })
+    fun deleteUnpinnedIds(): List<Long> = deleteUnpinnedReport().deleted
+
+    /** كما [deleteUnpinnedIds] مع عدد المقاطع المقفلة التي لم تُحذف. */
+    fun deleteUnpinnedReport(): DeleteReport =
+        deleteManyReport(storage.all().filter { !it.pinned }.map { it.id })
 
     /** معرّفات صفوف الحافظة الحالية (لتخطيط تنظيف المسودات اليتيمة). */
     fun rowIds(): Set<Long> = storage.all().map { it.id }.toSet()
 
     fun clearAll() {
-        storage.deleteAll()
-        quietly { bodies.deleteAllFiles() }
+        if (!ClipReconcilerV3.hasV3Rows(storage.allIncludingHidden())) {
+            storage.deleteAll()
+            quietly { bodies.deleteAllFiles() }
+
+            return
+        }
+
+        // توجد مقاطع بحالات 8.2: لا حذف شامل أعمى؛ المقفل بلا تصريح يبقى، وتُحذف ملفات كل مقطع بحسب حالته.
+        deleteManyReport(storage.all().map { it.id })
     }
 
     /** مصالحة اليتامى (تُستدعى عند بدء الخدمة). لا تعمل إن تعذرت قراءة مجلد الملفات. */
     fun reconcile() {
         val files = bodies.listFiles() ?: return
+        val all = storage.allIncludingHidden()
+
+        if (ClipReconcilerV3.hasV3Rows(all)) {
+            reconcileV3(files, all)
+
+            return
+        }
+
         val rows = storage.all().associate { it.id to it.bodyFile }
         val plan = ClipReconciler.plan(rows, files, clock())
 
@@ -456,6 +533,19 @@ class ClipRepository(
         for (name in plan.tempFilesToDelete) {
             quietly { bodies.deleteTemp(name) }
         }
+    }
+
+    /**
+     * مصالحة بوجود صفوف 8.2 (مشفرة/معلقة): لا تُنفَّذ إلا بقائمة الملفات المشفرة، وإلا لا يُحذف شيء إطلاقًا
+     * (حالة غير مفهومة لا تتحول إلى حذف). الجزء الذي يحتاج مفاتيح يتولاه [SecureClipRepository.reconcile].
+     */
+    private fun reconcileV3(files: List<ClipReconciler.FileInfo>, all: List<ClipMeta>) {
+        val e = enc ?: return
+        val encFiles = e.list() ?: return
+
+        val plan = ClipReconcilerV3.plan(all, files, encFiles, { name, temp -> e.peekHeader(name, temp) }, clock())
+
+        ClipReconcileExecutor.executeKeyless(plan, storage, storage as? SecureRowStorage, bodies, e)
     }
 
     private inline fun quietly(block: () -> Unit) {

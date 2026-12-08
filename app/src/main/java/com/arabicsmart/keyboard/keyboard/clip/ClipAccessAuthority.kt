@@ -1,0 +1,234 @@
+package com.arabicsmart.keyboard.clip
+
+import com.arabicsmart.keyboard.crypto.AesGcm
+import com.arabicsmart.keyboard.crypto.CryptoException
+import com.arabicsmart.keyboard.crypto.KeyWrapper
+import com.arabicsmart.keyboard.vault.KeyPurpose
+import com.arabicsmart.keyboard.vault.PurposeKeys
+import com.arabicsmart.keyboard.vault.VaultException
+import com.arabicsmart.keyboard.vault.VaultSession
+import com.arabicsmart.keyboard.vault.purposeKey
+import java.io.Closeable
+import java.security.SecureRandom
+
+/** رفض وصول مركزي. لا يحمل نصًا ولا مفتاحًا. */
+class ClipAccessDeniedException(val reason: Reason, message: String? = null) : Exception(message ?: reason.name) {
+
+    enum class Reason {
+        /** المقطع ليس بصيغة مشفرة نشطة (لا يُفتح بمفاتيح الخزنة). */
+        NOT_ENCRYPTED,
+
+        /** لا جلسة خزنة مفتوحة لمقطع غير مقفل فرديًا. */
+        NO_SESSION,
+
+        /** مقطع مقفل فرديًا بلا تصريح وصول له. */
+        NO_GRANT,
+
+        /** انتهت مدة تصريح الوصول. */
+        GRANT_EXPIRED
+    }
+}
+
+/**
+ * مفاتيح فتح مقطع واحد بعد نجاح التفويض المركزي. قصيرة العمر: يُغلقها من فتحها (تُمسح مفاتيح الغرض).
+ * [isValid] تُفحص عند كل قراءة لاحقة: بعد سحب التصريح أو إغلاق الجلسة تُرفض العمليات.
+ */
+class ClipKeys internal constructor(
+    val clipId: Long,
+    internal val wrapper: KeyWrapper,
+    internal val metaKey: ByteArray,
+    internal val hashKey: ByteArray,
+    private val validity: () -> Boolean,
+    private val onClose: () -> Unit
+) : Closeable {
+
+    fun isValid(): Boolean = validity()
+
+    override fun close() {
+        metaKey.fill(0)
+        hashKey.fill(0)
+        onClose()
+    }
+}
+
+/**
+ * البوابة المركزية الوحيدة لصلاحيات المقاطع (D2-A). كل مسار يقرأ جسم مقطع مشفر أو بياناته الوصفية
+ * أو يعدّل مقطعًا مقفلًا يمر من هنا، على مستوى المستودع لا الواجهة.
+ *
+ * - المقطع غير المقفل: يتطلب جلسة خزنة مفتوحة (مفاتيحه من VMK).
+ * - المقطع المقفل فرديًا: يتطلب تصريح وصول مخصصًا لمعرّفه، يحمل DEK ذلك المقطع ومدة صلاحية.
+ *   VMK وحده لا يكفي. تصريح المقطع A لا يمنح B، ولا يوجد متغير عام «مفتوح».
+ * - التصريح يُمنح فقط من مسار المصادقة (الدفعة C) بعد التحقق من الرقم وفك DEK؛ ويُسحب بإغلاق عرض
+ *   المقطع أو انتهاء مدته أو [revokeAll] (القفل العام).
+ * مسارات الصيانة والخلفية والالتقاط لا تملك أي طريق جانبي: لا تستطيع فتح مفاتيح مقطع مقفل بلا تصريح.
+ */
+class ClipAccessAuthority(private val clock: () -> Long) {
+
+    private class Grant(val dek: ByteArray, val expiresAt: Long)
+
+    private val grants = HashMap<Long, Grant>()
+
+    /** يمنح تصريحًا لمقطع واحد (يُنسخ DEK ويُمسح عند السحب/الانتهاء). */
+    @Synchronized
+    fun grantLocked(clipId: Long, dek: ByteArray, ttlMillis: Long) {
+        require(dek.size == AesGcm.KEY_BYTES) { "dek must be 32 bytes" }
+        require(ttlMillis > 0L) { "ttl must be positive" }
+
+        revoke(clipId)
+        grants[clipId] = Grant(dek.copyOf(), clock() + ttlMillis)
+    }
+
+    @Synchronized
+    fun revoke(clipId: Long) {
+        grants.remove(clipId)?.dek?.fill(0)
+    }
+
+    /** يسحب كل التصاريح (القفل العام). */
+    @Synchronized
+    fun revokeAll() {
+        for (grant in grants.values) {
+            grant.dek.fill(0)
+        }
+
+        grants.clear()
+    }
+
+    /** هل لمعرّف المقطع تصريح وصول صالح الآن؟ (يسحب المنتهي). */
+    @Synchronized
+    fun hasGrant(clipId: Long): Boolean {
+        val grant = grants[clipId] ?: return false
+
+        if (clock() >= grant.expiresAt) {
+            grant.dek.fill(0)
+            grants.remove(clipId)
+
+            return false
+        }
+
+        return true
+    }
+
+    /**
+     * يتحقق دون فتح مفاتيح: المقطع المقفل يتطلب تصريحًا صالحًا لمعرّفه (للحذف والتثبيت والتعديل
+     * وتغيير حالة القفل والدمج وغيرها). المقطع غير المقفل لا يتطلب شيئًا هنا.
+     */
+    fun requireAccess(meta: ClipMeta) {
+        if (!meta.locked) {
+            return
+        }
+
+        if (!hasGrant(meta.id)) {
+            throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NO_GRANT, "locked clip requires access")
+        }
+    }
+
+    /** تحقق لا يرمي: هل يُسمح بالعملية التنظيمية على [meta] الآن؟ */
+    fun isAllowed(meta: ClipMeta): Boolean = !meta.locked || hasGrant(meta.id)
+
+    /** بوابة فتح المفاتيح لمقطع ACTIVE قائم. */
+    internal fun openKeys(meta: ClipMeta, session: VaultSession?): ClipKeys {
+        if (meta.storageState != StorageState.ACTIVE) {
+            throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NOT_ENCRYPTED, "clip is not encrypted")
+        }
+
+        return if (meta.locked) lockedKeys(meta.id) else vaultKeys(meta.id, session)
+    }
+
+    /** بوابة مفاتيح إنشاء مقطع جديد: غير مقفل (بجلسة) أو مقفل (بـDEK مُسلَّم من مسار مصادقة). */
+    internal fun keysForNew(clipId: Long, session: VaultSession?, lockDek: ByteArray?): ClipKeys =
+        if (lockDek != null) keysFromDek(clipId, lockDek.copyOf(), { true }) else vaultKeys(clipId, session)
+
+    private fun vaultKeys(clipId: Long, session: VaultSession?): ClipKeys {
+        if (session == null || !session.isOpen) {
+            throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NO_SESSION, "no open vault session")
+        }
+
+        try {
+            return ClipKeys(
+                clipId,
+                session.keyWrapper(),
+                session.purposeKey(KeyPurpose.METADATA),
+                session.purposeKey(KeyPurpose.CONTENT_HASH),
+                { session.isOpen },
+                {}
+            )
+        } catch (e: VaultException) {
+            throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NO_SESSION, "vault session closed")
+        }
+    }
+
+    private fun lockedKeys(clipId: Long): ClipKeys {
+        val dekCopy = synchronized(this) {
+            val grant = grants[clipId]
+                ?: throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NO_GRANT, "no access grant")
+
+            if (clock() >= grant.expiresAt) {
+                grant.dek.fill(0)
+                grants.remove(clipId)
+
+                throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.GRANT_EXPIRED, "grant expired")
+            }
+
+            grant.dek.copyOf()
+        }
+
+        return keysFromDek(clipId, dekCopy, { hasGrant(clipId) })
+    }
+
+    private fun keysFromDek(clipId: Long, dek: ByteArray, validity: () -> Boolean): ClipKeys {
+        val wrapper = DekKeyWrapper(dek, validity)
+
+        return ClipKeys(
+            clipId,
+            wrapper,
+            PurposeKeys.derive(dek, KeyPurpose.METADATA),
+            PurposeKeys.derive(dek, KeyPurpose.CONTENT_HASH),
+            validity,
+            { wrapper.wipe() }
+        )
+    }
+}
+
+/** مغلِّف مفاتيح ملفات بمفتاح DEK المقطع (لا VMK). يرفض الاستعمال إن لم يعد التصريح صالحًا. */
+private class DekKeyWrapper(
+    private var dek: ByteArray?,
+    private val validity: () -> Boolean,
+    private val random: SecureRandom = SecureRandom()
+) : KeyWrapper {
+
+    @Synchronized
+    fun wipe() {
+        dek?.fill(0)
+        dek = null
+    }
+
+    @Synchronized
+    private fun key(): ByteArray {
+        val k = dek
+
+        if (k == null || !validity()) {
+            throw CryptoException("access revoked")
+        }
+
+        return k
+    }
+
+    override fun wrap(fileKey: ByteArray, aad: ByteArray): ByteArray {
+        require(fileKey.size == AesGcm.KEY_BYTES) { "file key must be 32 bytes" }
+
+        val nonce = ByteArray(AesGcm.NONCE_BYTES)
+        random.nextBytes(nonce)
+
+        return nonce + AesGcm.seal(key(), nonce, aad, fileKey, 0, fileKey.size)
+    }
+
+    override fun unwrap(wrapped: ByteArray, aad: ByteArray): ByteArray {
+        if (wrapped.size != KeyWrapper.WRAPPED_BYTES) {
+            throw CryptoException("invalid wrapped key")
+        }
+
+        val nonce = wrapped.copyOfRange(0, AesGcm.NONCE_BYTES)
+
+        return AesGcm.open(key(), nonce, aad, wrapped, AesGcm.NONCE_BYTES, wrapped.size - AesGcm.NONCE_BYTES)
+    }
+}

@@ -77,6 +77,11 @@ jobs:
           CERT_SHA256="$(keytool -exportcert -keystore "$KEYSTORE_PATH" \
               -storepass "$ANDROID_KEYSTORE_PASSWORD" \
               -alias "$ANDROID_KEY_ALIAS" | sha256sum | awk '{print $1}')"
+          APPROVED_CERT_SHA256="5284b49d28dd510904cd19c4740c721009a7054d99923e6cbd777c9cc4e5fffb"
+          if [ "$CERT_SHA256" != "$APPROVED_CERT_SHA256" ]; then
+            echo "::error::The configured keystore certificate differs from the approved signing certificate."
+            exit 1
+          fi
           echo "ANDROID_KEYSTORE_PATH=$KEYSTORE_PATH" >> "$GITHUB_ENV"
           echo "Persistent signing certificate SHA-256: $CERT_SHA256"
           echo "- Persistent signing certificate SHA-256: \`$CERT_SHA256\`" >> "$GITHUB_STEP_SUMMARY"
@@ -120,6 +125,11 @@ jobs:
               -storepass "$ANDROID_KEYSTORE_PASSWORD" -alias "$ANDROID_KEY_ALIAS" | sha256sum | awk '{print $1}')"
           if [ -z "$APK_CERT_SHA256" ] || [ "$APK_CERT_SHA256" != "$KEY_CERT_SHA256" ]; then
             echo "::error::APK signer does not match the configured persistent keystore certificate."
+            exit 1
+          fi
+          APPROVED_CERT_SHA256="5284b49d28dd510904cd19c4740c721009a7054d99923e6cbd777c9cc4e5fffb"
+          if [ "$APK_CERT_SHA256" != "$APPROVED_CERT_SHA256" ]; then
+            echo "::error::APK signing certificate differs from the approved certificate."
             exit 1
           fi
           echo "APK SHA-256: $SHA"
@@ -223,6 +233,11 @@ jobs:
           CERT_SHA256="$(keytool -exportcert -keystore "$KEYSTORE_PATH" \
               -storepass "$ANDROID_KEYSTORE_PASSWORD" \
               -alias "$ANDROID_KEY_ALIAS" | sha256sum | awk '{print $1}')"
+          APPROVED_CERT_SHA256="5284b49d28dd510904cd19c4740c721009a7054d99923e6cbd777c9cc4e5fffb"
+          if [ "$CERT_SHA256" != "$APPROVED_CERT_SHA256" ]; then
+            echo "::error::The configured keystore certificate differs from the approved signing certificate."
+            exit 1
+          fi
           echo "ANDROID_KEYSTORE_PATH=$KEYSTORE_PATH" >> "$GITHUB_ENV"
           echo "Persistent signing certificate SHA-256: $CERT_SHA256"
           echo "- Persistent signing certificate SHA-256: \`$CERT_SHA256\`" >> "$GITHUB_STEP_SUMMARY"

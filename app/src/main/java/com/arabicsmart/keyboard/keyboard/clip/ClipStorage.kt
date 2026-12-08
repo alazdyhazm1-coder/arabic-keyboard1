@@ -37,6 +37,15 @@ interface ClipStorage {
     fun deleteMany(ids: Collection<Long>)
 
     fun <T> inTransaction(block: () -> T): T
+
+    /**
+     * كل الصفوف بما فيها سجلات PENDING/إنشاء المخفية (للمصالحة فقط). الافتراضي = [all]، فتبقى التنفيذات
+     * الوهمية القديمة (بلا حالات) صحيحة.
+     */
+    fun allIncludingHidden(): List<ClipMeta> = all()
+
+    /** صف بمعرّفه حتى لو كان مخفيًا (للمصالحة فقط). */
+    fun getIncludingHidden(id: Long): ClipMeta? = get(id)
 }
 
 /** واجهة ملفات نصوص المقاطع (ملف UTF-8 لكل مقطع). */

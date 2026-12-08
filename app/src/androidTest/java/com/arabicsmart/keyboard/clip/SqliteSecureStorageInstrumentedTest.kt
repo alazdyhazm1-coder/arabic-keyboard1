@@ -1,0 +1,648 @@
+package com.arabicsmart.keyboard.clip
+
+import android.content.ContentValues
+import android.content.Context
+import android.database.sqlite.SQLiteDatabase
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
+import com.arabicsmart.keyboard.vault.AesGcmEnvelopeCipher
+import com.arabicsmart.keyboard.vault.EnvelopeCipher
+import com.arabicsmart.keyboard.vault.FileAttemptStorage
+import com.arabicsmart.keyboard.vault.FileVaultStore
+import com.arabicsmart.keyboard.vault.KeystoreHmacKey
+import com.arabicsmart.keyboard.vault.PinAttemptGuard
+import com.arabicsmart.keyboard.vault.VaultCore
+import com.arabicsmart.keyboard.vault.VaultError
+import com.arabicsmart.keyboard.vault.VaultSession
+import java.io.File
+import java.security.SecureRandom
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
+import org.junit.Before
+import org.junit.Test
+import org.junit.runner.RunWith
+
+/**
+ * 8.2-B1 — اختبارات SQLite الفعلية على Android (API 29 وAPI 30 في CI): إنشاء المخطط 3، الترقية 2→3
+ * (وسلسلة 1→2→3)، الاحتفاظ بكل الصفوف والقيم، التراجع الذري عند الفشل، الاستئناف، انتقالات PENDING/ACTIVE،
+ * إخفاء PENDING، وعدم ظهور البيانات الحساسة صراحةً في ملف القاعدة لمقطع مشفر جديد.
+ * لا تعتمد على Python ولا على التخزين الوهمي.
+ */
+@RunWith(AndroidJUnit4::class)
+class SqliteSecureStorageInstrumentedTest {
+
+    private val context: Context = InstrumentationRegistry.getInstrumentation().targetContext
+    private val random = SecureRandom()
+    private val created = ArrayList<File>()
+
+    private val pepperAlias = "askb_b1_pepper"
+    private val attemptsAlias = "askb_b1_attempts"
+
+    private class V2Row(
+        val id: Long,
+        val created: Long,
+        val updated: Long,
+        val pinned: Int,
+        val pinPos: Int,
+        val lines: Int,
+        val chars: Int,
+        val bytes: Long,
+        val hash: String,
+        val preview: String,
+        val body: String,
+        val lastAction: Int,
+        val lastActionAt: Long,
+        val tail: String?
+    )
+
+    private val v2Rows = listOf(
+        V2Row(1, 1000, 2000, 1, 1, 3, 40, 80, "h1", "معاينة أولى 😀", "c1.txt", 1, 5000, "ذيل ١"),
+        V2Row(2, 1100, 2100, 0, 0, 1, 5, 5, "h2", "short", "c2.txt", 0, 0, null),
+        V2Row(3, 1200, 2200, 1, 2, 9, 900, 1800, "h3", "preview three", "c3.txt", 3, 6000, "")
+    )
+
+    @Before
+    fun cleanAliases() {
+        KeystoreHmacKey(pepperAlias, VaultError.PEPPER_MISSING).delete()
+        KeystoreHmacKey(attemptsAlias, VaultError.KEY_MISSING).delete()
+    }
+
+    @After
+    fun cleanUp() {
+        KeystoreHmacKey(pepperAlias, VaultError.PEPPER_MISSING).delete()
+        KeystoreHmacKey(attemptsAlias, VaultError.KEY_MISSING).delete()
+
+        for (f in created) {
+            f.deleteRecursively()
+        }
+    }
+
+    private fun dir(): File = File(context.cacheDir, "b1-${System.nanoTime()}").also {
+        it.mkdirs()
+        created.add(it)
+    }
+
+    private fun raw(file: File): SQLiteDatabase =
+        SQLiteDatabase.openDatabase(file.path, null, SQLiteDatabase.OPEN_READONLY)
+
+    private fun version(file: File): Int = raw(file).use { it.version }
+
+    private fun columns(file: File): Set<String> = raw(file).use { db ->
+        db.rawQuery("PRAGMA table_info(clips)", null).use { c ->
+            val names = HashSet<String>()
+
+            while (c.moveToNext()) {
+                names.add(c.getString(c.getColumnIndexOrThrow("name")))
+            }
+
+            names
+        }
+    }
+
+    private fun createV2(file: File) {
+        val db = SQLiteDatabase.openOrCreateDatabase(file, null)
+
+        try {
+            db.execSQL(ClipSchema.CREATE_TABLE_V2)
+            db.execSQL(ClipSchema.CREATE_ORDER_INDEX)
+            db.execSQL(ClipSchema.CREATE_HASH_INDEX)
+
+            for (r in v2Rows) {
+                val cv = ContentValues()
+                cv.put("id", r.id)
+                cv.put("created_at", r.created)
+                cv.put("updated_at", r.updated)
+                cv.put("pinned", r.pinned)
+                cv.put("pin_pos", r.pinPos)
+                cv.put("line_count", r.lines)
+                cv.put("char_count", r.chars)
+                cv.put("byte_count", r.bytes)
+                cv.put("content_hash", r.hash)
+                cv.put("preview", r.preview)
+                cv.put("body_file", r.body)
+                cv.put("last_action", r.lastAction)
+                cv.put("last_action_at", r.lastActionAt)
+
+                if (r.tail == null) cv.putNull("preview_tail") else cv.put("preview_tail", r.tail)
+
+                db.insertOrThrow("clips", null, cv)
+            }
+
+            db.version = ClipSchema.VERSION_2
+        } finally {
+            db.close()
+        }
+    }
+
+    private fun assertV2RowsPreserved(storage: SqliteClipStorage) {
+        val rows = storage.all().associateBy { it.id }
+
+        assertEquals(v2Rows.size, rows.size)
+
+        for (r in v2Rows) {
+            val m = rows[r.id]!!
+
+            assertEquals(r.created, m.createdAt)
+            assertEquals(r.updated, m.updatedAt)
+            assertEquals(r.pinned == 1, m.pinned)
+            assertEquals(r.pinPos, m.pinPos)
+            assertEquals(r.lines, m.lineCount)
+            assertEquals(r.chars, m.charCount)
+            assertEquals(r.bytes, m.byteCount)
+            assertEquals(r.preview, m.preview)
+            assertEquals(r.body, m.bodyFile)
+            assertEquals(r.lastAction, m.lastAction)
+            assertEquals(r.lastActionAt, m.lastActionAt)
+            assertEquals(r.tail, m.previewTail)
+
+            // القيم الافتراضية للمخطط 3 = «قديم صريح».
+            assertEquals(StorageState.LEGACY_PLAINTEXT, m.storageState)
+            assertEquals(PendingKind.NONE, m.pendingKind)
+            assertEquals(BodyFormat.LEGACY_UTF8, m.formatVersion)
+            assertNull(m.fileIdHex)
+            assertFalse(m.locked)
+            assertNull(m.pendingSource)
+            assertNull(m.pendingDest)
+
+            assertEquals(r.id, storage.findByHash(r.hash)!!.id)
+        }
+    }
+
+    private val v3Columns = setOf(
+        "storage_state", "pending_kind", "format_version", "file_id", "meta_blob",
+        "locked", "dek_wrap", "pending_src", "pending_dest"
+    )
+
+    // ---------------- إنشاء وترقية ----------------
+
+    @Test
+    fun aNewDatabaseIsCreatedDirectlyAtVersion3WithAllColumns() {
+        val file = File(dir(), "clips.db")
+
+        SqliteClipStorage(file)
+
+        assertEquals(3, version(file))
+        assertTrue(columns(file).containsAll(v3Columns))
+        assertTrue(columns(file).containsAll(setOf("content_hash", "preview", "preview_tail", "line_count")))
+    }
+
+    @Test
+    fun upgradingVersion2To3KeepsEveryRowAndValue() {
+        val file = File(dir(), "clips.db")
+
+        createV2(file)
+
+        assertEquals(2, version(file))
+
+        val storage = SqliteClipStorage(file)
+
+        assertEquals(3, version(file))
+        assertTrue(columns(file).containsAll(v3Columns))
+        assertV2RowsPreserved(storage)
+
+        // الأعمدة القديمة لم تُحذف.
+        raw(file).use { db ->
+            db.rawQuery("SELECT content_hash FROM clips ORDER BY id", null).use { c ->
+                val hashes = ArrayList<String>()
+
+                while (c.moveToNext()) hashes.add(c.getString(0))
+
+                assertEquals(listOf("h1", "h2", "h3"), hashes)
+            }
+        }
+    }
+
+    @Test
+    fun theChainFromVersion1UpgradesThrough2To3WithoutLosingRows() {
+        val file = File(dir(), "clips.db")
+        val db = SQLiteDatabase.openOrCreateDatabase(file, null)
+
+        try {
+            db.execSQL(ClipSchema.CREATE_TABLE_V1)
+            db.execSQL(ClipSchema.CREATE_ORDER_INDEX)
+            db.execSQL(ClipSchema.CREATE_HASH_INDEX)
+
+            val cv = ContentValues()
+            cv.put("created_at", 10L)
+            cv.put("updated_at", 20L)
+            cv.put("pinned", 1)
+            cv.put("pin_pos", 1)
+            cv.put("line_count", 2)
+            cv.put("char_count", 7)
+            cv.put("byte_count", 9L)
+            cv.put("content_hash", "legacy-hash")
+            cv.put("preview", "قديم جدًا")
+            cv.put("body_file", "c9.txt")
+            db.insertOrThrow("clips", null, cv)
+            db.version = ClipSchema.VERSION_1
+        } finally {
+            db.close()
+        }
+
+        val storage = SqliteClipStorage(file)
+        val m = storage.all().single()
+
+        assertEquals(3, version(file))
+        assertEquals("قديم جدًا", m.preview)
+        assertEquals("c9.txt", m.bodyFile)
+        assertEquals(StorageState.LEGACY_PLAINTEXT, m.storageState)
+        assertNotNull(storage.findByHash("legacy-hash"))
+    }
+
+    @Test
+    fun aFailedUpgradeRollsBackAtomicallyAndLeavesVersion2Intact() {
+        val file = File(dir(), "clips.db")
+
+        createV2(file)
+
+        // عمود موجود مسبقًا يجعل ALTER الرابع يفشل بعد نجاح الثلاثة الأولى.
+        val db = SQLiteDatabase.openOrCreateDatabase(file, null)
+        db.execSQL("ALTER TABLE clips ADD COLUMN file_id BLOB NULL")
+        db.close()
+
+        try {
+            SqliteClipStorage(file)
+            fail("the upgrade must fail")
+        } catch (e: Exception) {
+            // المتوقع.
+        }
+
+        assertEquals(2, version(file))
+
+        val cols = columns(file)
+
+        assertFalse(cols.contains("storage_state"))
+        assertFalse(cols.contains("pending_kind"))
+        assertFalse(cols.contains("format_version"))
+
+        raw(file).use { r ->
+            assertEquals(3L, android.database.DatabaseUtils.queryNumEntries(r, "clips"))
+        }
+    }
+
+    @Test
+    fun anInterruptedUpgradeResumesFromTheStartOnNextOpen() {
+        val file = File(dir(), "clips.db")
+
+        createV2(file)
+
+        // «انقطاع»: نصف الترقية داخل معاملة لا تُعتمد (تُتراجع).
+        val db = SQLiteDatabase.openOrCreateDatabase(file, null)
+        db.beginTransaction()
+
+        for (statement in ClipSchema.UPGRADE_2_TO_3.take(5)) {
+            db.execSQL(statement)
+        }
+
+        db.endTransaction()
+        db.close()
+
+        assertEquals(2, version(file))
+        assertFalse(columns(file).contains("storage_state"))
+
+        val storage = SqliteClipStorage(file)
+
+        assertEquals(3, version(file))
+        assertV2RowsPreserved(storage)
+    }
+
+    @Test
+    fun openingAnAlreadyUpgradedDatabaseAgainIsAHarmlessNoOp() {
+        val file = File(dir(), "clips.db")
+
+        createV2(file)
+        SqliteClipStorage(file)
+
+        val again = SqliteClipStorage(file)
+
+        assertEquals(3, version(file))
+        assertV2RowsPreserved(again)
+    }
+
+    // ---------------- الحالات والانتقالات على SQLite الفعلي ----------------
+
+    private fun newRow(hash: String = "legacy-h", preview: String = "legacy preview") =
+        NewRow(100L, 200L, 3, 30, 60L, hash, preview, "c7.txt", "tail")
+
+    @Test
+    fun aReservedCreateIsHiddenEverywhereUntilActivatedAndTheTransitionsAreGuarded() {
+        val storage = SqliteClipStorage(File(dir(), "clips.db"))
+        val fileId = ByteArray(16) { it.toByte() }
+        val id = storage.reserveCreate(1234L, fileId, "e1.enc", false)
+
+        assertEquals(0, storage.all().size)
+        assertEquals(0, storage.count())
+        assertEquals(0L, storage.totalBytes())
+        assertNull(storage.get(id))
+        assertNull(storage.findByHash(""))
+        assertTrue(storage.findAllByHash("").isEmpty())
+        assertEquals(1, storage.allIncludingHidden().size)
+
+        val hidden = storage.getIncludingHidden(id)!!
+
+        assertEquals(StorageState.PENDING, hidden.storageState)
+        assertEquals(PendingKind.CREATE, hidden.pendingKind)
+        assertEquals(BodyFormat.ENCRYPTED_V1, hidden.formatVersion)
+        assertEquals("000102030405060708090a0b0c0d0e0f", hidden.fileIdHex)
+        assertEquals("e1.enc", hidden.pendingDest)
+
+        val blob = ByteArray(40) { 7 }
+
+        assertTrue(storage.activateCreate(id, blob, null))
+        assertFalse(storage.activateCreate(id, blob, null))
+        assertFalse(storage.deletePendingCreate(id))
+        assertFalse(storage.abortMigration(id))
+        assertFalse(storage.beginMigration(id, fileId, "x", "y"))
+
+        val active = storage.get(id)!!
+
+        assertEquals(StorageState.ACTIVE, active.storageState)
+        assertEquals(PendingKind.NONE, active.pendingKind)
+        assertNull(active.pendingDest)
+        assertEquals(1, storage.count())
+        assertTrue(blob.contentEquals(storage.readSecure(id)!!.metaBlob))
+    }
+
+    @Test
+    fun anUnactivatedReservationCanBeDeletedButAnythingElseCannot() {
+        val storage = SqliteClipStorage(File(dir(), "clips.db"))
+        val legacyId = storage.insert(newRow())
+        val pending = storage.reserveCreate(1L, ByteArray(16), "e2.enc", false)
+
+        assertFalse(storage.deletePendingCreate(legacyId))
+        assertNotNull(storage.get(legacyId))
+        assertTrue(storage.deletePendingCreate(pending))
+        assertEquals(1, storage.allIncludingHidden().size)
+    }
+
+    @Test
+    fun theExplicitSensitiveColumnsOfAnActiveRowAreNeutral() {
+        val file = File(dir(), "clips.db")
+        val storage = SqliteClipStorage(file)
+        val id = storage.reserveCreate(1L, ByteArray(16) { 1 }, "e3.enc", false)
+
+        storage.activateCreate(id, ByteArray(30) { 3 }, null)
+
+        raw(file).use { db ->
+            db.rawQuery(
+                "SELECT preview, preview_tail, content_hash, char_count, line_count, byte_count FROM clips WHERE id = ?",
+                arrayOf(id.toString())
+            ).use { c ->
+                assertTrue(c.moveToFirst())
+                assertEquals("", c.getString(0))
+                assertEquals("", c.getString(1))
+                assertEquals("", c.getString(2))
+                assertEquals(0, c.getInt(3))
+                assertEquals(0, c.getInt(4))
+                assertEquals(0L, c.getLong(5))
+            }
+        }
+    }
+
+    @Test
+    fun aMigrationKeepsTheLegacyDataVisibleUntilActivationAndAbortRestoresLegacy() {
+        val file = File(dir(), "clips.db")
+        val storage = SqliteClipStorage(file)
+        val id = storage.insert(newRow())
+        val fileId = ByteArray(16) { 9 }
+
+        assertTrue(storage.beginMigration(id, fileId, "c7.txt", "e7.enc"))
+        assertFalse(storage.beginMigration(id, fileId, "c7.txt", "e7.enc"))
+
+        val pending = storage.get(id)!!
+
+        assertEquals(StorageState.PENDING, pending.storageState)
+        assertEquals(PendingKind.MIGRATE, pending.pendingKind)
+        assertEquals("legacy preview", pending.preview)
+        assertEquals("c7.txt", pending.bodyFile)
+        assertEquals("c7.txt", pending.pendingSource)
+        assertEquals("e7.enc", pending.pendingDest)
+        assertNotNull(storage.findByHash("legacy-h"))
+
+        assertTrue(storage.abortMigration(id))
+
+        val back = storage.get(id)!!
+
+        assertEquals(StorageState.LEGACY_PLAINTEXT, back.storageState)
+        assertEquals(PendingKind.NONE, back.pendingKind)
+        assertEquals("legacy preview", back.preview)
+        assertEquals("c7.txt", back.bodyFile)
+        assertNull(back.pendingSource)
+        assertNull(back.pendingDest)
+        assertNull(back.fileIdHex)
+        assertNotNull(storage.findByHash("legacy-h"))
+    }
+
+    @Test
+    fun activatingAMigrationPointsAtTheEncryptedFileAndWipesTheExplicitColumns() {
+        val file = File(dir(), "clips.db")
+        val storage = SqliteClipStorage(file)
+        val id = storage.insert(newRow())
+
+        storage.beginMigration(id, ByteArray(16) { 4 }, "c7.txt", "e8.enc")
+
+        assertTrue(storage.activateMigration(id, ByteArray(33) { 5 }))
+        assertFalse(storage.activateMigration(id, ByteArray(33) { 5 }))
+        assertFalse(storage.abortMigration(id))
+
+        val m = storage.get(id)!!
+
+        assertEquals(StorageState.ACTIVE, m.storageState)
+        assertEquals(BodyFormat.ENCRYPTED_V1, m.formatVersion)
+        assertEquals("e8.enc", m.bodyFile)
+        assertEquals("", m.preview)
+        assertEquals(0, m.charCount)
+        assertNull(m.pendingSource)
+        assertNull(m.pendingDest)
+        assertNull(storage.findByHash("legacy-h"))
+    }
+
+    @Test
+    fun aRolledBackTransactionLeavesNoReservation() {
+        val storage = SqliteClipStorage(File(dir(), "clips.db"))
+
+        try {
+            storage.inTransaction {
+                storage.reserveCreate(1L, ByteArray(16), "e9.enc", false)
+                throw IllegalStateException("boom")
+            }
+        } catch (e: IllegalStateException) {
+            // المتوقع.
+        }
+
+        assertEquals(0, storage.allIncludingHidden().size)
+    }
+
+    // ---------------- المستودع المشفر فوق SQLite الفعلي ----------------
+
+    private class SoftDevice : EnvelopeCipher {
+        private val key = ByteArray(32).also { SecureRandom().nextBytes(it) }
+        override fun seal(aad: ByteArray, plain: ByteArray) = AesGcmEnvelopeCipher(key).seal(aad, plain)
+        override fun open(aad: ByteArray, sealed: ByteArray) = AesGcmEnvelopeCipher(key).open(aad, sealed)
+    }
+
+    private fun session(root: File): VaultSession = VaultCore(
+        FileVaultStore(File(root, "vault.bin")),
+        KeystoreHmacKey(pepperAlias, VaultError.PEPPER_MISSING),
+        PinAttemptGuard(FileAttemptStorage(File(root, "attempts.bin")), KeystoreHmacKey(attemptsAlias, VaultError.KEY_MISSING)),
+        random,
+        100_000
+    ).setup("123456".toCharArray(), SoftDevice())
+
+    private class Env(root: File, val session: VaultSession, val random: SecureRandom) {
+        var now = System.currentTimeMillis()
+        val dbFile = File(root, "clips.db")
+        val storage = SqliteClipStorage(dbFile)
+        val legacyBodies = ClipBodyFiles(root)
+        val enc = EncryptedBodyFiles(root)
+        val authority = ClipAccessAuthority { now }
+        val hasher = ClipHasher(ByteArray(32) { 3 })
+        val legacyRepo = ClipRepository(storage, legacyBodies, { hasher.hash(it) }, { now }, authority, enc)
+
+        fun secure(hook: StepHook = StepHook.NONE) = SecureClipRepository(
+            storage, storage, legacyBodies, enc, authority, { hasher.hash(it) }, { now }, random, hook
+        )
+    }
+
+    private fun dbBytes(file: File): ByteArray {
+        val parts = listOf(file, File(file.path + "-journal"), File(file.path + "-wal"))
+
+        return parts.filter { it.isFile }.map { it.readBytes() }.fold(ByteArray(0)) { a, b -> a + b }
+    }
+
+    private fun contains(hay: ByteArray, text: String): Boolean {
+        val n = text.toByteArray(Charsets.UTF_8)
+
+        outer@ for (i in 0..hay.size - n.size) {
+            for (j in n.indices) {
+                if (hay[i + j] != n[j]) continue@outer
+            }
+
+            return true
+        }
+
+        return false
+    }
+
+    @Test
+    fun anEncryptedClipLeavesNoPlaintextInTheDatabaseFileOrBodiesAndRoundTrips() {
+        val root = dir()
+        val env = Env(root, session(root), random)
+        val marker = "MARKER-REAL-SQLITE-991"
+        val text = "$marker نص حساس\nline 2"
+        val result = env.secure().createClip(text, env.session)
+
+        assertTrue(result is SecureSaveResult.Saved)
+
+        val id = (result as SecureSaveResult.Saved).id
+
+        assertEquals(text, env.secure().readText(id, env.session))
+        assertEquals(1, env.secure().list(env.session).size)
+        assertFalse(contains(dbBytes(env.dbFile), marker))
+        assertFalse(root.walkTopDown().filter { it.isFile && it.name != "vault.bin" }.any { contains(it.readBytes(), marker) })
+        assertEquals(StorageState.ACTIVE, env.storage.get(id)!!.storageState)
+    }
+
+    private class CrashError : Error("simulated crash")
+
+    @Test
+    fun anInterruptedCreateOnRealSqliteIsCompletedByReconcileWithTheSession() {
+        val root = dir()
+        val env = Env(root, session(root), random)
+
+        // انقطاع محاكى بـError مخصص كي لا يلتقطه التنظيف العادي (catch Exception).
+        val crash = StepHook { p -> if (p == SecurePoints.AFTER_COMMIT) throw CrashError() }
+
+        var crashed = false
+
+        try {
+            env.secure(crash).createClip("recover me على SQLite", env.session)
+        } catch (e: CrashError) {
+            crashed = true
+        }
+
+        assertTrue("the simulated crash must have happened", crashed)
+        assertEquals(0, env.storage.all().size)
+        assertEquals(1, env.storage.allIncludingHidden().size)
+
+        env.now += 120_000L
+
+        val report = env.secure().reconcile(env.session)!!
+        val id = env.storage.all().single().id
+
+        assertEquals(listOf(id), report.activated)
+        assertEquals("recover me على SQLite", env.secure().readText(id, env.session))
+    }
+
+    @Test
+    fun aMigrationOnRealSqliteMovesAClipAndAFailedVerificationKeepsTheLegacySource() {
+        val root = dir()
+        val env = Env(root, session(root), random)
+        val text = "legacy text قديم"
+        val id = (env.legacyRepo.save(text) as SaveResult.Saved).id
+
+        val failing = env.secure(StepHook { p ->
+            if (p == SecurePoints.MIG_AFTER_COMMIT) {
+                val f = File(root, "enc").listFiles()!!.single()
+                val b = f.readBytes()
+                b[b.size - 4] = (b[b.size - 4].toInt() xor 1).toByte()
+                f.writeBytes(b)
+            }
+        })
+
+        assertEquals(MigrateResult.Failed, failing.migrateOne(id, env.session))
+        assertEquals(StorageState.LEGACY_PLAINTEXT, env.storage.get(id)!!.storageState)
+        assertEquals(text, env.legacyRepo.readText(id))
+        assertEquals(0, File(root, "enc").listFiles()!!.size)
+
+        assertEquals(MigrateResult.Migrated, env.secure().migrateOne(id, env.session))
+        assertEquals(StorageState.ACTIVE, env.storage.get(id)!!.storageState)
+        assertEquals(text, env.secure().readText(id, env.session))
+    }
+
+    @Test
+    fun keylessReconcileOnRealSqliteNeverDeletesActiveOrLegacyData() {
+        val root = dir()
+        val env = Env(root, session(root), random)
+        val activeId = (env.secure().createClip("active one", env.session) as SecureSaveResult.Saved).id
+        val legacyId = (env.legacyRepo.save("legacy one") as SaveResult.Saved).id
+
+        env.now += 10_000_000L
+        env.legacyRepo.reconcile()
+
+        assertNotNull(env.storage.get(activeId))
+        assertNotNull(env.storage.get(legacyId))
+        assertEquals("active one", env.secure().readText(activeId, env.session))
+        assertEquals("legacy one", env.legacyRepo.readText(legacyId))
+    }
+
+    @Test
+    fun aLockedClipOnRealSqliteIsDeniedWithoutAGrantAndReadableWithOne() {
+        val root = dir()
+        val env = Env(root, session(root), random)
+        val dek = ByteArray(32).also { random.nextBytes(it) }
+        val id = (env.secure().createClip("locked real", env.session, LockMaterial(dek, ByteArray(60) { 2 })) as SecureSaveResult.Saved).id
+
+        assertTrue(env.storage.get(id)!!.locked)
+
+        try {
+            env.secure().readText(id, env.session)
+            fail("expected denial")
+        } catch (e: ClipAccessDeniedException) {
+            assertEquals(ClipAccessDeniedException.Reason.NO_GRANT, e.reason)
+        }
+
+        assertNull(env.legacyRepo.readText(id))
+        assertFalse(env.legacyRepo.setPinned(id, true))
+
+        env.authority.grantLocked(id, dek, 60_000L)
+
+        assertEquals("locked real", env.secure().readText(id, env.session))
+        assertEquals(1, env.secure().deleteMany(listOf(id)).deleted.size)
+    }
+}

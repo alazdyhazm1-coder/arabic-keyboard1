@@ -1,0 +1,814 @@
+package com.arabicsmart.keyboard
+
+import com.arabicsmart.keyboard.clip.BodyFormat
+import com.arabicsmart.keyboard.clip.ClipAccessAuthority
+import com.arabicsmart.keyboard.clip.ClipAccessDeniedException
+import com.arabicsmart.keyboard.clip.ClipAction
+import com.arabicsmart.keyboard.clip.ClipBodyFiles
+import com.arabicsmart.keyboard.clip.ClipHasher
+import com.arabicsmart.keyboard.clip.ClipLineIndexer
+import com.arabicsmart.keyboard.clip.ClipMetaCodec
+import com.arabicsmart.keyboard.clip.ClipReconcilerV3
+import com.arabicsmart.keyboard.clip.ClipRepository
+import com.arabicsmart.keyboard.clip.DeleteReport
+import com.arabicsmart.keyboard.clip.EncryptedBodyFiles
+import com.arabicsmart.keyboard.clip.IndexResult
+import com.arabicsmart.keyboard.clip.LockMaterial
+import com.arabicsmart.keyboard.clip.MigrateResult
+import com.arabicsmart.keyboard.clip.PendingKind
+import com.arabicsmart.keyboard.clip.SaveResult
+import com.arabicsmart.keyboard.clip.SecureClipRepository
+import com.arabicsmart.keyboard.clip.SecureClipView
+import com.arabicsmart.keyboard.clip.SecurePoints
+import com.arabicsmart.keyboard.clip.SecureSaveResult
+import com.arabicsmart.keyboard.clip.StepHook
+import com.arabicsmart.keyboard.clip.StorageState
+import com.arabicsmart.keyboard.clip.UpdateResult
+import com.arabicsmart.keyboard.vault.KeyPurpose
+import com.arabicsmart.keyboard.vault.PinAttemptGuard
+import com.arabicsmart.keyboard.vault.VaultCore
+import com.arabicsmart.keyboard.vault.VaultError
+import com.arabicsmart.keyboard.vault.VaultSession
+import com.arabicsmart.keyboard.vault.purposeKey
+import java.io.File
+import java.io.IOException
+import java.security.SecureRandom
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+
+/**
+ * 8.2-B1 — المستودع المشفر: تسلسل D3، الحالات، حجب البيانات الوصفية، التفويض المركزي (D2-A)،
+ * المصالحة والتعافي من الانقطاع. اختبارات JVM بتخزين وهمي في الذاكرة وملفات حقيقية؛ سلامة SQLite
+ * الفعلية على Android تُختبر في اختبارات Instrumentation.
+ */
+class SecureClipRepositoryTest {
+
+    @get:Rule
+    val tmp = TemporaryFolder()
+
+    private val random = SecureRandom()
+
+    private fun newSession(): VaultSession = VaultCore(
+        MemoryVaultStore(),
+        SoftHmacKey().also { it.create() },
+        PinAttemptGuard(MemoryAttemptStorage(), SoftHmacKey(VaultError.KEY_MISSING), FakeClock()),
+        random,
+        100_000
+    ).setup("123456".toCharArray(), SoftDeviceCipher())
+
+    private val session: VaultSession by lazy { newSession() }
+
+    private inner class Fixture {
+        val root: File = tmp.newFolder()
+        var now: Long = System.currentTimeMillis()
+        val storage = MemorySecureStorage()
+        val legacyBodies = ClipBodyFiles(root)
+        val enc = EncryptedBodyFiles(root)
+        val authority = ClipAccessAuthority { now }
+        private val hasher = ClipHasher(ByteArray(32) { 3 })
+        val legacyRepo = ClipRepository(storage, legacyBodies, { hasher.hash(it) }, { now }, authority, enc)
+
+        fun secure(hook: StepHook = StepHook.NONE) = SecureClipRepository(
+            storage, storage, legacyBodies, enc, authority, { hasher.hash(it) }, { now }, random, hook
+        )
+
+        fun legacyClip(text: String): Long = (legacyRepo.save(text) as SaveResult.Saved).id
+
+        fun encFiles(): List<File> = File(root, "enc").listFiles()?.toList() ?: emptyList()
+
+        fun tmpFiles(): List<File> = File(root, "enc_tmp").listFiles()?.toList() ?: emptyList()
+    }
+
+    private fun saved(r: SecureSaveResult): Long {
+        assertTrue("expected Saved but was $r", r is SecureSaveResult.Saved)
+
+        return (r as SecureSaveResult.Saved).id
+    }
+
+    private fun denied(block: () -> Unit): ClipAccessDeniedException.Reason {
+        try {
+            block()
+        } catch (e: ClipAccessDeniedException) {
+            return e.reason
+        }
+
+        fail("expected ClipAccessDeniedException")
+        throw IllegalStateException()
+    }
+
+    private fun failsIo(block: () -> Unit) {
+        try {
+            block()
+            fail("expected IOException")
+        } catch (e: IOException) {
+            // المتوقع.
+        }
+    }
+
+    private fun crashAt(point: String) = StepHook { p ->
+        if (p == point) {
+            throw SimulatedCrash(p)
+        }
+    }
+
+    private fun crashDuring(block: () -> Unit) {
+        try {
+            block()
+            fail("expected a simulated crash")
+        } catch (e: SimulatedCrash) {
+            // المتوقع.
+        }
+    }
+
+    private fun key32() = ByteArray(32).also { random.nextBytes(it) }
+
+    // ---------------- الإنشاء والعرض ----------------
+
+    @Test
+    fun aCreatedClipIsActiveEncryptedAndShowsDecryptedMetadataOnlyInTheList() {
+        val f = Fixture()
+        val text = "نص سري MARKER-ONE\nسطر ثانٍ"
+        val id = saved(f.secure().createClip(text, session))
+        val meta = f.storage.get(id)!!
+
+        assertEquals(StorageState.ACTIVE, meta.storageState)
+        assertEquals(PendingKind.NONE, meta.pendingKind)
+        assertEquals(BodyFormat.ENCRYPTED_V1, meta.formatVersion)
+        assertEquals(32, meta.fileIdHex!!.length)
+        assertFalse(meta.locked)
+
+        // الأعمدة الصريحة محايدة، والمحتوى الحساس لا يوجد إلا داخل الـblob المشفر.
+        assertEquals("", meta.preview)
+        assertEquals(0, meta.charCount)
+        assertEquals(0, meta.lineCount)
+        assertEquals(0L, meta.byteCount)
+        assertEquals("", meta.previewTail)
+
+        val view = f.secure().list(session).single()
+
+        assertEquals(SecureClipView.Status.VISIBLE, view.status)
+        assertTrue(view.content!!.preview.contains("MARKER-ONE"))
+        assertEquals(text.codePointCount(0, text.length), view.content!!.charCount)
+        assertEquals(2, view.content!!.lineCount)
+        assertEquals(64, view.content!!.contentHash.length)
+    }
+
+    @Test
+    fun noPlaintextExistsOnDiskOrInTheStoredBlobs() {
+        val f = Fixture()
+        val id = saved(f.secure().createClip("MARKER-DISK-777 نص", session))
+        val secure = f.storage.readSecure(id)!!
+
+        assertFalse(anyFileContains(f.root, "MARKER-DISK-777"))
+        assertFalse(containsBytes(secure.metaBlob!!, "MARKER-DISK-777".toByteArray()))
+        assertTrue(f.legacyBodies.listFiles()!!.isEmpty())
+        assertEquals(1, f.encFiles().size)
+        assertTrue(f.tmpFiles().isEmpty())
+    }
+
+    @Test
+    fun aPendingRecordIsNeverVisibleBeforeActivation() {
+        val f = Fixture()
+        val seen = ArrayList<Triple<String, Int, Int>>()
+
+        val hook = StepHook { p -> seen.add(Triple(p, f.storage.all().size, f.storage.allIncludingHidden().size)) }
+
+        saved(f.secure(hook).createClip("hidden until active", session))
+
+        assertEquals(SecurePoints.CREATE_POINTS, seen.map { it.first })
+
+        for ((point, visible, total) in seen) {
+            assertEquals(1, total)
+            assertEquals(point, if (point == SecurePoints.AFTER_ACTIVATE) 1 else 0, visible)
+        }
+    }
+
+    @Test
+    fun theBodyIsReadFromTheRecordedEncryptedFormatWithRangeReads() {
+        val f = Fixture()
+        val text = "سطر١\r\nline two\nثالث 😀\nlast"
+        val id = saved(f.secure().createClip(text, session))
+        val repo = f.secure()
+
+        assertEquals(text, repo.readText(id, session))
+
+        repo.openBody(id, session)!!.use { source ->
+            val built = ClipLineIndexer.build(source)
+
+            assertTrue(built is IndexResult.Built)
+            assertEquals(4, (built as IndexResult.Built).index.lineCount)
+        }
+    }
+
+    @Test
+    fun legacyRowsKeepReadingThroughTheLegacyFormatWithoutAnySession() {
+        val f = Fixture()
+        val id = f.legacyClip("نص قديم صريح")
+
+        assertEquals("نص قديم صريح", f.secure().readText(id, null))
+        assertEquals(StorageState.LEGACY_PLAINTEXT, f.storage.get(id)!!.storageState)
+
+        val view = f.secure().list(null).single()
+
+        assertEquals(SecureClipView.Status.VISIBLE, view.status)
+    }
+
+    @Test
+    fun duplicateDetectionWorksAmongAccessibleClipsAndAcrossFormats() {
+        val f = Fixture()
+        val repo = f.secure()
+        val a = saved(repo.createClip("same text", session))
+
+        assertEquals(SecureSaveResult.Duplicate(a), repo.createClip("same text", session))
+
+        val b = saved(repo.createClip("different text", session))
+
+        assertTrue(a != b)
+
+        val legacy = f.legacyClip("legacy dup")
+
+        assertEquals(SecureSaveResult.Duplicate(legacy), repo.createClip("legacy dup", session))
+    }
+
+    @Test
+    fun aFailedFileWriteCleansUpTheReservedRecordAndFiles() {
+        val f = Fixture()
+        val repo = f.secure(StepHook { p ->
+            if (p == SecurePoints.AFTER_TEMP_WRITE) {
+                throw IllegalStateException("simulated failure")
+            }
+        })
+
+        assertEquals(SecureSaveResult.Failed, repo.createClip("will fail", session))
+        assertEquals(0, f.storage.allIncludingHidden().size)
+        assertTrue(f.encFiles().isEmpty())
+        assertTrue(f.tmpFiles().isEmpty())
+    }
+
+    @Test
+    fun aFailedVerificationNeverActivatesAndLeavesNothingBehind() {
+        val f = Fixture()
+        val repo = f.secure(StepHook { p ->
+            if (p == SecurePoints.AFTER_COMMIT) {
+                val file = f.encFiles().single()
+                val bytes = file.readBytes()
+                bytes[bytes.size - 5] = (bytes[bytes.size - 5].toInt() xor 1).toByte()
+                file.writeBytes(bytes)
+            }
+        })
+
+        assertEquals(SecureSaveResult.Failed, repo.createClip("corrupt after write", session))
+        assertEquals(0, f.storage.allIncludingHidden().size)
+        assertTrue(f.encFiles().isEmpty())
+    }
+
+    // ---------------- الجلسة ----------------
+
+    @Test
+    fun withoutASessionNothingIsCreatedReadOrDecrypted() {
+        val f = Fixture()
+        val id = saved(f.secure().createClip("needs a session", session))
+
+        assertEquals(
+            SecureSaveResult.Denied(ClipAccessDeniedException.Reason.NO_SESSION),
+            f.secure().createClip("x", null)
+        )
+
+        val view = f.secure().list(null).single()
+
+        assertEquals(SecureClipView.Status.HIDDEN_NO_SESSION, view.status)
+        assertNull(view.content)
+        assertEquals(ClipAccessDeniedException.Reason.NO_SESSION, denied { f.secure().readText(id, null) })
+        assertEquals(ClipAccessDeniedException.Reason.NO_SESSION, denied { f.secure().openBody(id, null) })
+    }
+
+    @Test
+    fun aClosedSessionIsRefusedAndAnOpenSourceStopsReading() {
+        val f = Fixture()
+        val own = newSession()
+        val id = saved(f.secure().createClip("x".repeat(40_000), own))
+        val source = f.secure().openBody(id, own)!!
+
+        source.read(0L, ByteArray(10), 0, 10)
+
+        own.close()
+
+        failsIo { source.read(20_000L, ByteArray(10), 0, 10) }
+        source.close()
+        assertEquals(ClipAccessDeniedException.Reason.NO_SESSION, denied { f.secure().readText(id, own) })
+        assertEquals(SecureClipView.Status.HIDDEN_NO_SESSION, f.secure().list(own).single().status)
+    }
+
+    // ---------------- القفل الفردي والتفويض المركزي (D2-A) ----------------
+
+    private fun lockMaterial(dek: ByteArray) = LockMaterial(dek, ByteArray(60) { 9 })
+
+    @Test
+    fun vmkAloneCannotOpenALockedClipAndTheListHidesIt() {
+        val f = Fixture()
+        val dek = key32()
+        val id = saved(f.secure().createClip("locked MARKER-L", session, lockMaterial(dek)))
+        val meta = f.storage.get(id)!!
+
+        assertTrue(meta.locked)
+        assertEquals(ClipAccessDeniedException.Reason.NO_GRANT, denied { f.secure().readText(id, session) })
+        assertEquals(ClipAccessDeniedException.Reason.NO_GRANT, denied { f.secure().openBody(id, session) })
+
+        val view = f.secure().list(session).single()
+
+        assertEquals(SecureClipView.Status.HIDDEN_LOCKED, view.status)
+        assertNull(view.content)
+
+        // مفتاح غرض البيانات الوصفية من VMK لا يفك بيانات المقطع المقفل.
+        val secure = f.storage.readSecure(id)!!
+
+        failsIo { ClipMetaCodec.open(secure.metaBlob!!, session.purposeKey(KeyPurpose.METADATA), id, secure.fileId!!) }
+        assertFalse(anyFileContains(f.root, "MARKER-L"))
+    }
+
+    @Test
+    fun aGrantIsScopedToItsClipAndOtherLockedClipsStayClosed() {
+        val f = Fixture()
+        val dekA = key32()
+        val dekB = key32()
+        val a = saved(f.secure().createClip("locked A", session, lockMaterial(dekA)))
+        val b = saved(f.secure().createClip("locked B", session, lockMaterial(dekB)))
+
+        f.authority.grantLocked(a, dekA, 60_000L)
+
+        assertEquals("locked A", f.secure().readText(a, session))
+        assertEquals(ClipAccessDeniedException.Reason.NO_GRANT, denied { f.secure().readText(b, session) })
+
+        val statuses = f.secure().list(session).associate { it.meta.id to it.status }
+
+        assertEquals(SecureClipView.Status.VISIBLE, statuses[a])
+        assertEquals(SecureClipView.Status.HIDDEN_LOCKED, statuses[b])
+
+        // DEK مقطع آخر لا يفتح هذا المقطع حتى لو مُنح باسمه.
+        f.authority.grantLocked(b, dekA, 60_000L)
+
+        failsIo { f.secure().readText(b, session) }
+    }
+
+    @Test
+    fun aGrantExpiresIsRevokedAndRevokedForAllOnGlobalLock() {
+        val f = Fixture()
+        val dek = key32()
+        val id = saved(f.secure().createClip("short lived", session, lockMaterial(dek)))
+
+        f.authority.grantLocked(id, dek, 1_000L)
+        assertEquals("short lived", f.secure().readText(id, session))
+
+        f.now += 1_001L
+
+        assertFalse(f.authority.hasGrant(id))
+        denied { f.secure().readText(id, session) }
+
+        f.authority.grantLocked(id, dek, 60_000L)
+        f.authority.revoke(id)
+        denied { f.secure().readText(id, session) }
+
+        f.authority.grantLocked(id, dek, 60_000L)
+        f.authority.revokeAll()
+        denied { f.secure().readText(id, session) }
+    }
+
+    @Test
+    fun revokingTheGrantStopsAnAlreadyOpenSource() {
+        val f = Fixture()
+        val dek = key32()
+        val id = saved(f.secure().createClip("y".repeat(40_000), session, lockMaterial(dek)))
+
+        f.authority.grantLocked(id, dek, 60_000L)
+
+        val source = f.secure().openBody(id, session)!!
+
+        source.read(0L, ByteArray(10), 0, 10)
+        f.authority.revoke(id)
+
+        failsIo { source.read(20_000L, ByteArray(10), 0, 10) }
+        source.close()
+    }
+
+    @Test
+    fun deletionNeverBypassesLockedClipsIndividuallyOrInBulk() {
+        val f = Fixture()
+        val dek = key32()
+        val normal = saved(f.secure().createClip("normal", session))
+        val locked = saved(f.secure().createClip("locked", session, lockMaterial(dek)))
+        val repo = f.secure()
+
+        assertEquals(ClipAccessDeniedException.Reason.NO_GRANT, denied { repo.delete(locked) })
+
+        val report: DeleteReport = repo.deleteUnpinned()
+
+        assertEquals(listOf(normal), report.deleted)
+        assertEquals(1, report.skippedLocked)
+        assertNotNull(f.storage.get(locked))
+        assertEquals(1, f.encFiles().size)
+
+        f.authority.grantLocked(locked, dek, 60_000L)
+        repo.delete(locked)
+
+        assertNull(f.storage.get(locked))
+        assertTrue(f.encFiles().isEmpty())
+    }
+
+    @Test
+    fun theLegacyRepositoryAlsoRefusesEveryOperationOnLockedClipsWithoutAGrant() {
+        val f = Fixture()
+        val dek = key32()
+        val normal = saved(f.secure().createClip("normal", session))
+        val locked = saved(f.secure().createClip("locked", session, lockMaterial(dek)))
+        val repo = f.legacyRepo
+
+        assertFalse(repo.setPinned(locked, true))
+        assertFalse(repo.recordAction(locked, ClipAction.COPY))
+        assertEquals(UpdateResult.Failed, repo.updateText(locked, "changed"))
+        assertNull(repo.readText(locked))
+        assertNull(repo.openBody(locked))
+
+        repo.delete(locked)
+
+        assertNotNull(f.storage.get(locked))
+
+        val bulk = repo.deleteManyReport(listOf(normal, locked))
+
+        assertEquals(listOf(normal), bulk.deleted)
+        assertEquals(1, bulk.skippedLocked)
+
+        repo.clearAll()
+
+        assertNotNull(f.storage.get(locked))
+        assertEquals(1, f.encFiles().size)
+
+        f.authority.grantLocked(locked, dek, 60_000L)
+
+        assertTrue(repo.setPinned(locked, true))
+        assertTrue(repo.recordAction(locked, ClipAction.COPY))
+    }
+
+    @Test
+    fun anEncryptedClipIsNeverReadOrRewrittenThroughTheLegacyPath() {
+        val f = Fixture()
+        val id = saved(f.secure().createClip("encrypted body", session))
+
+        assertNull(f.legacyRepo.readText(id))
+        assertNull(f.legacyRepo.openBody(id))
+        assertEquals(UpdateResult.Failed, f.legacyRepo.updateText(id, "x"))
+        assertEquals("encrypted body", f.secure().readText(id, session))
+    }
+
+    @Test
+    fun aGrantWithoutSessionOrSessionWithoutGrantNeverSubstitutesForTheOther() {
+        val f = Fixture()
+        val dek = key32()
+        val normal = saved(f.secure().createClip("normal", session))
+        val locked = saved(f.secure().createClip("locked", session, lockMaterial(dek)))
+
+        f.authority.grantLocked(locked, dek, 60_000L)
+
+        // التصريح لا يفتح مقطعًا غير مقفل، ولا يعوّض غياب الجلسة له.
+        assertEquals(ClipAccessDeniedException.Reason.NO_SESSION, denied { f.secure().readText(normal, null) })
+        // المقطع المقفل لا يحتاج جلسة VMK (مفتاحه DEK) لكنه يحتاج تصريحًا.
+        assertEquals("locked", f.secure().readText(locked, null))
+    }
+
+    @Test
+    fun grantValidationRejectsBadMaterial() {
+        val a = ClipAccessAuthority { 0L }
+
+        try {
+            a.grantLocked(1L, ByteArray(16), 1000L)
+            fail("expected IllegalArgumentException")
+        } catch (e: IllegalArgumentException) {
+            // المتوقع.
+        }
+
+        try {
+            a.grantLocked(1L, ByteArray(32), 0L)
+            fail("expected IllegalArgumentException")
+        } catch (e: IllegalArgumentException) {
+            // المتوقع.
+        }
+    }
+
+    // ---------------- الانقطاع أثناء الإنشاء ----------------
+
+    @Test
+    fun createCrashAtEveryPointIsRecoveredByReconcileWithoutDataLoss() {
+        for (point in SecurePoints.CREATE_POINTS) {
+            val f = Fixture()
+            val text = "نص بعد انقطاع عند $point"
+
+            crashDuring { f.secure(crashAt(point)).createClip(text, session) }
+
+            if (point != SecurePoints.AFTER_ACTIVATE) {
+                assertEquals(point, 0, f.storage.all().size)
+            }
+
+            f.now += 120_000L
+
+            val report = f.secure().reconcile(session)!!
+
+            if (point == SecurePoints.AFTER_RESERVE) {
+                // لا ملف ولا مؤقت: يُحذف السجل المعلق فقط.
+                assertEquals(point, 0, f.storage.allIncludingHidden().size)
+                assertTrue(report.plan.deletePendingCreates.isNotEmpty())
+            } else {
+                val view = f.storage.get(f.storage.all().single().id)!!
+
+                assertEquals(point, StorageState.ACTIVE, view.storageState)
+                assertEquals(point, text, f.secure().readText(view.id, session))
+                assertTrue(point, f.tmpFiles().isEmpty())
+                assertEquals(point, 1, f.encFiles().size)
+            }
+        }
+    }
+
+    @Test
+    fun reconcileWithoutASessionNeverDeletesPendingDataThatNeedsAKey() {
+        for (point in listOf(
+            SecurePoints.AFTER_TEMP_WRITE,
+            SecurePoints.AFTER_COMMIT,
+            SecurePoints.AFTER_VERIFY,
+            SecurePoints.AFTER_META
+        )) {
+            val f = Fixture()
+
+            crashDuring { f.secure(crashAt(point)).createClip("keep me $point", session) }
+
+            f.now += 120_000L
+
+            val report = f.secure().reconcile(null)!!
+
+            assertEquals(point, 1, f.storage.allIncludingHidden().size)
+            assertEquals(point, 0, f.storage.all().size)
+            assertTrue(point, f.encFiles().size + f.tmpFiles().size >= 1)
+            assertEquals(point, 1, report.deferred.size)
+
+            // ثم تُستكمل عند توفر الجلسة.
+            f.secure().reconcile(session)
+
+            assertEquals(point, 1, f.storage.all().size)
+        }
+    }
+
+    @Test
+    fun aYoungPendingRecordIsNotDeletedWithinTheGracePeriod() {
+        val f = Fixture()
+
+        crashDuring { f.secure(crashAt(SecurePoints.AFTER_RESERVE)).createClip("young", session) }
+
+        f.secure().reconcile(session)
+
+        assertEquals(1, f.storage.allIncludingHidden().size)
+    }
+
+    @Test
+    fun aCorruptPendingFileIsNeitherActivatedNorDeletedNorReplaced() {
+        val f = Fixture()
+
+        crashDuring { f.secure(crashAt(SecurePoints.AFTER_COMMIT)).createClip("corrupt pending", session) }
+
+        val file = f.encFiles().single()
+        val bytes = file.readBytes()
+        bytes[bytes.size - 3] = (bytes[bytes.size - 3].toInt() xor 1).toByte()
+        file.writeBytes(bytes)
+        f.now += 120_000L
+
+        val report = f.secure().reconcile(session)!!
+
+        assertEquals(1, report.corrupt.size)
+        assertEquals(0, f.storage.all().size)
+        assertEquals(1, f.storage.allIncludingHidden().size)
+        assertEquals(1, f.encFiles().size)
+    }
+
+    // ---------------- ترحيل مقطع واحد وانقطاعه ----------------
+
+    @Test
+    fun migratingOneClipMovesItToTheEncryptedFormatAndDeletesTheSourceOnlyAfterwards() {
+        val f = Fixture()
+        val text = "مقطع قديم 😀\nline"
+        val id = f.legacyClip(text)
+        val oldName = f.storage.get(id)!!.bodyFile
+
+        assertEquals(MigrateResult.Migrated, f.secure().migrateOne(id, session))
+
+        val meta = f.storage.get(id)!!
+
+        assertEquals(StorageState.ACTIVE, meta.storageState)
+        assertEquals(BodyFormat.ENCRYPTED_V1, meta.formatVersion)
+        assertTrue(meta.bodyFile != oldName)
+        assertEquals("", meta.preview)
+        assertEquals(text, f.secure().readText(id, session))
+        assertNull(f.legacyBodies.readText(oldName))
+        assertFalse(anyFileContains(f.root, "مقطع قديم"))
+    }
+
+    @Test
+    fun migrationRefusesWithoutASessionAndForNonLegacyRows() {
+        val f = Fixture()
+        val id = f.legacyClip("legacy")
+
+        assertEquals(
+            MigrateResult.Denied(ClipAccessDeniedException.Reason.NO_SESSION),
+            f.secure().migrateOne(id, null)
+        )
+        assertEquals(StorageState.LEGACY_PLAINTEXT, f.storage.get(id)!!.storageState)
+
+        f.secure().migrateOne(id, session)
+
+        assertEquals(MigrateResult.NotMigratable, f.secure().migrateOne(id, session))
+        assertEquals(MigrateResult.NotMigratable, f.secure().migrateOne(9999L, session))
+    }
+
+    @Test
+    fun aMigrationInterruptedAtAnyPointKeepsTheDataAndReconcileFinishesOrAbortsSafely() {
+        for (point in SecurePoints.MIGRATE_POINTS) {
+            val f = Fixture()
+            val text = "قديم عند $point"
+            val id = f.legacyClip(text)
+            val oldName = f.storage.get(id)!!.bodyFile
+
+            crashDuring { f.secure(crashAt(point)).migrateOne(id, session) }
+
+            // في كل لحظة يبقى المقطع مرئيًا ومقروءًا (من المصدر القديم أو المشفر).
+            assertNotNull(point, f.storage.get(id))
+
+            f.now += 120_000L
+            f.secure().reconcile(session)
+
+            val meta = f.storage.get(id)!!
+
+            if (point == SecurePoints.MIG_AFTER_BEGIN) {
+                assertEquals(point, StorageState.LEGACY_PLAINTEXT, meta.storageState)
+                assertEquals(point, text, f.legacyRepo.readText(id))
+                assertTrue(point, f.encFiles().isEmpty())
+            } else {
+                assertEquals(point, StorageState.ACTIVE, meta.storageState)
+                assertEquals(point, text, f.secure().readText(id, session))
+                assertNull(point, f.legacyBodies.readText(oldName))
+            }
+
+            assertTrue(point, f.tmpFiles().isEmpty())
+        }
+    }
+
+    @Test
+    fun aFailedMigrationVerificationKeepsTheOriginalSourceAndStateLegacy() {
+        val f = Fixture()
+        val text = "must survive a failed migration"
+        val id = f.legacyClip(text)
+
+        val repo = f.secure(StepHook { p ->
+            if (p == SecurePoints.MIG_AFTER_COMMIT) {
+                val file = f.encFiles().single()
+                val bytes = file.readBytes()
+                bytes[bytes.size - 4] = (bytes[bytes.size - 4].toInt() xor 1).toByte()
+                file.writeBytes(bytes)
+            }
+        })
+
+        assertEquals(MigrateResult.Failed, repo.migrateOne(id, session))
+        assertEquals(StorageState.LEGACY_PLAINTEXT, f.storage.get(id)!!.storageState)
+        assertEquals(text, f.legacyRepo.readText(id))
+        assertTrue(f.encFiles().isEmpty())
+        assertTrue(f.tmpFiles().isEmpty())
+    }
+
+    @Test
+    fun aCrashedMigrationWithACorruptDestinationAbortsAndKeepsTheSource() {
+        val f = Fixture()
+        val text = "source stays when the destination is corrupt"
+        val id = f.legacyClip(text)
+
+        crashDuring { f.secure(crashAt(SecurePoints.MIG_AFTER_COMMIT)).migrateOne(id, session) }
+
+        val file = f.encFiles().single()
+        val bytes = file.readBytes()
+        bytes[bytes.size - 4] = (bytes[bytes.size - 4].toInt() xor 1).toByte()
+        file.writeBytes(bytes)
+        f.now += 120_000L
+
+        val report = f.secure().reconcile(session)!!
+
+        assertEquals(listOf(id), report.aborted)
+        assertEquals(StorageState.LEGACY_PLAINTEXT, f.storage.get(id)!!.storageState)
+        assertEquals(text, f.legacyRepo.readText(id))
+        assertTrue(f.encFiles().isEmpty())
+    }
+
+    // ---------------- سلامة المصالحة ----------------
+
+    @Test
+    fun keylessReconcileNeverDeletesValidActiveRowsOrTheirEncryptedFiles() {
+        val f = Fixture()
+        val id = saved(f.secure().createClip("keep me forever", session))
+        val legacyId = f.legacyClip("legacy keeps too")
+
+        f.now += 10_000_000L
+        f.legacyRepo.reconcile()
+
+        assertNotNull(f.storage.get(id))
+        assertNotNull(f.storage.get(legacyId))
+        assertEquals(1, f.encFiles().size)
+        assertEquals("keep me forever", f.secure().readText(id, session))
+        assertEquals("legacy keeps too", f.legacyRepo.readText(legacyId))
+    }
+
+    @Test
+    fun withoutTheEncryptedFileListingReconcileDeletesNothingWhenV3RowsExist() {
+        val f = Fixture()
+        val id = saved(f.secure().createClip("no listing", session))
+        val noEnc = ClipRepository(f.storage, f.legacyBodies, { "h" }, { f.now + 10_000_000L }, f.authority, null)
+
+        noEnc.reconcile()
+
+        assertNotNull(f.storage.get(id))
+        assertEquals(1, f.encFiles().size)
+    }
+
+    @Test
+    fun anActiveRowWithAMissingOrCorruptFileIsReportedNeverDeleted() {
+        val f = Fixture()
+        val missing = saved(f.secure().createClip("will lose file", session))
+        val corrupt = saved(f.secure().createClip("will corrupt header", session))
+
+        val files = f.encFiles()
+        val missingName = f.storage.get(missing)!!.bodyFile
+        File(File(f.root, "enc"), missingName).delete()
+
+        val corruptFile = files.first { it.name == f.storage.get(corrupt)!!.bodyFile }
+        val bytes = corruptFile.readBytes()
+        bytes[24] = (bytes[24].toInt() xor 1).toByte() // clipId داخل الترويسة
+        corruptFile.writeBytes(bytes)
+
+        f.now += 10_000_000L
+
+        val report = f.secure().reconcile(session)!!
+        val kinds = report.plan.findings.associate { it.id to it.kind }
+
+        assertEquals(ClipReconcilerV3.Finding.Kind.ACTIVE_MISSING_FILE, kinds[missing])
+        assertEquals(ClipReconcilerV3.Finding.Kind.ACTIVE_CORRUPT, kinds[corrupt])
+        assertNotNull(f.storage.get(missing))
+        assertNotNull(f.storage.get(corrupt))
+        assertTrue(corruptFile.exists())
+    }
+
+    @Test
+    fun orphanValidEncryptedFilesAreDeletedOnlyAfterTheGraceAndUnknownFilesAreKept() {
+        val f = Fixture()
+        val id = saved(f.secure().createClip("owner", session))
+        val source = f.encFiles().single()
+        val dir = File(f.root, "enc")
+
+        val oldOrphan = File(dir, "orphan-old.enc").also { source.copyTo(it) }
+        val youngOrphan = File(dir, "orphan-young.enc").also { source.copyTo(it) }
+        val unknown = File(dir, "unknown.enc").also { it.writeBytes(ByteArray(200) { 5 }) }
+        val oldTemp = File(File(f.root, "enc_tmp"), "stale.enc.tmp").also { it.writeBytes(ByteArray(10)) }
+
+        oldOrphan.setLastModified(f.now - 1_000_000L)
+        unknown.setLastModified(f.now - 1_000_000L)
+        oldTemp.setLastModified(f.now - 1_000_000L)
+        youngOrphan.setLastModified(f.now)
+
+        val report = f.secure().reconcile(session)!!
+
+        assertFalse(oldOrphan.exists())
+        assertTrue(youngOrphan.exists())
+        assertTrue(unknown.exists())
+        assertFalse(oldTemp.exists())
+        assertTrue(source.exists())
+        assertNotNull(f.storage.get(id))
+        assertTrue(report.plan.findings.any { it.kind == ClipReconcilerV3.Finding.Kind.UNKNOWN_ENCRYPTED_FILE })
+    }
+
+    @Test
+    fun aLegacyOrphanIsStillCleanedAndNothingTouchesTheEncryptedDirectoryByTheLegacyPath() {
+        val f = Fixture()
+        val id = saved(f.secure().createClip("owner", session))
+        val keep = f.legacyClip("legacy")
+        val orphan = f.legacyBodies.newFinalName()
+        val temp = f.legacyBodies.writeTemp("orphan body")
+
+        f.legacyBodies.commitTemp(temp, orphan)
+        File(File(f.root, "bodies"), orphan).setLastModified(f.now - 1_000_000L)
+        f.now += 1_000L
+
+        f.legacyRepo.reconcile()
+
+        assertNull(f.legacyBodies.readText(orphan))
+        assertNotNull(f.storage.get(id))
+        assertNotNull(f.storage.get(keep))
+        assertEquals(1, f.encFiles().size)
+    }
+}

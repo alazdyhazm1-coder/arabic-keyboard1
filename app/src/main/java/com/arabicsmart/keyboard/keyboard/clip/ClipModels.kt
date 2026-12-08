@@ -17,7 +17,21 @@ data class ClipMeta(
     /** ختم آخر إجراء؛ يحدد الحداثة والترتيب. 0 = لم يُسجَّل إجراء منذ 8.1. */
     val lastActionAt: Long = 0L,
     /** ذيل النص للمعاينة فقط؛ null = لم يكتمل الملء الخلفي، "" = لا ذيل مطلوب. */
-    val previewTail: String? = null
+    val previewTail: String? = null,
+    /** حالة التخزين ([StorageState])؛ الافتراضي قديم صريح. أُضيفت في المخطط 3. */
+    val storageState: Int = StorageState.LEGACY_PLAINTEXT,
+    /** نوع العملية المعلقة ([PendingKind]) عند PENDING. */
+    val pendingKind: Int = PendingKind.NONE,
+    /** تنسيق الجسم ([BodyFormat]). */
+    val formatVersion: Int = BodyFormat.LEGACY_UTF8,
+    /** معرّف الملف المشفر (16 بايتًا) بصيغة hex، أو null. */
+    val fileIdHex: String? = null,
+    /** مقطع مقفل فرديًا (محتواه ومعاينته لا يُفكّان بـVMK وحده). */
+    val locked: Boolean = false,
+    /** مصدر الترحيل القديم لعملية ترحيل معلقة. */
+    val pendingSource: String? = null,
+    /** الوجهة المشفرة المقصودة لعملية معلقة. */
+    val pendingDest: String? = null
 )
 
 /** أنواع آخر إجراء (قيم مخزّنة في العمود last_action؛ لا تُغيَّر أرقامها). */

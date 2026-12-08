@@ -11,7 +11,7 @@ import java.io.File
  * (SQLiteDatabase.openOrCreateDatabase(File)) فتبقى هي وملف journal بجوارها خارج
  * مجلد databases الافتراضي، وتُدار user_version يدويًا.
  */
-class SqliteClipStorage(dbFile: File) : ClipStorage {
+class SqliteClipStorage(dbFile: File) : ClipStorage, SecureRowStorage {
 
     private val db: SQLiteDatabase = open(dbFile)
 
@@ -22,29 +22,44 @@ class SqliteClipStorage(dbFile: File) : ClipStorage {
 
         if (database.version == 0) {
             database.beginTransaction()
-
             try {
                 database.execSQL(ClipSchema.CREATE_TABLE_CURRENT)
                 database.execSQL(ClipSchema.CREATE_ORDER_INDEX)
                 database.execSQL(ClipSchema.CREATE_HASH_INDEX)
+                database.execSQL(ClipSchema.CREATE_STATE_INDEX)
                 database.version = ClipSchema.CURRENT_VERSION
                 database.setTransactionSuccessful()
             } finally {
                 database.endTransaction()
             }
-        } else if (database.version == ClipSchema.VERSION_1) {
-            // ترقية R11 → 8.1: معاملة واحدة؛ عند الفشل تبقى قاعدة الإصدار 1 سليمة وتُعاد المحاولة لاحقًا.
-            database.beginTransaction()
-
-            try {
-                for (statement in ClipSchema.UPGRADE_1_TO_2) {
-                    database.execSQL(statement)
+        } else {
+            if (database.version == ClipSchema.VERSION_1) {
+                // ترقية R11 → 8.1: معاملة واحدة؛ عند الفشل تبقى قاعدة الإصدار 1 سليمة وتُعاد المحاولة لاحقًا.
+                database.beginTransaction()
+                try {
+                    for (statement in ClipSchema.UPGRADE_1_TO_2) {
+                        database.execSQL(statement)
+                    }
+                    database.version = ClipSchema.VERSION_2
+                    database.setTransactionSuccessful()
+                } finally {
+                    database.endTransaction()
                 }
+            }
 
-                database.version = ClipSchema.VERSION_2
-                database.setTransactionSuccessful()
-            } finally {
-                database.endTransaction()
+            if (database.version == ClipSchema.VERSION_2) {
+                // ترقية 8.1 → 8.2-B1: معاملة واحدة؛ عند الفشل يبقى الإصدار 2 سليمًا (DDL في SQLite
+                // معاملاتي) وتُستأنف الترقية كاملة عند الفتح التالي. لا حذف لأي عمود أو بيانات.
+                database.beginTransaction()
+                try {
+                    for (statement in ClipSchema.UPGRADE_2_TO_3) {
+                        database.execSQL(statement)
+                    }
+                    database.version = ClipSchema.VERSION_3
+                    database.setTransactionSuccessful()
+                } finally {
+                    database.endTransaction()
+                }
             }
         }
 
@@ -64,18 +79,26 @@ class SqliteClipStorage(dbFile: File) : ClipStorage {
         bodyFile = c.getString(9),
         lastAction = c.getInt(10),
         lastActionAt = c.getLong(11),
-        previewTail = if (c.isNull(12)) null else c.getString(12)
+        previewTail = if (c.isNull(12)) null else c.getString(12),
+        storageState = c.getInt(13),
+        pendingKind = c.getInt(14),
+        formatVersion = c.getInt(15),
+        fileIdHex = if (c.isNull(16)) null else hex(c.getBlob(16)),
+        locked = c.getInt(17) == 1,
+        pendingSource = if (c.isNull(18)) null else c.getString(18),
+        pendingDest = if (c.isNull(19)) null else c.getString(19)
     )
 
-    override fun count(): Int = DatabaseUtils.queryNumEntries(db, "clips").toInt()
+    override fun count(): Int =
+        DatabaseUtils.queryNumEntries(db, "clips", VISIBLE).toInt()
 
     override fun totalBytes(): Long =
-        db.rawQuery("SELECT COALESCE(SUM(byte_count), 0) FROM clips", null).use { c ->
+        db.rawQuery("SELECT COALESCE(SUM(byte_count), 0) FROM clips WHERE $VISIBLE", null).use { c ->
             if (c.moveToFirst()) c.getLong(0) else 0L
         }
 
     override fun all(): List<ClipMeta> =
-        db.rawQuery("SELECT $COLUMNS FROM clips", null).use { c ->
+        db.rawQuery("SELECT $COLUMNS FROM clips WHERE $VISIBLE", null).use { c ->
             val list = ArrayList<ClipMeta>()
 
             while (c.moveToNext()) {
@@ -86,13 +109,13 @@ class SqliteClipStorage(dbFile: File) : ClipStorage {
         }
 
     override fun get(id: Long): ClipMeta? =
-        db.rawQuery("SELECT $COLUMNS FROM clips WHERE id = ?", arrayOf(id.toString())).use { c ->
+        db.rawQuery("SELECT $COLUMNS FROM clips WHERE id = ? AND $VISIBLE", arrayOf(id.toString())).use { c ->
             if (c.moveToFirst()) toMeta(c) else null
         }
 
     override fun findByHash(hash: String): ClipMeta? =
         db.rawQuery(
-            "SELECT $COLUMNS FROM clips WHERE content_hash = ? LIMIT 1",
+            "SELECT $COLUMNS FROM clips WHERE content_hash = ? AND $VISIBLE LIMIT 1",
             arrayOf(hash)
         ).use { c ->
             if (c.moveToFirst()) toMeta(c) else null
@@ -100,7 +123,7 @@ class SqliteClipStorage(dbFile: File) : ClipStorage {
 
     override fun findAllByHash(hash: String): List<ClipMeta> =
         db.rawQuery(
-            "SELECT $COLUMNS FROM clips WHERE content_hash = ?",
+            "SELECT $COLUMNS FROM clips WHERE content_hash = ? AND $VISIBLE",
             arrayOf(hash)
         ).use { c ->
             val out = ArrayList<ClipMeta>()
@@ -215,12 +238,164 @@ class SqliteClipStorage(dbFile: File) : ClipStorage {
         }
     }
 
+
+    // ---------------- SecureRowStorage (المخطط 3) ----------------
+
+    override fun allIncludingHidden(): List<ClipMeta> =
+        db.rawQuery("SELECT $COLUMNS FROM clips", null).use { c ->
+            val list = ArrayList<ClipMeta>()
+
+            while (c.moveToNext()) {
+                list.add(toMeta(c))
+            }
+
+            list
+        }
+
+    override fun getIncludingHidden(id: Long): ClipMeta? =
+        db.rawQuery("SELECT $COLUMNS FROM clips WHERE id = ?", arrayOf(id.toString())).use { c ->
+            if (c.moveToFirst()) toMeta(c) else null
+        }
+
+    override fun reserveCreate(now: Long, fileId: ByteArray, destName: String, locked: Boolean): Long {
+        val values = ContentValues()
+        values.put("created_at", now)
+        values.put("updated_at", now)
+        values.put("pinned", 0)
+        values.put("pin_pos", 0)
+        values.put("line_count", 0)
+        values.put("char_count", 0)
+        values.put("byte_count", 0L)
+        values.put("content_hash", "")
+        values.put("preview", "")
+        values.put("body_file", destName)
+        values.put("last_action", ClipAction.NONE)
+        values.put("last_action_at", 0L)
+        values.put("preview_tail", "")
+        values.put("storage_state", StorageState.PENDING)
+        values.put("pending_kind", PendingKind.CREATE)
+        values.put("format_version", BodyFormat.ENCRYPTED_V1)
+        values.put("file_id", fileId)
+        values.put("locked", if (locked) 1 else 0)
+        values.put("pending_dest", destName)
+
+        return db.insertOrThrow("clips", null, values)
+    }
+
+    override fun activateCreate(id: Long, metaBlob: ByteArray, dekWrap: ByteArray?): Boolean {
+        val values = ContentValues()
+        values.put("storage_state", StorageState.ACTIVE)
+        values.put("pending_kind", PendingKind.NONE)
+        values.put("meta_blob", metaBlob)
+        values.put("dek_wrap", dekWrap)
+        values.putNull("pending_dest")
+
+        return db.update(
+            "clips",
+            values,
+            "id = ? AND storage_state = ? AND pending_kind = ?",
+            arrayOf(id.toString(), StorageState.PENDING.toString(), PendingKind.CREATE.toString())
+        ) > 0
+    }
+
+    override fun beginMigration(id: Long, fileId: ByteArray, srcName: String, destName: String): Boolean {
+        val values = ContentValues()
+        values.put("storage_state", StorageState.PENDING)
+        values.put("pending_kind", PendingKind.MIGRATE)
+        values.put("file_id", fileId)
+        values.put("pending_src", srcName)
+        values.put("pending_dest", destName)
+
+        return db.update(
+            "clips",
+            values,
+            "id = ? AND storage_state = ?",
+            arrayOf(id.toString(), StorageState.LEGACY_PLAINTEXT.toString())
+        ) > 0
+    }
+
+    override fun activateMigration(id: Long, metaBlob: ByteArray): Boolean {
+        // body_file ← pending_dest قبل تفريغ pending_* (كل التعيينات تقرأ القيم القديمة للصف).
+        val sql = "UPDATE clips SET storage_state = 2, pending_kind = 0, format_version = 1, " +
+            "body_file = pending_dest, meta_blob = ?, line_count = 0, char_count = 0, byte_count = 0, " +
+            "content_hash = '', preview = '', preview_tail = '', pending_src = NULL, pending_dest = NULL " +
+            "WHERE id = ? AND storage_state = 1 AND pending_kind = 2 AND pending_dest IS NOT NULL"
+
+        db.compileStatement(sql).use { statement ->
+            statement.bindBlob(1, metaBlob)
+            statement.bindLong(2, id)
+
+            return statement.executeUpdateDelete() > 0
+        }
+    }
+
+    override fun abortMigration(id: Long): Boolean {
+        val values = ContentValues()
+        values.put("storage_state", StorageState.LEGACY_PLAINTEXT)
+        values.put("pending_kind", PendingKind.NONE)
+        values.putNull("file_id")
+        values.putNull("pending_src")
+        values.putNull("pending_dest")
+
+        return db.update(
+            "clips",
+            values,
+            "id = ? AND storage_state = ? AND pending_kind = ?",
+            arrayOf(id.toString(), StorageState.PENDING.toString(), PendingKind.MIGRATE.toString())
+        ) > 0
+    }
+
+    override fun deletePendingCreate(id: Long): Boolean =
+        db.delete(
+            "clips",
+            "id = ? AND storage_state = ? AND pending_kind = ?",
+            arrayOf(id.toString(), StorageState.PENDING.toString(), PendingKind.CREATE.toString())
+        ) > 0
+
+    override fun readSecure(id: Long): SecureRow? =
+        db.rawQuery(
+            "SELECT file_id, meta_blob, dek_wrap FROM clips WHERE id = ?",
+            arrayOf(id.toString())
+        ).use { c ->
+            if (c.moveToFirst()) {
+                SecureRow(
+                    if (c.isNull(0)) null else c.getBlob(0),
+                    if (c.isNull(1)) null else c.getBlob(1),
+                    if (c.isNull(2)) null else c.getBlob(2)
+                )
+            } else {
+                null
+            }
+        }
+
+    override fun setLockedAndWrap(id: Long, locked: Boolean, dekWrap: ByteArray?): Boolean {
+        val values = ContentValues()
+        values.put("locked", if (locked) 1 else 0)
+        values.put("dek_wrap", dekWrap)
+
+        return db.update("clips", values, "id = ?", arrayOf(id.toString())) > 0
+    }
+
     companion object {
         const val SCHEMA_VERSION = ClipSchema.CURRENT_VERSION
 
         private const val COLUMNS =
             "id, created_at, updated_at, pinned, pin_pos, line_count, " +
                 "char_count, byte_count, preview, body_file, " +
-                "last_action, last_action_at, preview_tail"
+                "last_action, last_action_at, preview_tail, " +
+                "storage_state, pending_kind, format_version, file_id, locked, pending_src, pending_dest"
+
+        /** السجلات المرئية: كل شيء عدا PENDING/إنشاء (مقطع جديد لم يُعتمد بعد). */
+        private const val VISIBLE = "NOT (storage_state = 1 AND pending_kind = 1)"
+
+        private fun hex(bytes: ByteArray): String {
+            val sb = StringBuilder(bytes.size * 2)
+
+            for (b in bytes) {
+                sb.append((b.toInt() and 0xFF).toString(16).padStart(2, '0'))
+            }
+
+            return sb.toString()
+        }
     }
 }
