@@ -363,7 +363,7 @@ class VaultManagerInstrumentedTest {
         requireLockScreen()
 
         val dir = tempDir()
-        val key = deviceKey(validity = 1)
+        val key = deviceKey(validity = 10)
         val m = manager(dir, KeystoreDeviceKeyProvider(key)) { true }
 
         assertTrue(call { m.beginSetup(it) }.ok)
@@ -374,7 +374,7 @@ class VaultManagerInstrumentedTest {
         val record = File(dir, "vault.bin").readBytes()
         val restarted = manager(dir, KeystoreDeviceKeyProvider(key)) { true }
 
-        Thread.sleep(2_500)
+        Thread.sleep(11_500)
 
         val outcome = call { restarted.resetPin("999999".toCharArray(), it) }
 

@@ -1,5 +1,7 @@
 package com.arabicsmart.keyboard
 
+import com.arabicsmart.keyboard.vault.EnvelopeCipher
+import com.arabicsmart.keyboard.vault.HmacKey
 import com.arabicsmart.keyboard.vault.PinAttemptGuard
 import com.arabicsmart.keyboard.vault.VaultCore
 import com.arabicsmart.keyboard.vault.VaultError
@@ -7,6 +9,7 @@ import com.arabicsmart.keyboard.vault.VaultException
 import com.arabicsmart.keyboard.vault.VaultRecord
 import com.arabicsmart.keyboard.vault.VaultSession
 import com.arabicsmart.keyboard.vault.VaultStatus
+import com.arabicsmart.keyboard.vault.VaultStore
 import java.security.SecureRandom
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -545,6 +548,171 @@ class VaultCoreTest {
         clock.now += 1_000_000L
 
         assertTrue(sameVmk(original, core.unlockWithPin(pin("123456"))))
+    }
+
+    // ---------------- ترتيب عمليات الإعداد (B2-1 FIX2) ----------------
+    //
+    // سبب الاختبارات: غلاف الجهاز يحتاج مصادقة جهاز حديثة (نافذة محدودة)، واشتقاق الرقم (PBKDF2 ثم HMAC
+    // بالـPepper) بطيء. كل اشتقاق ينتهي باستدعاء pepper.hmac، ولا توجد استدعاءات أخرى داخله؛ فحدوث
+    // عمليتي الجهاز قبل أول pepper.hmac يعني حدوثهما قبل أي اشتقاق للرقم.
+
+    /** Pepper تجريبي يسجل الأحداث؛ [tamperFromCall] يفسد ناتج الاستدعاء رقم n فصاعدًا (لاختبار التحقق). */
+    private class RecordingPepper(
+        private val log: MutableList<String>,
+        private val tamperFromCall: Int = Int.MAX_VALUE
+    ) : HmacKey {
+
+        private val inner = SoftHmacKey()
+        private var calls = 0
+
+        override fun exists(): Boolean = inner.exists()
+
+        override fun create() {
+            log.add("pepper.create")
+            inner.create()
+        }
+
+        override fun hmac(data: ByteArray): ByteArray {
+            calls++
+            log.add("pepper.hmac")
+
+            val out = inner.hmac(data)
+
+            if (calls >= tamperFromCall) {
+                out[0] = (out[0].toInt() xor 1).toByte()
+            }
+
+            return out
+        }
+    }
+
+    /** غلاف جهاز تجريبي يسجل الختم والفتح؛ يمكنه إفشال أيٍّ منهما أو إفساد ناتج الفتح. */
+    private class RecordingDevice(
+        private val log: MutableList<String>,
+        private val failSealWith: VaultError? = null,
+        private val failOpenWith: VaultError? = null,
+        private val corruptOpenedPlaintext: Boolean = false
+    ) : EnvelopeCipher {
+
+        private val inner = SoftDeviceCipher()
+
+        override fun seal(aad: ByteArray, plain: ByteArray): ByteArray {
+            log.add("device.seal")
+            failSealWith?.let { throw VaultException(it) }
+
+            return inner.seal(aad, plain)
+        }
+
+        override fun open(aad: ByteArray, sealed: ByteArray): ByteArray {
+            log.add("device.open")
+            failOpenWith?.let { throw VaultException(it) }
+
+            val plain = inner.open(aad, sealed)
+
+            if (corruptOpenedPlaintext) {
+                plain[0] = (plain[0].toInt() xor 1).toByte()
+            }
+
+            return plain
+        }
+    }
+
+    /** مخزن تجريبي يسجل لحظة الكتابة. */
+    private class RecordingStore(private val log: MutableList<String>, private val inner: MemoryVaultStore) : VaultStore {
+
+        override fun read(): ByteArray? = inner.read()
+
+        override fun write(data: ByteArray) {
+            log.add("store.write")
+            inner.write(data)
+        }
+    }
+
+    private fun recordingCore(log: MutableList<String>, pepperKey: RecordingPepper): VaultCore =
+        VaultCore(RecordingStore(log, store), pepperKey, guard(), random, 100_000)
+
+    /** Pepper موجود مسبقًا كي لا يظهر إنشاؤه في السجل؛ ثم يُمسح السجل. */
+    private fun readyPepper(log: MutableList<String>, tamperFromCall: Int = Int.MAX_VALUE): RecordingPepper {
+        val recording = RecordingPepper(log, tamperFromCall)
+
+        recording.create()
+        log.clear()
+
+        return recording
+    }
+
+    @Test
+    fun setupSealsAndVerifiesTheDeviceEnvelopeBeforeAnyPinDerivationAndWritesLast() {
+        val log = mutableListOf<String>()
+        val core = recordingCore(log, readyPepper(log))
+        val enteredPin = pin()
+
+        assertTrue(core.setup(enteredPin, RecordingDevice(log)).isOpen)
+
+        // device.seal ثم device.open (تحقق الجهاز) أولًا؛ ثم اشتقاقا الرقم (بناء ثم تحقق)؛ ثم الكتابة أخيرًا.
+        assertEquals(
+            listOf("device.seal", "device.open", "pepper.hmac", "pepper.hmac", "store.write"),
+            log
+        )
+        assertTrue(log.indexOf("device.open") < log.indexOf("pepper.hmac"))
+        assertTrue(log.lastIndexOf("pepper.hmac") < log.indexOf("store.write"))
+        assertTrue(enteredPin.all { it == '\u0000' })
+    }
+
+    @Test
+    fun aDeviceFailureDuringSetupHappensBeforeAnyPinDerivationAndWritesNothing() {
+        val sealLog = mutableListOf<String>()
+        val sealError = errorOf {
+            recordingCore(sealLog, readyPepper(sealLog)).setup(pin(), RecordingDevice(sealLog, failSealWith = VaultError.AUTH_REQUIRED))
+        }
+
+        assertEquals(VaultError.AUTH_REQUIRED, sealError)
+        assertEquals(listOf("device.seal"), sealLog)
+        assertEquals(null, store.data)
+
+        val openLog = mutableListOf<String>()
+        val openError = errorOf {
+            recordingCore(openLog, readyPepper(openLog)).setup(pin(), RecordingDevice(openLog, failOpenWith = VaultError.AUTH_REQUIRED))
+        }
+
+        // فشل فتح غلاف الجهاز يوقف الإعداد دون أي اشتقاق للرقم ودون كتابة.
+        assertEquals(VaultError.AUTH_REQUIRED, openError)
+        assertEquals(listOf("device.seal", "device.open"), openLog)
+        assertEquals(null, store.data)
+        assertEquals(0, store.writes)
+    }
+
+    @Test
+    fun aDeviceEnvelopeThatDoesNotOpenTheSameVmkIsRejectedBeforeAnyPinDerivation() {
+        val log = mutableListOf<String>()
+        val p = pin()
+        val error = errorOf {
+            recordingCore(log, readyPepper(log)).setup(p, RecordingDevice(log, corruptOpenedPlaintext = true))
+        }
+
+        // التحقق الفعلي من المطابقة باقٍ (لا اختبار شكلي).
+        assertEquals(VaultError.CRYPTO_FAILURE, error)
+        assertEquals(listOf("device.seal", "device.open"), log)
+        assertEquals(null, store.data)
+        assertTrue(p.all { it == '\u0000' })
+    }
+
+    @Test
+    fun thePinEnvelopeIsStillVerifiedBeforeTheRecordIsWritten() {
+        val log = mutableListOf<String>()
+        val p = pin()
+
+        // الاشتقاق الثاني (تحقق غلاف الرقم) يُفسَد ⇒ يجب أن يفشل الإعداد قبل الكتابة.
+        val error = errorOf {
+            recordingCore(log, readyPepper(log, tamperFromCall = 2)).setup(p, RecordingDevice(log))
+        }
+
+        assertEquals(VaultError.CRYPTO_FAILURE, error)
+        assertEquals(listOf("device.seal", "device.open", "pepper.hmac", "pepper.hmac"), log)
+        assertFalse(log.contains("store.write"))
+        assertEquals(null, store.data)
+        assertEquals(0, store.writes)
+        assertTrue(p.all { it == '\u0000' })
     }
 }
 

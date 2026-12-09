@@ -455,7 +455,7 @@ class KeystoreVaultInstrumentedTest {
         requireLockScreen()
 
         val dir = tempDir()
-        val key = deviceKey(validity = 1)
+        val key = deviceKey(validity = 10)
 
         key.create()
         authenticateOrSkip(key)
@@ -466,7 +466,7 @@ class KeystoreVaultInstrumentedTest {
 
         val record = File(dir, "vault.bin").readBytes()
 
-        Thread.sleep(2_500)
+        Thread.sleep(11_500)
 
         assertEquals(VaultError.AUTH_REQUIRED, errorOf { core.resetPin(key.cipher(), "999999".toCharArray()) })
         assertArrayEquals(record, File(dir, "vault.bin").readBytes())

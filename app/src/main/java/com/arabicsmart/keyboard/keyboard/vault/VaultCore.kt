@@ -83,11 +83,17 @@ class VaultCore(
             val vmk = randomBytes(VaultEnvelope.VMK_BYTES)
 
             try {
-                val pinBlob = buildPinEnvelope(vaultId, vmk, pin)
+                // الترتيب مقصود: عمليتا غلاف الجهاز (الختم ثم الفتح للتحقق) تحتاجان مصادقة جهاز حديثة
+                // (نافذة محدودة)، فتُنفَّذان مباشرةً قبل أي اشتقاق PBKDF2 للرقم؛ فاشتقاق الرقم (مرتان:
+                // بناء ثم تحقق) قد يستغرق ثوانيَ على أجهزة بطيئة فيستهلك النافذة قبل أن يُفتح الغلاف.
+                // لا يُحذف أي تحقق: يُتحقق من الغلافين كليهما، ولا يُكتب السجل إلا بعد نجاحهما.
                 val deviceBlob = VaultEnvelope.build(VaultEnvelope.TYPE_DEVICE, vaultId, null, deviceCipher, vmk)
 
-                verifyPinEnvelope(pinBlob, pin, vmk)
                 verifyDeviceEnvelope(deviceBlob, deviceCipher, vmk)
+
+                val pinBlob = buildPinEnvelope(vaultId, vmk, pin)
+
+                verifyPinEnvelope(pinBlob, pin, vmk)
 
                 write(VaultRecord(pinBlob, deviceBlob))
                 guard.recordSuccess()
