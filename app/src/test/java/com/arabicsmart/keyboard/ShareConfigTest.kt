@@ -68,8 +68,9 @@ class ShareConfigTest {
 
     @Test
     fun onlyTheEditActivityWasAdded() {
-        // SettingsActivity وThemeSettingsActivity وClipEditActivity (شاشة تعديل الحافظة المستقلة).
-        assertEquals(3, Regex("<activity").findAll(manifest).count())
+        // SettingsActivity وThemeSettingsActivity وClipEditActivity (شاشة تعديل الحافظة المستقلة)
+        // وProtectionActivity (شاشة الخزنة، 8.2-B2-1). التغيير الوحيد هنا: 3 → 4.
+        assertEquals(4, Regex("<activity").findAll(manifest).count())
     }
 
     @Test

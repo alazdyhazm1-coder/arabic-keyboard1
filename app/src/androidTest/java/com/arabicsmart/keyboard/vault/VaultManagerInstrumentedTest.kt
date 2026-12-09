@@ -1,0 +1,438 @@
+package com.arabicsmart.keyboard.vault
+
+import android.content.Context
+import android.content.Intent
+import android.os.ParcelFileDescriptor
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
+import com.arabicsmart.keyboard.settings.ProtectionActivity
+import java.io.File
+import java.security.KeyStore
+import java.security.SecureRandom
+import java.util.concurrent.Executor
+import org.junit.After
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Assume.assumeTrue
+import org.junit.Before
+import org.junit.Test
+import org.junit.runner.RunWith
+
+/**
+ * 8.2-B2-1 — VaultManager مع Android Keystore الحقيقي وملفات حقيقية (API 29 وAPI 30 في CI).
+ *
+ * الجزء الأول يستعمل Pepper ومفتاح توثيق المحاولات الحقيقيين مع مفتاح جهاز بديل برمجي (لا يحتاج قفل
+ * شاشة). الجزء الثاني يستعمل مفتاح الجهاز الحقيقي ويحتاج قفل شاشة آمنًا يهيّئه الاختبار عبر locksettings؛
+ * وما يعتمد على «نجاح مصادقة النظام» يُتخطى بـAssume إن لم تمنح الصورة Keystore رمز مصادقة (يظهر skipped
+ * ويُعدّ غير متحقق). لا اختبار هنا يعرض نافذة التأكيد أو BiometricPrompt المرئية: هذا على الهاتف.
+ * الاختبارات تستعمل aliases اختبارية منفصلة، ولا تلمس aliases الإنتاج إلا اختبار فتح الشاشة (قراءة فقط).
+ */
+@RunWith(AndroidJUnit4::class)
+class VaultManagerInstrumentedTest {
+
+    private val instrumentation = InstrumentationRegistry.getInstrumentation()
+    private val context: Context = instrumentation.targetContext
+    private val random = SecureRandom()
+
+    private val pepperAlias = "askb_test_mgr_pepper"
+    private val attemptsAlias = "askb_test_mgr_attempts"
+    private val deviceAlias = "askb_test_mgr_device"
+    private val testPin = "135790"
+    private var lockScreenSetByTest = false
+
+    private fun pepper() = KeystoreHmacKey(pepperAlias, VaultError.PEPPER_MISSING)
+    private fun attempts() = KeystoreHmacKey(attemptsAlias, VaultError.KEY_MISSING)
+    private fun deviceKey(validity: Int = KeystoreDeviceKey.DEFAULT_VALIDITY_SECONDS) = KeystoreDeviceKey(deviceAlias, validity)
+
+    /** مفتاح جهاز برمجي لاختبارات لا تحتاج قفل شاشة. */
+    private class SoftDeviceProvider : DeviceKeyProvider {
+        var present = false
+        private var key = ByteArray(32)
+
+        override fun exists() = present
+
+        override fun create() {
+            key = ByteArray(32).also { SecureRandom().nextBytes(it) }
+            present = true
+        }
+
+        override fun delete() {
+            present = false
+        }
+
+        override fun cipher(): EnvelopeCipher = object : EnvelopeCipher {
+            override fun seal(aad: ByteArray, plain: ByteArray) = AesGcmEnvelopeCipher(key).seal(aad, plain)
+            override fun open(aad: ByteArray, sealed: ByteArray) = AesGcmEnvelopeCipher(key).open(aad, sealed)
+        }
+    }
+
+    @Before
+    fun clean() {
+        pepper().delete()
+        attempts().delete()
+        deviceKey().delete()
+    }
+
+    @After
+    fun cleanUp() {
+        pepper().delete()
+        attempts().delete()
+        deviceKey().delete()
+        clearLockScreen()
+    }
+
+    // ---------------- أدوات ----------------
+
+    private fun shell(command: String): String {
+        val pfd = instrumentation.uiAutomation.executeShellCommand(command)
+
+        return ParcelFileDescriptor.AutoCloseInputStream(pfd).use { it.readBytes().toString(Charsets.UTF_8) }
+    }
+
+    private fun requireLockScreen() {
+        if (!DeviceAuth.isDeviceSecure(context)) {
+            shell("locksettings set-pin $testPin")
+            lockScreenSetByTest = true
+        }
+
+        assumeTrue("could not enable a secure lock screen on this emulator image", DeviceAuth.isDeviceSecure(context))
+    }
+
+    private fun clearLockScreen() {
+        if (lockScreenSetByTest) {
+            shell("locksettings clear --old $testPin")
+            lockScreenSetByTest = false
+        }
+    }
+
+    private fun authenticateOrSkip(key: KeystoreDeviceKey) {
+        shell("locksettings verify --old $testPin")
+
+        try {
+            key.cipher().seal("probe".toByteArray(), ByteArray(32))
+        } catch (e: VaultException) {
+            assumeTrue("shell credential verification did not authorize Keystore use (${e.error})", false)
+        }
+    }
+
+    private fun tempDir(): File = File(context.cacheDir, "vault-mgr-${System.nanoTime()}").also { it.mkdirs() }
+
+    private fun manager(dir: File, device: DeviceKeyProvider, secure: () -> Boolean = { true }): VaultManager = VaultManager(
+        dir,
+        FileVaultStore(File(dir, "vault.bin")),
+        FileAttemptStorage(File(dir, "attempts.bin")),
+        pepper(),
+        attempts(),
+        device,
+        secure,
+        Executor { it.run() },
+        { it.run() },
+        SystemWallClock,
+        100_000,
+        random
+    )
+
+    private fun call(op: ((VaultOutcome) -> Unit) -> Unit): VaultOutcome {
+        var result: VaultOutcome? = null
+
+        op { result = it }
+
+        return result!!
+    }
+
+    private fun setup(m: VaultManager, pin: String = "123456"): VaultOutcome {
+        assertTrue(call { m.beginSetup(it) }.ok)
+
+        return call { m.completeSetup(pin.toCharArray(), it) }
+    }
+
+    private fun sameVmk(a: VaultSession, b: VaultSession): Boolean {
+        val fileKey = ByteArray(32).also { random.nextBytes(it) }
+        val wrapped = a.keyWrapper().wrap(fileKey, "probe".toByteArray())
+
+        return try {
+            b.keyWrapper().unwrap(wrapped, "probe".toByteArray()).contentEquals(fileKey)
+        } catch (e: Exception) {
+            false
+        }
+    }
+
+    private fun androidKeyStore(): KeyStore = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+
+    // ---------------- مفاتيح Keystore الحقيقية + ملفات حقيقية (بلا قفل شاشة) ----------------
+
+    @Test
+    fun anEmptyDeviceIsUninitializedAndNothingIsCreated() {
+        val dir = tempDir()
+        val outcome = call { manager(dir, SoftDeviceProvider()).refresh(it) }
+
+        assertEquals(VaultPhase.UNINITIALIZED, outcome.state.phase)
+        assertFalse(File(dir, "vault.bin").exists())
+        assertFalse(pepper().exists())
+        assertFalse(attempts().exists())
+    }
+
+    @Test
+    fun setupCreatesTheFilesAndTheRealKeystoreKeys() {
+        val dir = tempDir()
+        val m = manager(dir, SoftDeviceProvider())
+        val outcome = setup(m)
+
+        assertTrue(outcome.ok)
+        assertEquals(VaultPhase.UNLOCKED, outcome.state.phase)
+        assertTrue(File(dir, "vault.bin").isFile)
+        assertTrue(File(dir, "attempts.bin").isFile)
+        assertTrue(androidKeyStore().containsAlias(pepperAlias))
+        assertTrue(androidKeyStore().containsAlias(attemptsAlias))
+        assertFalse(File(dir, "vault.bin").readBytes().toString(Charsets.ISO_8859_1).contains("123456"))
+    }
+
+    @Test
+    fun aNewProcessStartsLockedAndWrongPinsPersistThroughTheRealKeystoreMac() {
+        val dir = tempDir()
+        val device = SoftDeviceProvider()
+        val first = manager(dir, device)
+
+        setup(first)
+
+        val restarted = manager(dir, device)
+
+        assertEquals(VaultPhase.LOCKED, call { restarted.refresh(it) }.state.phase)
+        assertNull(restarted.currentSession())
+
+        repeat(5) {
+            assertEquals(VaultError.WRONG_PIN, call { restarted.unlock("000000".toCharArray(), it) }.error)
+        }
+
+        val again = manager(dir, device)
+
+        assertEquals(VaultError.LOCKED_OUT, call { again.unlock("123456".toCharArray(), it) }.error)
+        assertNull(again.currentSession())
+    }
+
+    @Test
+    fun lockingClosesTheSessionForGood() {
+        val dir = tempDir()
+        val m = manager(dir, SoftDeviceProvider())
+
+        setup(m)
+
+        val session = m.currentSession()!!
+
+        m.lock()
+
+        assertFalse(session.isOpen)
+        assertNull(m.currentSession())
+    }
+
+    @Test
+    fun changingThePinKeepsTheVmkWithRealKeys() {
+        val dir = tempDir()
+        val device = SoftDeviceProvider()
+        val m = manager(dir, device)
+
+        setup(m)
+
+        val original = m.currentSession()!!
+
+        assertEquals(VaultError.WRONG_PIN, call { m.changePin("000000".toCharArray(), "654321".toCharArray(), it) }.error)
+        assertTrue(call { m.changePin("123456".toCharArray(), "654321".toCharArray(), it) }.ok)
+
+        val reopened = manager(dir, device)
+
+        assertTrue(call { reopened.unlock("654321".toCharArray(), it) }.ok)
+        assertTrue(sameVmk(original, reopened.currentSession()!!))
+    }
+
+    @Test
+    fun aLostRealPepperIsAFaultAndIsNeverRecreatedByUnlockOrSetup() {
+        val dir = tempDir()
+        val device = SoftDeviceProvider()
+        val m = manager(dir, device)
+
+        setup(m)
+        pepper().delete()
+
+        val restarted = manager(dir, device)
+        val state = call { restarted.refresh(it) }.state
+
+        assertEquals(VaultPhase.FAULT, state.phase)
+        assertEquals(VaultFault.PEPPER_MISSING, state.fault)
+        assertEquals(VaultError.PEPPER_MISSING, call { restarted.unlock("123456".toCharArray(), it) }.error)
+        assertEquals(VaultError.PEPPER_MISSING, call { restarted.beginSetup(it) }.error)
+        assertFalse(pepper().exists())
+    }
+
+    @Test
+    fun aLostRealAttemptsKeyIsAFaultAndIsNeverRecreatedByUnlock() {
+        val dir = tempDir()
+        val device = SoftDeviceProvider()
+
+        setup(manager(dir, device))
+        attempts().delete()
+
+        val restarted = manager(dir, device)
+        val state = call { restarted.refresh(it) }.state
+
+        assertEquals(VaultFault.ATTEMPTS_KEY_MISSING, state.fault)
+        assertEquals(VaultError.KEY_MISSING, call { restarted.unlock("123456".toCharArray(), it) }.error)
+        assertFalse(attempts().exists())
+    }
+
+    @Test
+    fun aRealPepperLossIsRecoveredOnlyByTheExplicitDeviceReset() {
+        val dir = tempDir()
+        val device = SoftDeviceProvider()
+        val first = manager(dir, device)
+
+        setup(first)
+
+        val original = first.currentSession()!!
+
+        pepper().delete()
+
+        val restarted = manager(dir, device)
+        val outcome = call { restarted.resetPin("999999".toCharArray(), it) }
+
+        assertTrue(outcome.ok)
+        assertTrue(pepper().exists())
+        assertTrue(sameVmk(original, restarted.currentSession()!!))
+    }
+
+    @Test
+    fun aCorruptRecordIsAFaultWithRealKeysAndSetupNeverReplacesIt() {
+        val dir = tempDir()
+        val device = SoftDeviceProvider()
+
+        setup(manager(dir, device))
+
+        val file = File(dir, "vault.bin")
+
+        file.writeBytes(ByteArray(40) { 9 })
+
+        val restarted = manager(dir, device)
+
+        assertEquals(VaultFault.ENVELOPE_CORRUPT, call { restarted.refresh(it) }.state.fault)
+        assertEquals(VaultError.ALREADY_INITIALIZED, call { restarted.beginSetup(it) }.error)
+        assertArrayEquals(ByteArray(40) { 9 }, file.readBytes())
+    }
+
+    // ---------------- مفتاح الجهاز الحقيقي (يحتاج قفل شاشة آمنًا) ----------------
+
+    @Test
+    fun setupIsRefusedWithoutASecureLockScreenAndNoDeviceKeyIsCreated() {
+        shell("locksettings clear --old $testPin")
+        assumeTrue("this image has a secure lock screen that the test cannot clear", !DeviceAuth.isDeviceSecure(context))
+
+        val m = manager(tempDir(), KeystoreDeviceKeyProvider(deviceKey())) { DeviceAuth.isDeviceSecure(context) }
+
+        assertEquals(VaultError.NO_SECURE_LOCK_SCREEN, call { m.beginSetup(it) }.error)
+        assertFalse(deviceKey().exists())
+    }
+
+    @Test
+    fun resettingThePinThroughTheRealDeviceKeyKeepsTheVmk() {
+        requireLockScreen()
+
+        val dir = tempDir()
+        val key = deviceKey()
+        val m = manager(dir, KeystoreDeviceKeyProvider(key)) { DeviceAuth.isDeviceSecure(context) }
+
+        assertTrue(call { m.beginSetup(it) }.ok)
+        authenticateOrSkip(key)
+
+        assertTrue(call { m.completeSetup("123456".toCharArray(), it) }.ok)
+
+        val original = m.currentSession()!!
+        val restarted = manager(dir, KeystoreDeviceKeyProvider(key)) { true }
+
+        authenticateOrSkip(key)
+
+        val outcome = call { restarted.resetPin("999999".toCharArray(), it) }
+
+        assertTrue("reset failed: ${outcome.error}", outcome.ok)
+        assertTrue(sameVmk(original, restarted.currentSession()!!))
+    }
+
+    @Test
+    fun anExpiredAuthenticationWindowIsAuthRequiredNotAWrongPinAndChangesNothing() {
+        requireLockScreen()
+
+        val dir = tempDir()
+        val key = deviceKey(validity = 1)
+        val m = manager(dir, KeystoreDeviceKeyProvider(key)) { true }
+
+        assertTrue(call { m.beginSetup(it) }.ok)
+        authenticateOrSkip(key)
+
+        assertTrue(call { m.completeSetup("123456".toCharArray(), it) }.ok)
+
+        val record = File(dir, "vault.bin").readBytes()
+        val restarted = manager(dir, KeystoreDeviceKeyProvider(key)) { true }
+
+        Thread.sleep(2_500)
+
+        val outcome = call { restarted.resetPin("999999".toCharArray(), it) }
+
+        assertEquals(VaultError.AUTH_REQUIRED, outcome.error)
+        assertEquals(VaultPhase.LOCKED, outcome.state.phase)
+        assertArrayEquals(record, File(dir, "vault.bin").readBytes())
+        assertTrue(call { restarted.unlock("123456".toCharArray(), it) }.ok)
+    }
+
+    @Test
+    fun removingTheLockScreenLeavesThePinWorkingAndFlagsTheDeviceKey() {
+        requireLockScreen()
+
+        val dir = tempDir()
+        val key = deviceKey()
+        val m = manager(dir, KeystoreDeviceKeyProvider(key)) { true }
+
+        assertTrue(call { m.beginSetup(it) }.ok)
+        authenticateOrSkip(key)
+        assertTrue(call { m.completeSetup("123456".toCharArray(), it) }.ok)
+
+        shell("locksettings clear --old $testPin")
+        lockScreenSetByTest = false
+        assumeTrue("the lock screen could not be removed on this image", !DeviceAuth.isDeviceSecure(context))
+
+        val restarted = manager(dir, KeystoreDeviceKeyProvider(key)) { true }
+        val state = call { restarted.refresh(it) }.state
+
+        // يختلف السلوك بين الإصدارات: مفتاح محذوف أو مُبطل؛ في الحالتين الرقم يعمل ولا يُنشأ مفتاح بديل.
+        assertTrue(state.fault == VaultFault.DEVICE_KEY_MISSING || state.fault == VaultFault.NONE)
+        assertTrue(call { restarted.unlock("123456".toCharArray(), it) }.ok)
+
+        val reset = call { restarted.resetPin("999999".toCharArray(), it) }
+
+        // لا يُنشأ مفتاح جهاز بديل بصمت: الإعادة تفشل بنوع مميز (مفقود أو مُبطل).
+        assertNotNull(reset.error)
+        assertTrue(reset.error == VaultError.KEY_MISSING || reset.error == VaultError.KEY_INVALIDATED)
+    }
+
+    // ---------------- الشاشة (فتح دون إنشاء أي شيء) ----------------
+
+    @Test
+    fun theProtectionScreenOpensWithoutCreatingAnyVaultFileOrKey() {
+        val dir = VaultPaths.dir(context)
+        val existedBefore = VaultPaths.vaultFile(dir).exists()
+        val pepperBefore = KeystoreHmacKey.pepper().exists()
+
+        val intent = Intent(context, ProtectionActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        val activity = instrumentation.startActivitySync(intent)
+
+        assertNotNull(activity)
+
+        instrumentation.waitForIdleSync()
+
+        assertFalse(activity.isFinishing)
+        assertEquals(existedBefore, VaultPaths.vaultFile(dir).exists())
+        assertEquals(pepperBefore, KeystoreHmacKey.pepper().exists())
+
+        instrumentation.runOnMainSync { activity.finish() }
+    }
+}

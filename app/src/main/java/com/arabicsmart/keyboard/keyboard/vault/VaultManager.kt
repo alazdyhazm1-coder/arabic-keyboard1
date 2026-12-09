@@ -1,0 +1,416 @@
+package com.arabicsmart.keyboard.vault
+
+import android.content.Context
+import android.os.Handler
+import android.os.Looper
+import java.io.File
+import java.security.SecureRandom
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.Executor
+import java.util.concurrent.Executors
+
+/** مفتاح الجهاز كما يراه المدير (واجهة كي تُختبر المنطقيات دون Keystore). */
+interface DeviceKeyProvider {
+
+    fun exists(): Boolean
+
+    /** يرمي NO_SECURE_LOCK_SCREEN عند غياب قفل شاشة آمن؛ ولا يستبدل مفتاحًا موجودًا. */
+    fun create()
+
+    fun delete()
+
+    fun cipher(): EnvelopeCipher
+}
+
+/** تنفيذ الإنتاج: يلفّ [KeystoreDeviceKey] دون تغيير اسم المفتاح المعتمد. */
+class KeystoreDeviceKeyProvider(private val key: KeystoreDeviceKey = KeystoreDeviceKey()) : DeviceKeyProvider {
+
+    override fun exists(): Boolean = key.exists()
+
+    override fun create() = key.create()
+
+    override fun delete() = key.delete()
+
+    override fun cipher(): EnvelopeCipher = key.cipher()
+}
+
+/**
+ * المالك الوحيد لـ[VaultCore] و[VaultSession] على مستوى عملية التطبيق (8.2-B2-1).
+ *
+ * - كل العمليات (ومنها PBKDF2 الثقيل) تُنفَّذ على منفّذ خلفي واحد؛ ونتائجها تعود عبر [poster]
+ *   (الخيط الرئيسي في الإنتاج). لا عملية تُستدعى على خيط الواجهة.
+ * - الجلسة في الذاكرة فقط: بعد موت العملية أو إعادة التشغيل تبدأ الخزنة مقفلة ولا يُقرأ VMK من القرص.
+ * - لا إنشاء لخزنة جديدة إلا في [completeSetup] وعند غياب أي سجل؛ تلف السجل أو فقد مفتاح لا يتحول
+ *   إلى إنشاء ولا إلى plaintext.
+ * - لا يُكتب شيء في السجلات، ولا يُخزَّن الرقم السري ولا VMK في أي مكان غير الجلسة.
+ * - لا علاقة له بـClipManager ولا بمحتويات الحافظة في هذه الدفعة: نجاح الإعداد لا يعني تشفير شيء.
+ */
+class VaultManager internal constructor(
+    private val vaultDir: File,
+    store: VaultStore,
+    attemptStorage: AttemptStorage,
+    private val pepper: HmacKey,
+    private val attemptsKey: HmacKey,
+    private val device: DeviceKeyProvider,
+    private val isDeviceSecure: () -> Boolean,
+    private val executor: Executor,
+    private val poster: (Runnable) -> Unit,
+    private val clock: WallClock = SystemWallClock,
+    iterations: Int = PinKdf.DEFAULT_ITERATIONS,
+    random: SecureRandom = SecureRandom()
+) {
+
+    private val guard = PinAttemptGuard(attemptStorage, attemptsKey, clock)
+    private val core = VaultCore(store, pepper, guard, random, iterations)
+
+    private val sessionLock = Any()
+    private var session: VaultSession? = null
+
+    @Volatile
+    private var deviceKeyInvalidated = false
+
+    private val stateListeners = CopyOnWriteArrayList<() -> Unit>()
+    private val lockListeners = CopyOnWriteArrayList<() -> Unit>()
+
+    // ---------------- مراقبون ----------------
+
+    /** يُستدعى على خيط [poster] بعد كل عملية. لا تستدعِ [refresh] داخله (حلقة لا نهائية). */
+    fun addStateListener(listener: () -> Unit) {
+        stateListeners.add(listener)
+    }
+
+    fun removeStateListener(listener: () -> Unit) {
+        stateListeners.remove(listener)
+    }
+
+    /**
+     * يُستدعى عند كل قفل (يدوي أو بسبب خطأ)، على الخيط الذي أغلق الجلسة، بعد مسحها. هنا تُسحب لاحقًا
+     * الصلاحيات المؤقتة (مثل ClipAccessAuthority.revokeAll في B2-2)؛ لا يُربط شيء بها في B2-1.
+     */
+    fun addLockListener(listener: () -> Unit) {
+        lockListeners.add(listener)
+    }
+
+    fun removeLockListener(listener: () -> Unit) {
+        lockListeners.remove(listener)
+    }
+
+    // ---------------- الجلسة ----------------
+
+    /** الجلسة المفتوحة الآن أو null. لا تُحفظ المرجعية خارج العملية الجارية؛ تُغلق بالقفل. */
+    fun currentSession(): VaultSession? = synchronized(sessionLock) { session?.takeIf { it.isOpen } }
+
+    fun isUnlocked(): Boolean = currentSession() != null
+
+    /** يغلق الجلسة فورًا على الخيط المستدعي (يمسح VMK ويسحب المرجع) ثم يُبلّغ مراقبي القفل. */
+    fun lock(callback: ((VaultOutcome) -> Unit)? = null) {
+        closeSession()
+        submit(callback) { }
+    }
+
+    // ---------------- العمليات (غير متزامنة) ----------------
+
+    /** يحسب الحالة الحالية فقط. */
+    fun refresh(callback: (VaultOutcome) -> Unit) {
+        submit(callback) { }
+    }
+
+    /**
+     * الخطوة الأولى للإعداد: يشترط غياب أي سجل وقفل شاشة آمنًا، ثم يهيّئ مفتاح الجهاز. بعدها على الواجهة
+     * طلب مصادقة الجهاز ثم استدعاء [completeSetup] خلال مدة الصلاحية (30 ثانية).
+     * مفتاح جهاز يتيم (من إعداد انقطع، ولا سجل يشير إليه) يُستبدل؛ ولا يُمس أي مفتاح إن وُجد سجل.
+     */
+    fun beginSetup(callback: (VaultOutcome) -> Unit) {
+        submit(callback) {
+            val state = computeState()
+
+            if (state.phase != VaultPhase.UNINITIALIZED) {
+                throw refusalFor(state, VaultError.ALREADY_INITIALIZED)
+            }
+
+            if (!isDeviceSecure()) {
+                throw VaultException(VaultError.NO_SECURE_LOCK_SCREEN, "secure lock screen required")
+            }
+
+            if (device.exists()) {
+                device.delete()
+            }
+
+            device.create()
+        }
+    }
+
+    /** ينشئ الخزنة (VMK + غلاف الرقم + غلاف الجهاز) ويفتح جلستها. يمسح [pin] في كل المسارات. */
+    fun completeSetup(pin: CharArray, callback: (VaultOutcome) -> Unit) {
+        submit(callback) {
+            try {
+                val state = computeState()
+
+                if (state.phase != VaultPhase.UNINITIALIZED) {
+                    throw refusalFor(state, VaultError.ALREADY_INITIALIZED)
+                }
+
+                if (!device.exists()) {
+                    throw VaultException(VaultError.KEY_MISSING, "device key not prepared")
+                }
+
+                val opened = core.setup(pin, device.cipher())
+
+                installSession(opened)
+                deviceKeyInvalidated = false
+            } finally {
+                pin.fill('\u0000')
+            }
+        }
+    }
+
+    /** يفتح بالرقم. إن كانت الخزنة مفتوحة أصلًا فلا يعيد فتحها. يمسح [pin]. */
+    fun unlock(pin: CharArray, callback: (VaultOutcome) -> Unit) {
+        submit(callback) {
+            try {
+                val state = computeState()
+
+                when (state.phase) {
+                    VaultPhase.UNINITIALIZED -> throw VaultException(VaultError.NOT_INITIALIZED, "no vault")
+                    VaultPhase.FAULT -> throw refusalFor(state, VaultError.ENVELOPE_CORRUPT)
+                    VaultPhase.UNLOCKED -> Unit
+                    VaultPhase.LOCKED -> installSession(core.unlockWithPin(pin))
+                }
+            } finally {
+                pin.fill('\u0000')
+            }
+        }
+    }
+
+    /** تغيير الرقم مع طلب القديم؛ VMK والبيانات لا تتغير. يمسح المصفوفتين. */
+    fun changePin(oldPin: CharArray, newPin: CharArray, callback: (VaultOutcome) -> Unit) {
+        submit(callback) {
+            try {
+                val state = computeState()
+
+                when (state.phase) {
+                    VaultPhase.UNINITIALIZED -> throw VaultException(VaultError.NOT_INITIALIZED, "no vault")
+                    VaultPhase.FAULT -> throw refusalFor(state, VaultError.ENVELOPE_CORRUPT)
+                    VaultPhase.LOCKED, VaultPhase.UNLOCKED -> core.changePin(oldPin, newPin)
+                }
+            } finally {
+                oldPin.fill('\u0000')
+                newPin.fill('\u0000')
+            }
+        }
+    }
+
+    /**
+     * إعادة تعيين الرقم بغلاف الجهاز. على الواجهة أن تكون قد نجحت في مصادقة الجهاز قبل لحظات (30 ثانية)،
+     * وإلا يعود AUTH_REQUIRED دون تغيير أي شيء. تُعيد إنشاء Pepper/مفتاح التوثيق المفقودين صراحةً (استعادة).
+     * تفتح الجلسة عند النجاح. يمسح [newPin].
+     */
+    fun resetPin(newPin: CharArray, callback: (VaultOutcome) -> Unit) {
+        submit(callback) {
+            try {
+                val state = computeState()
+
+                val allowed = when (state.phase) {
+                    VaultPhase.LOCKED, VaultPhase.UNLOCKED -> true
+                    VaultPhase.FAULT -> state.fault.recoverableByDeviceReset
+                    VaultPhase.UNINITIALIZED -> throw VaultException(VaultError.NOT_INITIALIZED, "no vault")
+                }
+
+                if (!allowed) {
+                    throw refusalFor(state, VaultError.ENVELOPE_CORRUPT)
+                }
+
+                val opened = core.resetPin(device.cipher(), newPin)
+
+                installSession(opened)
+                deviceKeyInvalidated = false
+            } finally {
+                newPin.fill('\u0000')
+            }
+        }
+    }
+
+    // ---------------- داخلي ----------------
+
+    private fun submit(callback: ((VaultOutcome) -> Unit)?, block: () -> Unit) {
+        executor.execute {
+            val outcome = try {
+                block()
+                outcomeOf(null, 0L)
+            } catch (e: VaultException) {
+                if (e.error == VaultError.KEY_INVALIDATED) {
+                    deviceKeyInvalidated = true
+                }
+
+                outcomeOf(e.error, e.retryAfterMillis)
+            } catch (e: Exception) {
+                // فشل غير متوقع: رفض مغلق بلا رسالة قد تحمل أسرارًا.
+                outcomeOf(VaultError.CRYPTO_FAILURE, 0L)
+            }
+
+            poster(
+                Runnable {
+                    callback?.invoke(outcome)
+
+                    for (listener in stateListeners) {
+                        listener()
+                    }
+                }
+            )
+        }
+    }
+
+    private fun outcomeOf(error: VaultError?, retryAfterMillis: Long): VaultOutcome {
+        val state = try {
+            computeState()
+        } catch (e: Exception) {
+            closeSession()
+            VaultState(VaultPhase.FAULT, VaultFault.ENVELOPE_CORRUPT)
+        }
+
+        return VaultOutcome(error, retryAfterMillis, state)
+    }
+
+    /** يرفض عملية في مرحلة لا تسمح بها بخطأ يطابق سبب الحالة (لا يُحسب رقمًا خاطئًا). */
+    private fun refusalFor(state: VaultState, whenAlreadyPresent: VaultError): VaultException {
+        val error = when (state.fault) {
+            VaultFault.STORAGE_UNUSABLE -> VaultError.STORE_FAILURE
+            VaultFault.PEPPER_MISSING -> VaultError.PEPPER_MISSING
+            VaultFault.ATTEMPTS_KEY_MISSING -> VaultError.KEY_MISSING
+            VaultFault.ENVELOPE_CORRUPT -> whenAlreadyPresent
+            else -> whenAlreadyPresent
+        }
+
+        return VaultException(error, "operation refused in phase ${state.phase.name}")
+    }
+
+    private fun computeState(): VaultState {
+        val files = VaultPaths.inspect(vaultDir)
+
+        if (files.vault == VaultPaths.FileCondition.NOT_A_FILE || files.vault == VaultPaths.FileCondition.UNREADABLE) {
+            return fault(VaultFault.STORAGE_UNUSABLE)
+        }
+
+        return when (core.status(open = hasOpenSession(), deviceKeyExists = null)) {
+            VaultStatus.UNINITIALIZED -> {
+                closeSession()
+                VaultState(VaultPhase.UNINITIALIZED)
+            }
+
+            VaultStatus.PEPPER_MISSING -> fault(VaultFault.PEPPER_MISSING)
+
+            VaultStatus.LOCKED, VaultStatus.UNLOCKED -> {
+                if (!attemptsKey.exists()) {
+                    fault(VaultFault.ATTEMPTS_KEY_MISSING)
+                } else {
+                    val advisory = when {
+                        !device.exists() -> VaultFault.DEVICE_KEY_MISSING
+                        deviceKeyInvalidated -> VaultFault.DEVICE_KEY_INVALIDATED
+                        else -> VaultFault.NONE
+                    }
+
+                    if (hasOpenSession()) {
+                        VaultState(VaultPhase.UNLOCKED, advisory)
+                    } else {
+                        VaultState(VaultPhase.LOCKED, advisory, retryAfterMillis())
+                    }
+                }
+            }
+
+            else -> fault(VaultFault.ENVELOPE_CORRUPT)
+        }
+    }
+
+    /** خطأ يمنع الفتح: تُغلق أي جلسة مفتوحة (رفض مغلق). */
+    private fun fault(fault: VaultFault): VaultState {
+        closeSession()
+
+        return VaultState(VaultPhase.FAULT, fault)
+    }
+
+    private fun retryAfterMillis(): Long = try {
+        maxOf(0L, guard.snapshot().lockedUntilMillis - clock.nowMillis())
+    } catch (e: VaultException) {
+        0L
+    }
+
+    private fun hasOpenSession(): Boolean = synchronized(sessionLock) { session?.isOpen == true }
+
+    private fun installSession(opened: VaultSession) {
+        synchronized(sessionLock) {
+            val old = session
+
+            session = opened
+
+            if (old != null && old !== opened) {
+                old.close()
+            }
+        }
+    }
+
+    private fun closeSession() {
+        val hadSession = synchronized(sessionLock) {
+            val old = session
+
+            session = null
+            old?.close()
+
+            old != null
+        }
+
+        if (hadSession) {
+            notifyLocked()
+        }
+    }
+
+    private fun notifyLocked() {
+        for (listener in lockListeners) {
+            try {
+                listener()
+            } catch (e: Exception) {
+                // مراقب فاشل لا يمنع بقية المراقبين ولا يترك الجلسة مفتوحة (أُغلقت قبل الإشعار).
+            }
+        }
+    }
+
+    companion object {
+
+        @Volatile
+        private var instance: VaultManager? = null
+
+        /** نسخة واحدة لكل العملية. */
+        fun get(context: Context): VaultManager {
+            val existing = instance
+
+            if (existing != null) {
+                return existing
+            }
+
+            return synchronized(this) {
+                instance ?: create(context.applicationContext).also { instance = it }
+            }
+        }
+
+        private fun create(app: Context): VaultManager {
+            val dir = VaultPaths.dir(app)
+            val main = Handler(Looper.getMainLooper())
+            val executor = Executors.newSingleThreadExecutor { runnable ->
+                val thread = Thread(runnable, "vault-io")
+                thread.isDaemon = true
+                thread
+            }
+
+            return VaultManager(
+                dir,
+                FileVaultStore(VaultPaths.vaultFile(dir)),
+                FileAttemptStorage(VaultPaths.attemptsFile(dir)),
+                KeystoreHmacKey.pepper(),
+                KeystoreHmacKey.attempts(),
+                KeystoreDeviceKeyProvider(),
+                { DeviceAuth.isDeviceSecure(app) },
+                executor,
+                { runnable -> main.post(runnable) }
+            )
+        }
+    }
+}

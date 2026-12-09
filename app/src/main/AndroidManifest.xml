@@ -26,6 +26,12 @@
             android:exported="false"
             android:screenOrientation="portrait" />
 
+        <!-- شاشة الخزنة (8.2-B2-1): إعداد الرقم السري وفتح/قفل الخزنة؛ داخلية غير مصدَّرة. -->
+        <activity
+            android:name=".settings.ProtectionActivity"
+            android:exported="false"
+            android:screenOrientation="portrait" />
+
         <service
             android:name=".ime.ArabicImeService"
             android:label="Arabic Smart Keyboard"

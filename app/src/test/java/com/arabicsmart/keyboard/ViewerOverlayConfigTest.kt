@@ -89,7 +89,8 @@ class ViewerOverlayConfigTest {
         val manifest = read("src/main/AndroidManifest.xml")
 
         assertFalse(manifest.contains("android.permission.INTERNET"))
-        assertEquals(3, Regex("<activity").findAll(manifest).count())
+        // 4 بعد إضافة ProtectionActivity في 8.2-B2-1 (لا Activity أُضيفت للتراكب نفسه).
+        assertEquals(4, Regex("<activity").findAll(manifest).count())
         assertEquals(1, Regex("<provider").findAll(manifest).count())
     }
 

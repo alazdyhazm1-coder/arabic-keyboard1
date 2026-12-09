@@ -79,6 +79,14 @@ class SettingsActivity : Activity() {
         }
         root.addView(themeEntry)
 
+        val protectionEntry = Button(this)
+        // حماية الحافظة (الخزنة)
+        protectionEntry.text = ProtectionMessages.TITLE
+        protectionEntry.setOnClickListener {
+            startActivity(Intent(this, ProtectionActivity::class.java))
+        }
+        root.addView(protectionEntry)
+
         // ---- الحافظة ----
         val clipManager = ClipManager.get(this)
         clipManager.start()
