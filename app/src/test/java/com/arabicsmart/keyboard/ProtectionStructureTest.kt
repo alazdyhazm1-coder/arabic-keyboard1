@@ -24,6 +24,67 @@ class ProtectionStructureTest {
     private val activity get() = read(root + "settings/ProtectionActivity.kt")
     private val manager get() = read(root + "vault/VaultManager.kt")
 
+    // يزيل التعليقات (سطرية وكتلية متداخلة وشروح KDoc) ويُبقي كل ما عداها، ومنه محتوى النصوص
+    // (عاديةً وخامًا) والأحرف، فلا تبتلع الشرطتان المائلتان داخل نص ما بعدهما من الكود.
+    private fun codeOnly(source: String): String {
+        val out = StringBuilder(source.length)
+        var i = 0
+        var blockDepth = 0
+
+        while (i < source.length) {
+            val c = source[i]
+            val next = if (i + 1 < source.length) source[i + 1] else '\u0000'
+
+            if (blockDepth > 0) {
+                if (c == '/' && next == '*') {
+                    blockDepth++
+                    i += 2
+                } else if (c == '*' && next == '/') {
+                    blockDepth--
+                    i += 2
+                } else {
+                    i++
+                }
+            } else if (c == '/' && next == '*') {
+                blockDepth = 1
+                i += 2
+            } else if (c == '/' && next == '/') {
+                while (i < source.length && source[i] != '\n') {
+                    i++
+                }
+            } else if (source.startsWith("\"\"\"", i)) {
+                val end = source.indexOf("\"\"\"", i + 3)
+                val stop = if (end < 0) source.length else end + 3
+
+                out.append(source, i, stop)
+                i = stop
+            } else if (c == '"' || c == '\'') {
+                out.append(c)
+                i++
+
+                while (i < source.length && source[i] != c) {
+                    if (source[i] == '\\' && i + 1 < source.length) {
+                        out.append(source[i])
+                        i++
+                    }
+
+                    out.append(source[i])
+                    i++
+                }
+
+                if (i < source.length) {
+                    out.append(c)
+                    i++
+                }
+            } else {
+                out.append(c)
+                i++
+            }
+        }
+
+        return out.toString()
+    }
+
     // ---------------- Manifest والإعدادات ----------------
 
     @Test
@@ -61,22 +122,72 @@ class ProtectionStructureTest {
 
     @Test
     fun clipManagerAndTheLegacyRepositoryAreNotWiredToTheVault() {
+        // الفحص على الكود الفعلي: التعليقات (KDoc وغيرها) تُزال أولًا، فلا يُحسب ذكر اسم في شرح كاعتماد.
+        // الأسطر النصية داخل الكود تبقى، فاستدعاء بالاسم أو import أو استعمال حقيقي يظل مكشوفًا.
         for (name in listOf("ClipManager.kt", "ClipRepository.kt", "SqliteClipStorage.kt", "ClipDraftStore.kt", "ClipShareEngine.kt")) {
             val file = File(root + "clip/" + name)
 
             if (file.isFile) {
-                val text = file.readText(Charsets.UTF_8)
+                val code = codeOnly(file.readText(Charsets.UTF_8))
 
-                assertFalse(name, text.contains("VaultManager"))
-                assertFalse(name, text.contains("VaultSession"))
+                assertFalse(name, code.contains("VaultManager"))
+                assertFalse(name, code.contains("VaultSession"))
             }
         }
 
-        assertFalse(manager.contains("ClipManager"))
-        assertFalse(manager.contains("SecureClipRepository"))
-        assertFalse(manager.contains("ClipAccessAuthority"))
-        assertFalse(activity.contains("ClipManager"))
-        assertFalse(activity.contains("SecureClipRepository"))
+        val managerCode = codeOnly(manager)
+        val activityCode = codeOnly(activity)
+
+        assertFalse(managerCode.contains("ClipManager"))
+        assertFalse(managerCode.contains("SecureClipRepository"))
+        assertFalse(managerCode.contains("ClipAccessAuthority"))
+        assertFalse(activityCode.contains("ClipManager"))
+        assertFalse(activityCode.contains("SecureClipRepository"))
+    }
+
+    @Test
+    fun commentStrippingDropsCommentedMentionsButKeepsEveryRealReference() {
+        val source = """
+            package demo
+
+            import com.arabicsmart.keyboard.clip.ClipManager
+            /** شرح يذكر ClipManager و SecureClipRepository فقط. */
+            // سطر تعليق يذكر ClipAccessAuthority
+            /* كتلة /* متداخلة ClipManager */ ما زالت تعليقًا */
+            class Demo {
+                val url = "http://example.com/ClipRepository" // تعليق ذيلي يذكر ClipManager
+                val real = SecureClipRepository.create()
+                val c = '/'; val used = ClipAccessAuthority.get()
+            }
+        """.trimIndent()
+
+        val code = codeOnly(source)
+
+        // اعتماد حقيقي (import واستدعاء) يبقى مكشوفًا.
+        assertTrue(code.contains("import com.arabicsmart.keyboard.clip.ClipManager"))
+        assertTrue(code.contains("SecureClipRepository.create()"))
+        assertTrue(code.contains("ClipAccessAuthority.get()"))
+        // `//` داخل نص لا يبتلع بقية السطر ولا يُعدّ تعليقًا.
+        assertTrue(code.contains("\"http://example.com/ClipRepository\""))
+        // ما كان في تعليق فقط يُحذف.
+        assertFalse(code.contains("شرح"))
+        assertFalse(code.contains("تعليق ذيلي"))
+        assertFalse(code.contains("متداخلة"))
+        assertFalse(code.contains("ما زالت تعليقًا"))
+        assertEquals(1, Regex("ClipManager").findAll(code).count())
+    }
+
+    @Test
+    fun commentStrippingDoesNotBlankTheRealSources() {
+        // حارس: الإزالة لا تُفرغ الملفين (وإلا نجح فحص الاستقلال دون معنى).
+        val managerCode = codeOnly(manager)
+        val activityCode = codeOnly(activity)
+
+        assertTrue(managerCode.contains("class VaultManager"))
+        assertTrue(managerCode.contains("VaultCore("))
+        assertTrue(managerCode.contains("executor.execute"))
+        assertTrue(activityCode.contains("class ProtectionActivity"))
+        assertTrue(activityCode.contains("VaultManager.get(this)"))
     }
 
     @Test
