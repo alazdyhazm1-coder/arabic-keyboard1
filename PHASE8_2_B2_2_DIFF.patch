@@ -1,0 +1,2421 @@
+--- /dev/null
++++ b/app/src/androidTest/java/com/arabicsmart/keyboard/clip/ClipOperationRouterInstrumentedTest.kt
+@@ -0,0 +1,301 @@
++package com.arabicsmart.keyboard.clip
++
++import android.content.Context
++import androidx.test.ext.junit.runners.AndroidJUnit4
++import androidx.test.platform.app.InstrumentationRegistry
++import com.arabicsmart.keyboard.vault.AesGcmEnvelopeCipher
++import com.arabicsmart.keyboard.vault.EnvelopeCipher
++import com.arabicsmart.keyboard.vault.FileAttemptStorage
++import com.arabicsmart.keyboard.vault.FileVaultStore
++import com.arabicsmart.keyboard.vault.KeystoreHmacKey
++import com.arabicsmart.keyboard.vault.PinAttemptGuard
++import com.arabicsmart.keyboard.vault.VaultCore
++import com.arabicsmart.keyboard.vault.VaultError
++import com.arabicsmart.keyboard.vault.VaultSession
++import java.io.File
++import java.io.IOException
++import java.security.SecureRandom
++import org.junit.After
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertNotEquals
++import org.junit.Assert.assertNull
++import org.junit.Assert.assertTrue
++import org.junit.Assert.fail
++import org.junit.Before
++import org.junit.Test
++import org.junit.runner.RunWith
++
++/**
++ * 8.2-B2-2 — منفّذ التوجيه فوق SQLite الفعلي وملفات حقيقية وKeystore حقيقي (API 29 وAPI 30 في CI):
++ * التعديل الذري لمقطع ACTIVE (حقول الصف)، استبدال الصف المشروط، الاستمرار بعد إعادة فتح القاعدة، المزيج
++ * LEGACY/ACTIVE، الحذف، وغياب النص الصريح من ملف القاعدة والأجسام. لا يختبر واجهات المستخدم.
++ */
++@RunWith(AndroidJUnit4::class)
++class ClipOperationRouterInstrumentedTest {
++
++    private val context: Context = InstrumentationRegistry.getInstrumentation().targetContext
++    private val random = SecureRandom()
++    private val created = ArrayList<File>()
++
++    private val pepperAlias = "askb_b22_pepper"
++    private val attemptsAlias = "askb_b22_attempts"
++
++    @Before
++    fun cleanAliases() {
++        KeystoreHmacKey(pepperAlias, VaultError.PEPPER_MISSING).delete()
++        KeystoreHmacKey(attemptsAlias, VaultError.KEY_MISSING).delete()
++    }
++
++    @After
++    fun cleanUp() {
++        created.forEach { it.deleteRecursively() }
++        KeystoreHmacKey(pepperAlias, VaultError.PEPPER_MISSING).delete()
++        KeystoreHmacKey(attemptsAlias, VaultError.KEY_MISSING).delete()
++    }
++
++    private class SoftDevice : EnvelopeCipher {
++        private val key = ByteArray(32).also { SecureRandom().nextBytes(it) }
++        override fun seal(aad: ByteArray, plain: ByteArray) = AesGcmEnvelopeCipher(key).seal(aad, plain)
++        override fun open(aad: ByteArray, sealed: ByteArray) = AesGcmEnvelopeCipher(key).open(aad, sealed)
++    }
++
++    private fun dir(): File = File(context.cacheDir, "router-${System.nanoTime()}").also {
++        it.mkdirs()
++        created.add(it)
++    }
++
++    private fun session(root: File): VaultSession = VaultCore(
++        FileVaultStore(File(root, "vault.bin")),
++        KeystoreHmacKey(pepperAlias, VaultError.PEPPER_MISSING),
++        PinAttemptGuard(FileAttemptStorage(File(root, "attempts.bin")), KeystoreHmacKey(attemptsAlias, VaultError.KEY_MISSING)),
++        random,
++        100_000
++    ).setup("123456".toCharArray(), SoftDevice())
++
++    private class Gate(var started: Boolean, var current: VaultSession?) : ClipVaultGate {
++        override fun encryptionStarted(): Boolean = started
++        override fun session(): VaultSession? = current?.takeIf { it.isOpen }
++    }
++
++    private class Env(val root: File, val gate: Gate, random: SecureRandom, hook: StepHook = StepHook.NONE) {
++        var now = System.currentTimeMillis()
++        val dbFile = File(root, "clips.db")
++        val storage = SqliteClipStorage(dbFile)
++        val bodies = ClipBodyFiles(root)
++        val enc = EncryptedBodyFiles(root)
++        val authority = ClipAccessAuthority { now }
++        val hasher = ClipHasher(ByteArray(32) { 3 })
++        val legacy = ClipRepository(storage, bodies, { hasher.hash(it) }, { now }, authority, enc)
++        val secure = SecureClipRepository(storage, storage, bodies, enc, authority, { hasher.hash(it) }, { now }, random, hook)
++        val router = ClipOperationRouter(storage, legacy, secure, bodies, gate)
++
++        fun encFiles(): List<File> = File(root, "enc").listFiles()?.toList() ?: emptyList()
++    }
++
++    private fun dbBytes(file: File): ByteArray {
++        val parts = listOf(file, File(file.path + "-journal"), File(file.path + "-wal"))
++
++        return parts.filter { it.isFile }.map { it.readBytes() }.fold(ByteArray(0)) { a, b -> a + b }
++    }
++
++    private fun contains(hay: ByteArray, text: String): Boolean {
++        val n = text.toByteArray(Charsets.UTF_8)
++
++        outer@ for (i in 0..hay.size - n.size) {
++            for (j in n.indices) {
++                if (hay[i + j] != n[j]) continue@outer
++            }
++
++            return true
++        }
++
++        return false
++    }
++
++    private fun anyFileContains(root: File, text: String): Boolean =
++        root.walkTopDown().filter { it.isFile }.any { contains(it.readBytes(), text) }
++
++    private fun saved(r: SaveResult): Long {
++        assertTrue("expected Saved but was $r", r is SaveResult.Saved)
++
++        return (r as SaveResult.Saved).id
++    }
++
++    // ---------------- التعديل الذري فوق SQLite ----------------
++
++    @Test
++    fun editingAnActiveClipKeepsTheRowFieldsAndReplacesOnlyTheFileAndMetadata() {
++        val root = dir()
++        val env = Env(root, Gate(true, session(root)), random)
++        val id = saved(env.router.saveFromEditor("sqlite before"))
++
++        assertTrue(env.router.setPinned(id, true))
++
++        val before = env.storage.get(id)!!
++        val beforeSecure = env.storage.readSecure(id)!!
++
++        env.now += 7_000
++
++        assertEquals(UpdateResult.Updated(id), env.router.updateText(id, "sqlite after the edit"))
++
++        val after = env.storage.get(id)!!
++        val afterSecure = env.storage.readSecure(id)!!
++
++        assertEquals(before.createdAt, after.createdAt)
++        assertEquals(before.updatedAt, after.updatedAt)
++        assertTrue(after.pinned)
++        assertEquals(before.pinPos, after.pinPos)
++        assertEquals(StorageState.ACTIVE, after.storageState)
++        assertEquals(ClipAction.EDIT, after.lastAction)
++        assertNotEquals(before.bodyFile, after.bodyFile)
++        assertFalse(beforeSecure.fileId!!.contentEquals(afterSecure.fileId!!))
++        assertFalse(beforeSecure.metaBlob!!.contentEquals(afterSecure.metaBlob!!))
++        assertFalse(env.enc.exists(before.bodyFile))
++        assertEquals(1, env.encFiles().size)
++        assertEquals("sqlite after the edit", env.router.readText(id))
++
++        assertFalse(contains(dbBytes(env.dbFile), "sqlite before"))
++        assertFalse(contains(dbBytes(env.dbFile), "sqlite after the edit"))
++        assertFalse(anyFileContains(root, "sqlite after the edit"))
++    }
++
++    @Test
++    fun replaceActiveContentIsConditionalOnTheStateAndOnTheCurrentFile() {
++        val root = dir()
++        val env = Env(root, Gate(true, session(root)), random)
++        val active = saved(env.router.saveFromEditor("guarded"))
++        val before = env.storage.get(active)!!
++        val secureBefore = env.storage.readSecure(active)!!
++
++        // ملف متوقع خاطئ: لا استبدال.
++        assertFalse(env.storage.replaceActiveContent(active, "not-the-file", "x.enc", ByteArray(16), ByteArray(40)))
++        assertEquals(before.bodyFile, env.storage.get(active)!!.bodyFile)
++        assertTrue(secureBefore.metaBlob!!.contentEquals(env.storage.readSecure(active)!!.metaBlob!!))
++
++        // مقطع قديم: لا استبدال حتى بملف متوقع صحيح.
++        val legacyId = (env.legacy.save("legacy row") as SaveResult.Saved).id
++        val legacyBody = env.storage.get(legacyId)!!.bodyFile
++
++        assertFalse(env.storage.replaceActiveContent(legacyId, legacyBody, "y.enc", ByteArray(16), ByteArray(40)))
++        assertEquals(legacyBody, env.storage.get(legacyId)!!.bodyFile)
++        assertEquals(StorageState.LEGACY_PLAINTEXT, env.storage.get(legacyId)!!.storageState)
++
++        // معرّف غير موجود.
++        assertFalse(env.storage.replaceActiveContent(9_999L, "z", "z.enc", ByteArray(16), ByteArray(40)))
++    }
++
++    @Test
++    fun aFailureBeforeTheSwapLeavesTheDatabaseRowAndTheOldBodyUntouched() {
++        val root = dir()
++        val gate = Gate(true, session(root))
++        val env = Env(root, gate, random, StepHook { p ->
++            if (p == SecurePoints.UPD_AFTER_VERIFY) {
++                throw IOException("injected")
++            }
++        })
++        val id = saved(env.router.saveFromEditor("stays intact"))
++        val before = env.storage.get(id)!!
++        val blobBefore = env.storage.readSecure(id)!!.metaBlob!!
++
++        assertEquals(UpdateResult.Failed, env.router.updateText(id, "never applied"))
++
++        assertEquals(before.bodyFile, env.storage.get(id)!!.bodyFile)
++        assertTrue(blobBefore.contentEquals(env.storage.readSecure(id)!!.metaBlob!!))
++        assertEquals("stays intact", env.router.readText(id))
++        assertEquals(1, env.encFiles().size)
++    }
++
++    @Test
++    fun anInterruptedEditSurvivesReopeningTheDatabaseAndReconcileCleansTheOrphan() {
++        val root = dir()
++        val gate = Gate(true, session(root))
++        val env = Env(root, gate, random, StepHook { p ->
++            if (p == SecurePoints.UPD_AFTER_COMMIT) {
++                throw SimulatedCrashForTest(p)
++            }
++        })
++        val id = saved(env.router.saveFromEditor("durable original"))
++
++        try {
++            env.router.updateText(id, "interrupted replacement")
++            fail("expected a simulated crash")
++        } catch (e: SimulatedCrashForTest) {
++            // المتوقع.
++        }
++
++        val reopened = Env(root, gate, random)
++
++        assertEquals("durable original", reopened.router.readText(id))
++        assertEquals(2, reopened.encFiles().size)
++
++        reopened.now += 120_000
++        reopened.router.reconcile()
++
++        assertEquals(1, reopened.encFiles().size)
++        assertEquals("durable original", reopened.router.readText(id))
++    }
++
++    // ---------------- المزيج والحذف ----------------
++
++    @Test
++    fun mixedLegacyAndActiveFlowOverSqliteKeepsFilesAndRowsConsistent() {
++        val root = dir()
++        val gate = Gate(false, null)
++        val env = Env(root, gate, random)
++        val oldOne = saved(env.router.saveFromEditor("legacy one"))
++        val oldTwo = saved(env.router.saveFromEditor("legacy two"))
++
++        gate.started = true
++        gate.current = session(root)
++
++        val fresh = saved(env.router.saveFromEditor("encrypted fresh"))
++
++        assertEquals(UpdateResult.Updated(oldOne), env.router.updateText(oldOne, "legacy one edited"))
++
++        assertEquals(StorageState.ACTIVE, env.storage.get(oldOne)!!.storageState)
++        assertEquals(StorageState.LEGACY_PLAINTEXT, env.storage.get(oldTwo)!!.storageState)
++        assertEquals(StorageState.ACTIVE, env.storage.get(fresh)!!.storageState)
++        assertEquals("legacy two", env.router.readText(oldTwo))
++        assertEquals(3, env.router.snapshot().items.size)
++        assertFalse(anyFileContains(root, "legacy one edited"))
++        assertFalse(anyFileContains(root, "encrypted fresh"))
++
++        val savedSession = gate.current
++        gate.current = null
++
++        assertEquals(listOf(oldTwo), env.router.snapshot().items.map { it.id })
++        assertNull(env.router.deleteManyIds(listOf(9_999L)).firstOrNull())
++
++        gate.current = savedSession
++        env.router.setPinned(oldTwo, true)
++
++        assertEquals(setOf(oldOne, fresh), env.router.deleteUnpinnedIds().toSet())
++        assertEquals(listOf(oldTwo), env.storage.all().map { it.id })
++        assertTrue(env.encFiles().isEmpty())
++        assertEquals(1, env.bodies.listFiles()!!.count { !it.temp })
++
++        env.router.clearAll()
++
++        assertTrue(env.storage.all().isEmpty())
++        assertTrue(env.bodies.listFiles()!!.none { !it.temp })
++    }
++
++    @Test
++    fun withoutASessionNothingIsWrittenAndNoPlaintextAppearsOnDisk() {
++        val root = dir()
++        val gate = Gate(true, null)
++        val env = Env(root, gate, random)
++
++        assertEquals(
++            SaveResult.Denied(ClipAccessDeniedException.Reason.NO_SESSION),
++            env.router.saveFromEditor("must not land anywhere")
++        )
++
++        assertTrue(env.storage.allIncludingHidden().isEmpty())
++        assertFalse(anyFileContains(root, "must not land anywhere"))
++        assertFalse(contains(dbBytes(env.dbFile), "must not land anywhere"))
++    }
++
++    private class SimulatedCrashForTest(point: String) : Error("simulated crash at $point")
++}
+--- a/app/src/main/java/com/arabicsmart/keyboard/keyboard/clip/ClipEditLogic.kt
++++ b/app/src/main/java/com/arabicsmart/keyboard/keyboard/clip/ClipEditLogic.kt
+@@ -95,6 +95,7 @@
+         is SaveResult.Saved -> UpdateResult.Updated(saved.id)
+         is SaveResult.Duplicate -> UpdateResult.MergedInto(saved.id)
+         is SaveResult.Rejected -> UpdateResult.Rejected(saved.violation)
++        is SaveResult.Denied -> UpdateResult.Denied(saved.reason)
+         is SaveResult.Failed -> UpdateResult.Failed
+     }
+ 
+--- a/app/src/main/java/com/arabicsmart/keyboard/keyboard/clip/ClipManager.kt
++++ b/app/src/main/java/com/arabicsmart/keyboard/keyboard/clip/ClipManager.kt
+@@ -11,6 +11,7 @@
+ /**
+  * نقطة الدخول إلى الحافظة: خيط خلفي واحد لكل عمليات القاعدة والملفات،
+  * ونتائجها تعود إلى الخيط الرئيسي. نسخة واحدة لكل العملية (تشاركها الخدمة وشاشة الإعدادات).
++ * كل العمليات تمر عبر [ClipOperations] (منفّذ التوجيه)؛ لا يصل أحد من خارجه إلى ClipRepository ولا SecureClipRepository.
+  */
+ class ClipManager private constructor(context: Context) {
+ 
+@@ -23,8 +24,8 @@
+         thread
+     }
+ 
+-    // يُلمس من خيط الحافظة فقط.
+-    private var repo: ClipRepository? = null
++    // يُلمس من خيط الحافظة فقط. منفّذ التوجيه هو المسار الوحيد إلى المستودعات (8.2-B2-2).
++    private var ops: ClipOperations? = null
+ 
+     val settings = ClipSettings(File(ClipPaths.root(appContext), "settings.properties"))
+ 
+@@ -38,6 +39,17 @@
+ 
+     fun removeChangeListener(listener: () -> Unit) {
+         changeListeners.remove(listener)
++    }
++
++    // مراقبو رفض الوصول (تُستدعى على الخيط الرئيسي): خزنة مقفلة أو بلا جلسة أو مقطع بلا تصريح.
++    private val denialListeners = CopyOnWriteArrayList<(ClipAccessDeniedException.Reason) -> Unit>()
++
++    fun addDenialListener(listener: (ClipAccessDeniedException.Reason) -> Unit) {
++        denialListeners.add(listener)
++    }
++
++    fun removeDenialListener(listener: (ClipAccessDeniedException.Reason) -> Unit) {
++        denialListeners.remove(listener)
+     }
+ 
+     /**
+@@ -59,24 +71,12 @@
+         }
+     }
+ 
+-    private fun repository(): ClipRepository {
+-        repo?.let { return it }
+-
+-        val root = ClipPaths.root(appContext)
+-        root.mkdirs()
+-
+-        val storage = SqliteClipStorage(ClipPaths.dbFile(appContext))
+-        val bodies = ClipBodyFiles(root)
+-        val hasher = ClipHasher(ClipHashKey.load(root))
+-
+-        val created = ClipRepository(
+-            storage,
+-            bodies,
+-            { text -> hasher.hash(text) },
+-            { System.currentTimeMillis() }
+-        )
+-
+-        repo = created
++    private fun operations(): ClipOperations {
++        ops?.let { return it }
++
++        val created = ClipRouterFactory.create(appContext)
++
++        ops = created
+ 
+         return created
+     }
+@@ -85,9 +85,9 @@
+     fun start() {
+         executor.execute {
+             try {
+-                val repo = repository()
+-                repo.reconcile()
+-                cleanOrphanDrafts(repo.rowIds())
++                val operations = operations()
++                operations.reconcile()
++                cleanOrphanDrafts(operations.rowIds())
+             } catch (e: Exception) {
+                 // لا تسجيل: يُعاد المحاولة عند أول عملية.
+             }
+@@ -146,10 +146,10 @@
+         var processed = 0
+ 
+         try {
+-            val repo = repository()
++            val operations = operations()
+ 
+             while (true) {
+-                val n = repo.backfillPreviewTails()
++                val n = operations.backfillPreviewTails()
+ 
+                 if (n <= 0) {
+                     break
+@@ -170,15 +170,31 @@
+      * ينفذ [work] في خيط الحافظة ثم يستدعي [done] في الخيط الرئيسي.
+      * [done] تتلقى null إن فشلت العملية بخطأ.
+      */
+-    fun <T> run(work: (ClipRepository) -> T, done: (T?) -> Unit) {
++    fun <T> run(work: (ClipOperations) -> T, done: (T?) -> Unit) {
+         executor.execute {
++            var denial: ClipAccessDeniedException.Reason? = null
++
+             val result: T? = try {
+-                work(repository())
++                work(operations())
++            } catch (e: ClipAccessDeniedException) {
++                // رفض مغلق: النتيجة null ولا تسريب؛ ويُبلَّغ المراقبون بالسبب ليعرض أحدهم رسالة حالة مفهومة.
++                denial = e.reason
++                null
+             } catch (e: Exception) {
+                 null
+             }
+ 
+-            main.post { done(result) }
++            val reason = denial
++
++            main.post {
++                if (reason != null) {
++                    for (listener in denialListeners) {
++                        listener(reason)
++                    }
++                }
++
++                done(result)
++            }
+         }
+     }
+ 
+--- a/app/src/main/java/com/arabicsmart/keyboard/keyboard/clip/ClipMessages.kt
++++ b/app/src/main/java/com/arabicsmart/keyboard/keyboard/clip/ClipMessages.kt
+@@ -38,6 +38,19 @@
+     fun extraLine(extraBytes: Long): String =
+         "مساحة إضافية خارج الحصة (مسودات ومؤقتة): " + mib(extraBytes)
+ 
++    /** الخزنة مهيأة ولا جلسة مفتوحة: لا كتابة ولا قراءة تحتاج المفاتيح، ولا بديل نصي. */
++    const val VAULT_LOCKED = "الخزنة مقفلة: افتحها من «حماية الحافظة» في الإعدادات ثم أعد المحاولة."
++
++    const val CLIP_LOCKED = "المقطع مقفل ويحتاج تصريح وصول."
++
++    const val ACCESS_DENIED = "تعذر الوصول إلى المقطع."
++
++    fun accessDenied(reason: ClipAccessDeniedException.Reason): String = when (reason) {
++        ClipAccessDeniedException.Reason.NO_SESSION -> VAULT_LOCKED
++        ClipAccessDeniedException.Reason.NO_GRANT, ClipAccessDeniedException.Reason.GRANT_EXPIRED -> CLIP_LOCKED
++        ClipAccessDeniedException.Reason.NOT_ENCRYPTED -> ACCESS_DENIED
++    }
++
+     fun rejected(violation: ClipLimits.Violation): String = when (violation) {
+         ClipLimits.Violation.TOO_MANY_CLIPS ->
+             "الحافظة ممتلئة (300 من 300). لا تُحفظ مقاطع جديدة حتى تحذف بعضها."
+@@ -65,6 +78,8 @@
+         when (result) {
+             is SaveResult.Rejected ->
+                 if (shown.add(result.violation)) rejected(result.violation) else null
++
++            is SaveResult.Denied -> accessDenied(result.reason)
+ 
+             is SaveResult.Failed, null -> SAVE_FAILED
+ 
+--- a/app/src/main/java/com/arabicsmart/keyboard/keyboard/clip/ClipModels.kt
++++ b/app/src/main/java/com/arabicsmart/keyboard/keyboard/clip/ClipModels.kt
+@@ -102,6 +102,9 @@
+     data class MergedInto(val existingId: Long) : UpdateResult()
+     object NotFound : UpdateResult()
+     data class Rejected(val violation: ClipLimits.Violation) : UpdateResult()
++
++    /** رُفض الوصول (خزنة مقفلة/لا جلسة/لا تصريح): لم يُكتب شيء ولم يُحذف مصدر سليم (8.2-B2-2). */
++    data class Denied(val reason: ClipAccessDeniedException.Reason) : UpdateResult()
+     object Failed : UpdateResult()
+ }
+ 
+@@ -109,6 +112,9 @@
+     data class Saved(val id: Long) : SaveResult()
+     data class Duplicate(val id: Long) : SaveResult()
+     data class Rejected(val violation: ClipLimits.Violation) : SaveResult()
++
++    /** رُفض الوصول (الخزنة مهيأة ولا جلسة صالحة): لا كتابة نصية بديلة (8.2-B2-2). */
++    data class Denied(val reason: ClipAccessDeniedException.Reason) : SaveResult()
+     object Failed : SaveResult()
+ }
+ 
+--- /dev/null
++++ b/app/src/main/java/com/arabicsmart/keyboard/keyboard/clip/ClipOperationRouter.kt
+@@ -0,0 +1,297 @@
++package com.arabicsmart.keyboard.clip
++
++import java.io.IOException
++
++/**
++ * منفذ التوجيه الوحيد لعمليات الحافظة (8.2-B2-2). يملكه ClipManager على خيط الحافظة الواحد، ويقرر لكل عملية
++ * المستودع الصحيح بحسب storageState وحالة تهيئة الخزنة:
++ *
++ *  - LEGACY_PLAINTEXT قبل تهيئة الخزنة: ClipRepository كما كان تمامًا.
++ *  - LEGACY_PLAINTEXT بعد التهيئة: القراءة من المصدر القديم؛ لا كتابة نصية جديدة؛ تعديل جسم قديم = ترحيل ذلك
++ *    المقطع وحده (SecureClipRepository.migrateOne) ثم تعديل مشفر. لا مسح جماعي (B2-3).
++ *  - ACTIVE: كل قراءة/فتح/تحديث جسم عبر SecureClipRepository بجلسة صالحة حصريًا.
++ *  - PENDING: مخفي عن العرض والعمليات العادية؛ تتولاه المصالحة وحدها (لا تحويل بالتخمين).
++ *  - الخزنة مهيأة ولا جلسة: رفض مغلق (Denied/استثناء) دون رجوع إلى plaintext.
++ *
++ * العمليات التنظيمية (التثبيت وتسجيل آخر إجراء) لا تمس الأجسام؛ تمر بعد فحص حالة المقطع عبر منطق ClipRepository
++ * نفسه فتحفظ دلالات الترتيب (pinPos وسطر الحداثة) بلا نسخة ثانية منه.
++ * يُستدعى من خيط واحد فقط. لا يسجل شيئًا.
++ */
++class ClipOperationRouter(
++    private val storage: ClipStorage,
++    private val legacy: ClipRepository,
++    private val secure: SecureClipRepository,
++    private val legacyBodies: ClipBodies,
++    private val gate: ClipVaultGate
++) : ClipOperations {
++
++    /** true ما لم يوجد أي صف بحالة أو تنسيق غير «قديم صريح»: يبقى السلوك السابق حرفيًا. */
++    private fun legacyOnly(): Boolean = !ClipReconcilerV3.hasV3Rows(storage.allIncludingHidden())
++
++    // ---------------- العرض ----------------
++
++    override fun snapshot(): ClipSnapshot {
++        if (legacyOnly()) {
++            return legacy.snapshot()
++        }
++
++        val session = gate.session()
++        val shown = ArrayList<ClipMeta>()
++
++        for (view in secure.list(session)) {
++            val meta = view.meta
++
++            if (meta.storageState == StorageState.PENDING || view.status != SecureClipView.Status.VISIBLE) {
++                // PENDING مخفي؛ والمحجوب (بلا جلسة/مقفل/غير مقروء) لا تُعرض له معاينة ولا أي بديل نصي.
++                continue
++            }
++
++            shown.add(withPlain(meta, view.content))
++        }
++
++        return ClipSnapshot(
++            items = ClipOrdering.display(shown),
++            pinnedCount = shown.count { it.pinned },
++            usedBytes = secure.usedBytesTotal(),
++            extraBytes = legacyBodies.extraBytes(),
++            recentId = ClipOrdering.recentId(shown)
++        )
++    }
++
++    /** ACTIVE: البيانات المفكوكة مكان الأعمدة الصريحة المفرَّغة؛ غير ذلك كما هو. */
++    private fun withPlain(meta: ClipMeta, plain: ClipMetaPlain?): ClipMeta {
++        if (meta.storageState != StorageState.ACTIVE || plain == null) {
++            return meta
++        }
++
++        return meta.copy(
++            preview = plain.preview,
++            previewTail = plain.previewTail,
++            lineCount = plain.lineCount,
++            charCount = plain.charCount,
++            byteCount = plain.byteCount
++        )
++    }
++
++    override fun meta(id: Long): ClipMeta? {
++        val meta = storage.get(id) ?: return null
++
++        return when (meta.storageState) {
++            StorageState.LEGACY_PLAINTEXT -> meta
++
++            StorageState.ACTIVE -> {
++                val view = secure.view(id, gate.session()) ?: return null
++
++                when (view.status) {
++                    SecureClipView.Status.VISIBLE -> withPlain(meta, view.content)
++                    SecureClipView.Status.HIDDEN_LOCKED ->
++                        throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NO_GRANT)
++                    SecureClipView.Status.HIDDEN_NO_SESSION ->
++                        throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NO_SESSION)
++                    SecureClipView.Status.UNREADABLE -> throw IOException("unreadable metadata")
++                }
++            }
++
++            else -> null
++        }
++    }
++
++    // ---------------- القراءة ----------------
++
++    override fun readText(id: Long): String? {
++        val meta = storage.get(id) ?: return null
++
++        return when (meta.storageState) {
++            StorageState.LEGACY_PLAINTEXT -> legacy.readText(id)
++            StorageState.ACTIVE -> secure.readText(id, gate.session())
++            else -> null
++        }
++    }
++
++    override fun openBody(id: Long): ClipByteSource? {
++        val meta = storage.get(id) ?: return null
++
++        return when (meta.storageState) {
++            StorageState.LEGACY_PLAINTEXT -> legacy.openBody(id)
++            StorageState.ACTIVE -> secure.openBody(id, gate.session())
++            else -> null
++        }
++    }
++
++    // ---------------- الإنشاء ----------------
++
++    override fun saveCaptured(text: String): SaveResult = saveNew(text, ClipAction.COPY)
++
++    override fun saveFromEditor(text: String): SaveResult = saveNew(text, ClipAction.EDIT)
++
++    private fun saveNew(text: String, action: Int): SaveResult {
++        if (!gate.encryptionStarted()) {
++            return if (action == ClipAction.COPY) legacy.saveCaptured(text) else legacy.saveFromEditor(text)
++        }
++
++        // بعد تهيئة الخزنة لا مسار نصي أبدًا: بلا جلسة ⇒ Denied.
++        val result = when (val created = secure.createClip(text, gate.session())) {
++            is SecureSaveResult.Saved -> SaveResult.Saved(created.id)
++            is SecureSaveResult.Duplicate -> SaveResult.Duplicate(created.id)
++            is SecureSaveResult.Rejected -> SaveResult.Rejected(created.violation)
++            is SecureSaveResult.Denied -> SaveResult.Denied(created.reason)
++            is SecureSaveResult.Failed -> SaveResult.Failed
++        }
++
++        when (result) {
++            is SaveResult.Saved -> recordAction(result.id, action)
++            is SaveResult.Duplicate -> recordAction(result.id, action)
++            else -> Unit
++        }
++
++        return result
++    }
++
++    // ---------------- التعديل ----------------
++
++    override fun updateText(id: Long, text: String): UpdateResult {
++        val meta = storage.get(id) ?: return UpdateResult.NotFound
++
++        return when (meta.storageState) {
++            StorageState.LEGACY_PLAINTEXT ->
++                if (gate.encryptionStarted()) updateLegacyAfterStart(id, text) else legacy.updateText(id, text)
++
++            StorageState.ACTIVE -> updateActive(id, text)
++
++            else -> UpdateResult.Failed
++        }
++    }
++
++    /** مقطع قديم بعد تهيئة الخزنة: لا تعديل نصي؛ يُرحَّل هذا المقطع وحده ثم يُعدَّل مشفرًا. */
++    private fun updateLegacyAfterStart(id: Long, text: String): UpdateResult {
++        val stats = ClipLimits.statsOf(text)
++
++        ClipLimits.checkPerClip(stats)?.let {
++            return UpdateResult.Rejected(it)
++        }
++
++        val stored: String? = try {
++            legacy.readText(id)
++        } catch (e: Exception) {
++            null
++        }
++
++        if (stored == null) {
++            return UpdateResult.Failed
++        }
++
++        if (stored == text) {
++            // مطابق للمحفوظ: لا ترحيل ولا كتابة ولا تسجيل إجراء (دلالة ClipRepository.updateText).
++            return UpdateResult.Updated(id)
++        }
++
++        when (val migrated = secure.migrateOne(id, gate.session())) {
++            is MigrateResult.Migrated -> Unit
++            is MigrateResult.Denied -> return UpdateResult.Denied(migrated.reason)
++            is MigrateResult.NotMigratable -> return UpdateResult.Failed
++            is MigrateResult.Failed -> return UpdateResult.Failed
++        }
++
++        return updateActive(id, text)
++    }
++
++    private fun updateActive(id: Long, text: String): UpdateResult =
++        when (val updated = secure.updateText(id, text, gate.session())) {
++            is SecureUpdateResult.Updated -> {
++                if (updated.changed) {
++                    recordAction(id, ClipAction.EDIT)
++                }
++
++                UpdateResult.Updated(id)
++            }
++
++            is SecureUpdateResult.MergedInto -> {
++                recordAction(updated.existingId, ClipAction.EDIT)
++
++                UpdateResult.MergedInto(updated.existingId)
++            }
++
++            is SecureUpdateResult.NotFound -> UpdateResult.NotFound
++            is SecureUpdateResult.Rejected -> UpdateResult.Rejected(updated.violation)
++            is SecureUpdateResult.Denied -> UpdateResult.Denied(updated.reason)
++            is SecureUpdateResult.Failed -> UpdateResult.Failed
++        }
++
++    // ---------------- العمليات التنظيمية ----------------
++
++    private fun organizable(id: Long): Boolean {
++        val meta = storage.get(id) ?: return false
++
++        return meta.storageState != StorageState.PENDING
++    }
++
++    override fun recordAction(id: Long, action: Int): Boolean = organizable(id) && legacy.recordAction(id, action)
++
++    override fun setPinned(id: Long, pinned: Boolean): Boolean = organizable(id) && legacy.setPinned(id, pinned)
++
++    // ---------------- الحذف ----------------
++
++    override fun delete(id: Long) {
++        if (legacyOnly()) {
++            legacy.delete(id)
++
++            return
++        }
++
++        val meta = storage.get(id) ?: return
++
++        if (meta.storageState != StorageState.PENDING) {
++            secure.delete(id)
++        }
++    }
++
++    override fun deleteManyReport(ids: Collection<Long>): DeleteReport {
++        if (legacyOnly()) {
++            return legacy.deleteManyReport(ids)
++        }
++
++        // PENDING تتولاه المصالحة وحدها: لا يدخل في أي حذف عادي أو جماعي.
++        val eligible = ids.distinct().filter { storage.get(it)?.storageState != StorageState.PENDING }
++
++        return secure.deleteMany(eligible)
++    }
++
++    override fun deleteManyIds(ids: Collection<Long>): List<Long> = deleteManyReport(ids).deleted
++
++    override fun deleteUnpinnedReport(): DeleteReport {
++        if (legacyOnly()) {
++            return legacy.deleteUnpinnedReport()
++        }
++
++        return deleteManyReport(storage.all().filter { !it.pinned }.map { it.id })
++    }
++
++    override fun deleteUnpinnedIds(): List<Long> = deleteUnpinnedReport().deleted
++
++    override fun clearAll() {
++        if (legacyOnly()) {
++            legacy.clearAll()
++
++            return
++        }
++
++        // لا حذف شامل أعمى: كل مقطع بحسب حالته، والمقفل بلا تصريح يبقى.
++        deleteManyReport(storage.all().map { it.id })
++    }
++
++    // ---------------- الصيانة ----------------
++
++    override fun rowIds(): Set<Long> = legacy.rowIds()
++
++    override fun reconcile() {
++        if (legacyOnly()) {
++            legacy.reconcile()
++
++            return
++        }
++
++        secure.reconcile(gate.session())
++    }
++
++    override fun backfillPreviewTails(): Int = legacy.backfillPreviewTails()
++}
+--- /dev/null
++++ b/app/src/main/java/com/arabicsmart/keyboard/keyboard/clip/ClipOperations.kt
+@@ -0,0 +1,68 @@
++package com.arabicsmart.keyboard.clip
++
++import com.arabicsmart.keyboard.vault.VaultSession
++
++/**
++ * واجهة عمليات الحافظة الوحيدة المتاحة لمن هو خارج حزمة المستودعات (8.2-B2-2). تُنفَّذ على خيط الحافظة
++ * الواحد فقط (ClipManager.run). لا أحد خارج [ClipOperationRouter] يستدعي ClipRepository ولا SecureClipRepository.
++ *
++ * عقد الرفض: القراءة والفتح والبيانات الوصفية لمقطع ACTIVE بلا جلسة (أو بلا تصريح) ترمي
++ * [ClipAccessDeniedException]، لا تعيد null؛ فلا يُظنّ المقطع مفقودًا ولا تُحذف مسوداته بسبب «غيابه».
++ * نتائج الحفظ والتعديل تحمل Denied صريحة. لا رجوع إلى plaintext في أي حال.
++ */
++interface ClipOperations {
++
++    /** لقطة العرض: LEGACY من أعمدته، وACTIVE من بياناتها الوصفية المشفرة بجلسة صالحة، وتُخفى بلا جلسة. */
++    fun snapshot(): ClipSnapshot
++
++    /** بيانات وصفية للعرض/الفتح؛ ترمي [ClipAccessDeniedException] لمقطع ACTIVE بلا جلسة؛ null إن لم يوجد/مخفي. */
++    fun meta(id: Long): ClipMeta?
++
++    fun readText(id: Long): String?
++
++    /** مصدر بايتات الجسم (يغلقه المستدعي)؛ ACTIVE عبر المستودع المشفر حصريًا. */
++    fun openBody(id: Long): ClipByteSource?
++
++    fun saveCaptured(text: String): SaveResult
++
++    fun saveFromEditor(text: String): SaveResult
++
++    fun updateText(id: Long, text: String): UpdateResult
++
++    fun recordAction(id: Long, action: Int): Boolean
++
++    fun setPinned(id: Long, pinned: Boolean): Boolean
++
++    fun delete(id: Long)
++
++    fun deleteManyIds(ids: Collection<Long>): List<Long>
++
++    fun deleteManyReport(ids: Collection<Long>): DeleteReport
++
++    fun deleteUnpinnedIds(): List<Long>
++
++    fun deleteUnpinnedReport(): DeleteReport
++
++    fun clearAll()
++
++    /** معرّفات الصفوف الحالية (لتخطيط تنظيف المسودات اليتيمة). */
++    fun rowIds(): Set<Long>
++
++    /** مصالحة بدء التشغيل: مع جلسة صالحة إن وُجدت، وبدونها يبقى ما يحتاج مفتاحًا مؤجلًا دون حذف. */
++    fun reconcile()
++
++    fun backfillPreviewTails(): Int
++}
++
++/**
++ * ما يحتاجه الموجّه من الخزنة: هل بدأ مسار التشفير (سجل الخزنة موجود)، وما الجلسة المفتوحة الآن. لا يُستعمل
++ * مفتاح تفعيل PIN اليومي لتحديد وضع التخزين.
++ */
++interface ClipVaultGate {
++
++    /** true ما دامت الخزنة قد هُيّئت، حتى لو لم تكن هناك جلسة أو طُلب إيقاف PIN اليومي لاحقًا. */
++    fun encryptionStarted(): Boolean
++
++    /** الجلسة المفتوحة فقط، وإلا null. */
++    fun session(): VaultSession?
++}
+--- /dev/null
++++ b/app/src/main/java/com/arabicsmart/keyboard/keyboard/clip/ClipRouterFactory.kt
+@@ -0,0 +1,40 @@
++package com.arabicsmart.keyboard.clip
++
++import android.content.Context
++import com.arabicsmart.keyboard.vault.VaultManager
++import com.arabicsmart.keyboard.vault.VaultSession
++
++/** بوابة الخزنة الفعلية: [VaultManager.exists] لبدء التشفير و[VaultManager.currentSession] للجلسة المفتوحة فقط. */
++internal class VaultClipGate(private val vault: VaultManager) : ClipVaultGate {
++
++    override fun encryptionStarted(): Boolean = vault.exists()
++
++    override fun session(): VaultSession? = vault.currentSession()
++}
++
++/**
++ * جذر التركيب الوحيد لمستودعات الحافظة: يبني التخزين (SQLite واحد) وملفات الأجسام القديمة والمشفرة والتفويض
++ * ومنفّذ التوجيه، ولا يمرر إلى خارجه إلا [ClipOperations]. قاعدة واحدة ومجلد واحد؛ لا مسارات موازية.
++ */
++internal object ClipRouterFactory {
++
++    fun create(context: Context): ClipOperations {
++        val app = context.applicationContext
++        val root = ClipPaths.root(app)
++
++        root.mkdirs()
++
++        val storage = SqliteClipStorage(ClipPaths.dbFile(app))
++        val bodies = ClipBodyFiles(root)
++        val enc = EncryptedBodyFiles(root)
++        val hasher = ClipHasher(ClipHashKey.load(root))
++        val authority = ClipAccessAuthority { System.currentTimeMillis() }
++        val hash: (String) -> String = { text -> hasher.hash(text) }
++        val clock: () -> Long = { System.currentTimeMillis() }
++
++        val legacy = ClipRepository(storage, bodies, hash, clock, authority, enc)
++        val secure = SecureClipRepository(storage, storage, bodies, enc, authority, hash, clock)
++
++        return ClipOperationRouter(storage, legacy, secure, bodies, VaultClipGate(VaultManager.get(app)))
++    }
++}
+--- a/app/src/main/java/com/arabicsmart/keyboard/keyboard/clip/ClipShareEngine.kt
++++ b/app/src/main/java/com/arabicsmart/keyboard/keyboard/clip/ClipShareEngine.kt
+@@ -47,7 +47,7 @@
+         gate.cancelAll()
+     }
+ 
+-    private fun prepareJob(repo: ClipRepository, clipId: Long, token: CancelToken): Prep {
++    private fun prepareJob(repo: ClipOperations, clipId: Long, token: CancelToken): Prep {
+         shareFiles.cleanup()
+ 
+         val source = repo.openBody(clipId) ?: return Prep.Missing
+--- a/app/src/main/java/com/arabicsmart/keyboard/keyboard/clip/ClipViewerPanel.kt
++++ b/app/src/main/java/com/arabicsmart/keyboard/keyboard/clip/ClipViewerPanel.kt
+@@ -316,7 +316,7 @@
+     // الفتح والفهرسة
+     // ------------------------------------------------------------------
+ 
+-    private fun openJob(repo: ClipRepository, token: CancelToken): OpenOutcome {
++    private fun openJob(repo: ClipOperations, token: CancelToken): OpenOutcome {
+         val meta = repo.meta(clipId) ?: return OpenOutcome.Missing
+         val source = repo.openBody(clipId) ?: return OpenOutcome.Missing
+ 
+@@ -437,7 +437,7 @@
+     // ------------------------------------------------------------------
+ 
+     private fun batchJob(
+-        repo: ClipRepository,
++        repo: ClipOperations,
+         token: CancelToken,
+         idx: ClipLineIndex,
+         start: Long,
+@@ -714,7 +714,7 @@
+         )
+     }
+ 
+-    private fun readAllJob(repo: ClipRepository, token: CancelToken): CappedText? {
++    private fun readAllJob(repo: ClipOperations, token: CancelToken): CappedText? {
+         val source = repo.openBody(clipId) ?: return null
+ 
+         return try {
+--- a/app/src/main/java/com/arabicsmart/keyboard/keyboard/clip/SecureClipRepository.kt
++++ b/app/src/main/java/com/arabicsmart/keyboard/keyboard/clip/SecureClipRepository.kt
+@@ -29,6 +29,13 @@
+     const val MIG_AFTER_VERIFY = "mig_after_verify"
+     const val MIG_AFTER_ACTIVATE = "mig_after_activate"
+     const val MIG_AFTER_SOURCE_DELETE = "mig_after_source_delete"
++
++    const val UPD_AFTER_TEMP_WRITE = "upd_after_temp_write"
++    const val UPD_AFTER_COMMIT = "upd_after_commit"
++    const val UPD_AFTER_VERIFY = "upd_after_verify"
++    const val UPD_AFTER_SWAP = "upd_after_swap"
++
++    val UPDATE_POINTS = listOf(UPD_AFTER_TEMP_WRITE, UPD_AFTER_COMMIT, UPD_AFTER_VERIFY, UPD_AFTER_SWAP)
+ 
+     val CREATE_POINTS = listOf(AFTER_RESERVE, AFTER_TEMP_WRITE, AFTER_COMMIT, AFTER_VERIFY, AFTER_META, AFTER_ACTIVATE)
+ 
+@@ -58,6 +65,16 @@
+     object NotMigratable : MigrateResult()
+     object Failed : MigrateResult()
+     data class Denied(val reason: ClipAccessDeniedException.Reason) : MigrateResult()
++}
++
++/** نتيجة تعديل نص مقطع ACTIVE (8.2-B2-2). [Updated.changed] false = النص مطابق للمحفوظ فلم يُكتب شيء. */
++sealed class SecureUpdateResult {
++    data class Updated(val id: Long, val changed: Boolean) : SecureUpdateResult()
++    data class MergedInto(val existingId: Long) : SecureUpdateResult()
++    object NotFound : SecureUpdateResult()
++    data class Rejected(val violation: ClipLimits.Violation) : SecureUpdateResult()
++    data class Denied(val reason: ClipAccessDeniedException.Reason) : SecureUpdateResult()
++    object Failed : SecureUpdateResult()
+ }
+ 
+ class DeleteReport(val deleted: List<Long>, val skippedLocked: Int)
+@@ -120,7 +137,7 @@
+ 
+             if (lock == null) {
+                 findDuplicate(text, hash, k)?.let {
+-                    return SecureSaveResult.Duplicate(it)
++                    return SecureSaveResult.Duplicate(it.id)
+                 }
+             }
+ 
+@@ -232,16 +249,32 @@
+         return total
+     }
+ 
+-    /** اكتشاف التكرار في المقاطع المسموح بالوصول إليها فقط؛ لا يلمس المقفلة ولا يفكها. */
+-    private fun findDuplicate(text: String, hash: String, keys: ClipKeys): Long? {
+-        storage.findByHash(legacyHasher(text))?.let {
+-            if (!it.locked) {
+-                return it.id
++    /**
++     * اكتشاف التكرار في المقاطع المسموح بالوصول إليها فقط؛ لا يلمس المقفلة ولا يفكها. التجزئة وحدها لا تثبت
++     * التطابق (8.2-B2-2): كل مرشح يُتحقق من نصه الفعلي (القديم من ملفه الصريح، والمشفر بفك جسمه بالمفاتيح)،
++     * وما لا يمكن التحقق منه يُتجاهل ولا يُعدّ تكرارًا. [excludeId] يستثني المقطع الجاري تعديله.
++     */
++    private fun findDuplicate(text: String, hash: String, keys: ClipKeys, excludeId: Long = -1L): ClipMeta? {
++        val matches = ArrayList<ClipMeta>()
++
++        for (candidate in storage.findAllByHash(legacyHasher(text))) {
++            if (candidate.id == excludeId || candidate.locked || candidate.storageState != StorageState.LEGACY_PLAINTEXT) {
++                continue
++            }
++
++            val body = try {
++                legacyBodies.readText(candidate.bodyFile)
++            } catch (e: Exception) {
++                null
++            }
++
++            if (body == text) {
++                matches.add(candidate)
+             }
+         }
+ 
+         for (meta in storage.all()) {
+-            if (meta.storageState != StorageState.ACTIVE || meta.locked) {
++            if (meta.id == excludeId || meta.storageState != StorageState.ACTIVE || meta.locked) {
+                 continue
+             }
+ 
+@@ -255,13 +288,34 @@
+                 continue
+             }
+ 
+-            if (plain.contentHash == hash) {
+-                return meta.id
+-            }
+-        }
+-
+-        return null
+-    }
++            if (plain.contentHash != hash) {
++                continue
++            }
++
++            if (readPlainBody(meta, keys) == text) {
++                matches.add(meta)
++            }
++        }
++
++        return ClipOrdering.sorted(matches).firstOrNull()
++    }
++
++    /** نص جسم مقطع ACTIVE بمفاتيح [keys]، أو null عند أي فشل (لا بيانات جزئية). */
++    private fun readPlainBody(meta: ClipMeta, keys: ClipKeys): String? = try {
++        enc.open(meta.bodyFile, meta.id, keys.wrapper).use { source ->
++            val bytes = ClipStreams.readRange(source, 0L, source.length) { false }
++
++            if (bytes == null) null else String(bytes, Charsets.UTF_8)
++        }
++    } catch (e: Exception) {
++        null
++    }
++
++    /** مجموع حجم المقاطع (القديمة بالأعمدة، والمشفرة بطول نصها في ترويسة الملف) دون مفاتيح. */
++    fun usedBytesTotal(): Long = usedBytes()
++
++    /** عرض مقطع واحد (بيانات وصفية مفكوكة بجلسة صالحة، أو سبب الحجب). null إن لم يوجد. */
++    fun view(id: Long, session: VaultSession?): SecureClipView? = storage.get(id)?.let { viewOf(it, session) }
+ 
+     // ---------------- القراءة والعرض ----------------
+ 
+@@ -376,6 +430,148 @@
+         }
+     }
+ 
++    // ---------------- تعديل مقطع ACTIVE (8.2-B2-2) ----------------
++
++    /**
++     * تعديل نص مقطع ACTIVE بتسلسل ذري: ملف مشفر جديد (معرّف ملف جديد) ← كتابة ونقل ← تحقق كامل ← معاملة واحدة
++     * تستبدل الملف والبيانات الوصفية المشفرة فقط (المعرّف وcreated_at وupdated_at والتثبيت وpin_pos وآخر إجراء
++     * كما هي) ← حذف الجسم القديم بعد الاعتماد فقط. أي فشل قبل المعاملة يترك الجسم القديم سليمًا والجديد يُنظَّف.
++     * النص المطابق لنص المقطع نفسه لا يكتب شيئًا. النص المطابق لمقطع آخر (بتحقق من المحتوى لا التجزئة) يدمج
++     * المقطع الجاري تعديله في الموجود كما في [ClipRepository.updateText]. لا اقتطاع ولا حذف تلقائي بسبب الحدود.
++     * تسجيل آخر إجراء من مسؤولية المستدعي بعد النجاح.
++     */
++    fun updateText(id: Long, text: String, session: VaultSession?): SecureUpdateResult {
++        val meta = storage.get(id) ?: return SecureUpdateResult.NotFound
++
++        if (meta.storageState != StorageState.ACTIVE) {
++            return SecureUpdateResult.Failed
++        }
++
++        val stats = ClipLimits.statsOf(text)
++
++        ClipLimits.checkPerClip(stats)?.let {
++            return SecureUpdateResult.Rejected(it)
++        }
++
++        val keys = try {
++            authority.openKeys(meta, session)
++        } catch (e: ClipAccessDeniedException) {
++            return SecureUpdateResult.Denied(e.reason)
++        }
++
++        keys.use { k ->
++            return replaceActive(meta, text, stats, k)
++        }
++    }
++
++    private fun replaceActive(meta: ClipMeta, text: String, stats: ClipLimits.TextStats, k: ClipKeys): SecureUpdateResult {
++        val id = meta.id
++        val row = rows.readSecure(id) ?: return SecureUpdateResult.Failed
++        val oldFileId = row.fileId ?: return SecureUpdateResult.Failed
++        val oldBlob = row.metaBlob ?: return SecureUpdateResult.Failed
++
++        val current = try {
++            ClipMetaCodec.open(oldBlob, k.metaKey, id, oldFileId)
++        } catch (e: CryptoException) {
++            return SecureUpdateResult.Failed
++        }
++
++        val hash = SecureContentHasher.hash(k.hashKey, text)
++
++        if (current.contentHash == hash) {
++            val stored = readPlainBody(meta, k) ?: return SecureUpdateResult.Failed
++
++            if (stored == text) {
++                // النص المحفوظ هو نفسه: لا كتابة ولا حذف ولا تسجيل إجراء.
++                return SecureUpdateResult.Updated(id, false)
++            }
++        }
++
++        findDuplicate(text, hash, k, id)?.let {
++            return mergeInto(id, meta, it)
++        }
++
++        val replacing = enc.peekHeader(meta.bodyFile)?.plainLength ?: current.byteCount
++
++        ClipLimits.checkCapacity(stats, storage.count(), usedBytes(), false, replacing)?.let {
++            return SecureUpdateResult.Rejected(it)
++        }
++
++        val bytes = text.toByteArray(Charsets.UTF_8)
++        val fileId = randomBytes(16)
++        val dest = enc.newFileName()
++        var swapped = false
++
++        try {
++            enc.writeTemp(dest, id, fileId, bytes, k.wrapper)
++            hook.at(SecurePoints.UPD_AFTER_TEMP_WRITE)
++
++            enc.commit(dest)
++            hook.at(SecurePoints.UPD_AFTER_COMMIT)
++
++            verifyFile(dest, id, k.wrapper, bytes)
++            hook.at(SecurePoints.UPD_AFTER_VERIFY)
++
++            val blob = ClipMetaCodec.seal(metaOf(text, stats, hash), k.metaKey, id, fileId, random)
++            val ok = storage.inTransaction { rows.replaceActiveContent(id, meta.bodyFile, dest, fileId, blob) }
++
++            if (!ok) {
++                throw IllegalStateException("replacement rejected")
++            }
++
++            swapped = true
++            hook.at(SecurePoints.UPD_AFTER_SWAP)
++        } catch (e: Exception) {
++            if (!swapped) {
++                ClipReconcileExecutor.quietly { enc.deleteTemp(dest) }
++                ClipReconcileExecutor.quietly { enc.delete(dest) }
++
++                return SecureUpdateResult.Failed
++            }
++        }
++
++        // الجسم القديم لا يُحذف إلا بعد اعتماد الجديد؛ فشل حذفه تعالجه المصالحة (ملف يتيم).
++        ClipReconcileExecutor.quietly { enc.delete(meta.bodyFile) }
++
++        return SecureUpdateResult.Updated(id, true)
++    }
++
++    /**
++     * دمج المقطع المعدَّل في المقطع المطابق: حذف المعدَّل ورفع المطابق إلى المقدمة في معاملة واحدة (المثبّت يبقى
++     * مثبتًا ويصير أول المثبتة، وغير المثبّت يصير أول غير المثبتة). أي فشل يتراجع كله.
++     */
++    private fun mergeInto(editedId: Long, edited: ClipMeta, target: ClipMeta): SecureUpdateResult {
++        try {
++            storage.inTransaction {
++                val all = storage.all()
++                val current = all.firstOrNull { it.id == target.id }
++
++                if (current == null || all.none { it.id == editedId }) {
++                    throw IllegalStateException("clip vanished during merge")
++                }
++
++                val rest = all.filter { it.id != editedId }
++
++                storage.delete(editedId)
++
++                if (current.pinned) {
++                    ClipOrdering.pinnedToFront(rest, current.id)?.let {
++                        storage.setPinPositions(it)
++                    }
++                } else {
++                    storage.touch(current.id, ClipOrdering.frontUpdatedAt(rest, current.id, clock()))
++                }
++            }
++        } catch (e: Exception) {
++            return SecureUpdateResult.Failed
++        }
++
++        authority.revoke(editedId)
++        ClipReconcileExecutor.quietly { deleteFilesOf(edited) }
++
++        return SecureUpdateResult.MergedInto(target.id)
++    }
++
+     // ---------------- ترحيل مقطع واحد (أساس B2) ----------------
+ 
+     /**
+--- a/app/src/main/java/com/arabicsmart/keyboard/keyboard/clip/SecureRowStorage.kt
++++ b/app/src/main/java/com/arabicsmart/keyboard/keyboard/clip/SecureRowStorage.kt
+@@ -37,4 +37,18 @@
+ 
+     /** يضبط القفل الفردي وغلاف DEK (يُستدعى من مسار مفوَّض فقط). */
+     fun setLockedAndWrap(id: Long, locked: Boolean, dekWrap: ByteArray?): Boolean
++
++    /**
++     * تعديل مقطع ACTIVE (8.2-B2-2): يستبدل ملفه ومعرّف ملفه وبياناته الوصفية المشفرة في عملية واحدة، بشرط أن
++     * يكون الصف ACTIVE وأن يكون ملفه الحالي هو [expectedBodyFile] (فلا تُستبدل نسخة تغيّرت). لا يمس المعرّف ولا
++     * created_at ولا updated_at ولا التثبيت ولا pin_pos ولا آخر إجراء ولا القفل. الافتراضي false (رفض مغلق)
++     * كي لا تُعتبر تنفيذات قديمة داعمة له بالخطأ.
++     */
++    fun replaceActiveContent(
++        id: Long,
++        expectedBodyFile: String,
++        newBodyFile: String,
++        newFileId: ByteArray,
++        metaBlob: ByteArray
++    ): Boolean = false
+ }
+--- a/app/src/main/java/com/arabicsmart/keyboard/keyboard/clip/SqliteClipStorage.kt
++++ b/app/src/main/java/com/arabicsmart/keyboard/keyboard/clip/SqliteClipStorage.kt
+@@ -376,6 +376,26 @@
+         return db.update("clips", values, "id = ?", arrayOf(id.toString())) > 0
+     }
+ 
++    override fun replaceActiveContent(
++        id: Long,
++        expectedBodyFile: String,
++        newBodyFile: String,
++        newFileId: ByteArray,
++        metaBlob: ByteArray
++    ): Boolean {
++        val values = ContentValues()
++        values.put("body_file", newBodyFile)
++        values.put("file_id", newFileId)
++        values.put("meta_blob", metaBlob)
++
++        return db.update(
++            "clips",
++            values,
++            "id = ? AND storage_state = ? AND body_file = ?",
++            arrayOf(id.toString(), StorageState.ACTIVE.toString(), expectedBodyFile)
++        ) > 0
++    }
++
+     companion object {
+         const val SCHEMA_VERSION = ClipSchema.CURRENT_VERSION
+ 
+--- a/app/src/main/java/com/arabicsmart/keyboard/keyboard/ime/ArabicImeService.kt
++++ b/app/src/main/java/com/arabicsmart/keyboard/keyboard/ime/ArabicImeService.kt
+@@ -28,6 +28,7 @@
+ import com.arabicsmart.keyboard.clip.ClipCapture
+ import com.arabicsmart.keyboard.clip.ClipEditHost
+ import com.arabicsmart.keyboard.clip.ClipEditLogic
++import com.arabicsmart.keyboard.clip.ClipAccessDeniedException
+ import com.arabicsmart.keyboard.clip.ClipManager
+ import com.arabicsmart.keyboard.clip.ClipMessages
+ import com.arabicsmart.keyboard.clip.ClipAction
+@@ -69,6 +70,11 @@
+ 
+     // الحافظة: تُزاد قيمة الرمز مع كل جلسة إدخال، فيتوقف اللصق إن تغيّر الحقل.
+     private lateinit var clipManager: ClipManager
++
++    // رفض الوصول إلى مقطع مشفر (خزنة مقفلة/لا جلسة): رسالة حالة مفهومة بدل «تعذر القراءة» العامة.
++    private val clipDenialListener: (ClipAccessDeniedException.Reason) -> Unit = { reason ->
++        setStatus(ClipMessages.accessDenied(reason), true)
++    }
+     private lateinit var clipCapture: ClipCapture
+     private lateinit var clipPaster: ClipPaster
+     private lateinit var shareFiles: ShareFiles
+@@ -118,6 +124,7 @@
+         shortcuts = EditShortcuts { currentInputConnection }
+ 
+         clipManager = ClipManager.get(this)
++        clipManager.addDenialListener(clipDenialListener)
+         clipManager.start()
+ 
+         // تنظيف ملفات المشاركة الأقدم من 24 ساعة عند بدء الخدمة (في خيط الحافظة).
+@@ -713,6 +720,7 @@
+     }
+ 
+     override fun onDestroy() {
++        clipManager.removeDenialListener(clipDenialListener)
+         disposeViewer()
+         clipPaster.stop()
+         clipCapture.stop()
+--- a/app/src/main/java/com/arabicsmart/keyboard/keyboard/settings/ClipEditActivity.kt
++++ b/app/src/main/java/com/arabicsmart/keyboard/keyboard/settings/ClipEditActivity.kt
+@@ -609,6 +609,7 @@
+ 
+             is UpdateResult.NotFound -> failSave(ClipEditMessages.NOT_FOUND_ON_SAVE)
+             is UpdateResult.Rejected -> failSave(ClipMessages.rejected(result.violation))
++            is UpdateResult.Denied -> failSave(ClipMessages.accessDenied(result.reason))
+             is UpdateResult.Failed -> failSave(ClipEditMessages.SAVE_FAILED)
+             null -> failSave(ClipEditMessages.SAVE_FAILED)
+         }
+@@ -629,6 +630,7 @@
+     private fun failMessage(result: UpdateResult?): String = when (result) {
+         is UpdateResult.NotFound -> ClipEditMessages.NOT_FOUND_ON_SAVE
+         is UpdateResult.Rejected -> ClipMessages.rejected(result.violation)
++        is UpdateResult.Denied -> ClipMessages.accessDenied(result.reason)
+         else -> ClipEditMessages.SAVE_FAILED
+     }
+ 
+--- a/app/src/main/java/com/arabicsmart/keyboard/keyboard/vault/VaultManager.kt
++++ b/app/src/main/java/com/arabicsmart/keyboard/keyboard/vault/VaultManager.kt
+@@ -43,11 +43,12 @@
+  * - لا إنشاء لخزنة جديدة إلا في [completeSetup] وعند غياب أي سجل؛ تلف السجل أو فقد مفتاح لا يتحول
+  *   إلى إنشاء ولا إلى plaintext.
+  * - لا يُكتب شيء في السجلات، ولا يُخزَّن الرقم السري ولا VMK في أي مكان غير الجلسة.
+- * - لا علاقة له بـClipManager ولا بمحتويات الحافظة في هذه الدفعة: نجاح الإعداد لا يعني تشفير شيء.
++ * - لا يعرف شيئًا عن الحافظة: يستهلكه موجّه عمليات الحافظة عبر بوابة صغيرة ([exists] و[currentSession]) فقط،
++ *   ولا يُعدّ نجاح الإعداد وحده دليلًا على تشفير أي مقطع (حالة كل مقطع من storageState والتحقق من جسمه).
+  */
+ class VaultManager internal constructor(
+     private val vaultDir: File,
+-    store: VaultStore,
++    private val store: VaultStore,
+     attemptStorage: AttemptStorage,
+     private val pepper: HmacKey,
+     private val attemptsKey: HmacKey,
+@@ -102,6 +103,23 @@
+ 
+     fun isUnlocked(): Boolean = currentSession() != null
+ 
++    /**
++     * هل بدأ مسار التشفير؟ true ما دام للخزنة سجل (سليمًا كان أم تالفًا أم غير قابل للقراءة) أو دخل مكان ملفها
++     * شيء غير ملف. متزامن وخفيف: يستدعيه خيط الحافظة قبل كل كتابة؛ لا يقرأ مفاتيح ولا يغيّر شيئًا. أي خطأ قراءة
++     * يُعدّ «بدأ» (رفض مغلق: لا رجوع إلى plaintext). لا يعتمد على مفتاح تفعيل PIN اليومي.
++     */
++    fun exists(): Boolean {
++        if (VaultPaths.vaultFile(vaultDir).exists()) {
++            return true
++        }
++
++        return try {
++            store.read() != null
++        } catch (e: Exception) {
++            true
++        }
++    }
++
+     /** يغلق الجلسة فورًا على الخيط المستدعي (يمسح VMK ويسحب المرجع) ثم يُبلّغ مراقبي القفل. */
+     fun lock(callback: ((VaultOutcome) -> Unit)? = null) {
+         closeSession()
+--- /dev/null
++++ b/app/src/test/java/com/arabicsmart/keyboard/ClipOperationRouterTest.kt
+@@ -0,0 +1,710 @@
++package com.arabicsmart.keyboard
++
++import com.arabicsmart.keyboard.clip.ClipAccessAuthority
++import com.arabicsmart.keyboard.clip.ClipAccessDeniedException
++import com.arabicsmart.keyboard.clip.ClipAction
++import com.arabicsmart.keyboard.clip.ClipBodyFiles
++import com.arabicsmart.keyboard.clip.ClipHasher
++import com.arabicsmart.keyboard.clip.ClipLimits
++import com.arabicsmart.keyboard.clip.ClipOperationRouter
++import com.arabicsmart.keyboard.clip.ClipRepository
++import com.arabicsmart.keyboard.clip.ClipVaultGate
++import com.arabicsmart.keyboard.clip.EncryptedBodyFiles
++import com.arabicsmart.keyboard.clip.NewRow
++import com.arabicsmart.keyboard.clip.SaveResult
++import com.arabicsmart.keyboard.clip.SecureClipRepository
++import com.arabicsmart.keyboard.clip.SecurePoints
++import com.arabicsmart.keyboard.clip.StepHook
++import com.arabicsmart.keyboard.clip.StorageState
++import com.arabicsmart.keyboard.clip.UpdateResult
++import com.arabicsmart.keyboard.vault.PinAttemptGuard
++import com.arabicsmart.keyboard.vault.VaultCore
++import com.arabicsmart.keyboard.vault.VaultError
++import com.arabicsmart.keyboard.vault.VaultSession
++import java.io.File
++import java.io.IOException
++import java.security.SecureRandom
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertNotEquals
++import org.junit.Assert.assertNotNull
++import org.junit.Assert.assertNull
++import org.junit.Assert.assertTrue
++import org.junit.Assert.fail
++import org.junit.Rule
++import org.junit.Test
++import org.junit.rules.TemporaryFolder
++
++/**
++ * 8.2-B2-2 — منفّذ التوجيه [ClipOperationRouter]: توجيه LEGACY/ACTIVE/PENDING وحالة الخزنة، عدم وجود
++ * رجوع إلى plaintext، حجب ACTIVE بلا جلسة، التعديل الذري وترحيل المقطع الواحد، الحذف المختلط، المصالحة.
++ * JVM بتخزين وهمي في الذاكرة وملفات حقيقية (سلامة SQLite الفعلية في اختبارات Instrumentation).
++ */
++class ClipOperationRouterTest {
++
++    @get:Rule
++    val tmp = TemporaryFolder()
++
++    private val random = SecureRandom()
++
++    private fun newSession(): VaultSession = VaultCore(
++        MemoryVaultStore(),
++        SoftHmacKey().also { it.create() },
++        PinAttemptGuard(MemoryAttemptStorage(), SoftHmacKey(VaultError.KEY_MISSING), FakeClock()),
++        random,
++        100_000
++    ).setup("123456".toCharArray(), SoftDeviceCipher())
++
++    private val session: VaultSession by lazy { newSession() }
++
++    private class FakeGate : ClipVaultGate {
++        var started = false
++        var current: VaultSession? = null
++
++        override fun encryptionStarted(): Boolean = started
++
++        override fun session(): VaultSession? = current?.takeIf { it.isOpen }
++    }
++
++    private inner class Fixture(hook: StepHook = StepHook.NONE) {
++        val root: File = tmp.newFolder()
++        var now: Long = System.currentTimeMillis()
++        val storage = MemorySecureStorage()
++        val bodies = ClipBodyFiles(root)
++        val enc = EncryptedBodyFiles(root)
++        val authority = ClipAccessAuthority { now }
++        val hasher = ClipHasher(ByteArray(32) { 3 })
++        val legacy = ClipRepository(storage, bodies, { hasher.hash(it) }, { now }, authority, enc)
++        val secure = SecureClipRepository(storage, storage, bodies, enc, authority, { hasher.hash(it) }, { now }, random, hook)
++        val gate = FakeGate()
++        val router = ClipOperationRouter(storage, legacy, secure, bodies, gate)
++
++        fun start(withSession: Boolean = true) {
++            gate.started = true
++            gate.current = if (withSession) session else null
++        }
++
++        fun legacyClip(text: String): Long = saved(router.saveFromEditor(text))
++
++        fun encFiles(): List<File> = File(root, "enc").listFiles()?.toList() ?: emptyList()
++
++        fun tmpFiles(): List<File> = File(root, "enc_tmp").listFiles()?.toList() ?: emptyList()
++
++        fun legacyBodyNames(): List<String> = bodies.listFiles()!!.filter { !it.temp }.map { it.name }
++    }
++
++    private fun saved(r: SaveResult): Long {
++        assertTrue("expected Saved but was $r", r is SaveResult.Saved)
++
++        return (r as SaveResult.Saved).id
++    }
++
++    private fun denied(block: () -> Unit): ClipAccessDeniedException.Reason {
++        try {
++            block()
++        } catch (e: ClipAccessDeniedException) {
++            return e.reason
++        }
++
++        fail("expected ClipAccessDeniedException")
++        throw IllegalStateException()
++    }
++
++    private fun ioHook(point: String) = StepHook { p ->
++        if (p == point) {
++            throw IOException("injected failure at $p")
++        }
++    }
++
++    private fun crashHook(point: String) = StepHook { p ->
++        if (p == point) {
++            throw SimulatedCrash(p)
++        }
++    }
++
++    // ---------------- قبل تهيئة الخزنة: السلوك السابق ----------------
++
++    @Test
++    fun beforeTheVaultEverythingBehavesAsTheLegacyRepository() {
++        val f = Fixture()
++        val id = f.legacyClip("alpha")
++        val meta = f.storage.get(id)!!
++
++        assertEquals(StorageState.LEGACY_PLAINTEXT, meta.storageState)
++        assertEquals("alpha", f.router.readText(id))
++        assertTrue(f.encFiles().isEmpty())
++        assertEquals(1, f.legacyBodyNames().size)
++
++        assertEquals(UpdateResult.Updated(id), f.router.updateText(id, "beta"))
++        assertEquals("beta", f.router.readText(id))
++        assertEquals(ClipAction.EDIT, f.storage.get(id)!!.lastAction)
++        assertEquals(f.legacy.snapshot().items, f.router.snapshot().items)
++        assertEquals(f.legacy.snapshot().usedBytes, f.router.snapshot().usedBytes)
++
++        assertTrue(f.router.setPinned(id, true))
++        assertTrue(f.router.recordAction(id, ClipAction.COPY))
++        assertTrue(f.encFiles().isEmpty())
++    }
++
++    @Test
++    fun beforeTheVaultCaptureSavesThroughTheLegacyPathAndRecordsCopy() {
++        val f = Fixture()
++        val id = saved(f.router.saveCaptured("captured"))
++
++        assertEquals(ClipAction.COPY, f.storage.get(id)!!.lastAction)
++        assertEquals(StorageState.LEGACY_PLAINTEXT, f.storage.get(id)!!.storageState)
++        assertTrue(f.encFiles().isEmpty())
++    }
++
++    @Test
++    fun beforeTheVaultDeletesUseTheLegacyPathAndRemoveTheBodies() {
++        val f = Fixture()
++        val a = f.legacyClip("one")
++        val b = f.legacyClip("two")
++
++        f.router.delete(a)
++
++        assertNull(f.storage.get(a))
++        assertEquals(1, f.legacyBodyNames().size)
++        assertEquals(listOf(b), f.router.deleteUnpinnedIds())
++        assertTrue(f.legacyBodyNames().isEmpty())
++    }
++
++    // ---------------- بعد تهيئة الخزنة: الكتابة الجديدة مشفرة فقط ----------------
++
++    @Test
++    fun afterTheVaultStartsNewClipsAreActiveEncryptedAndNoPlaintextFileIsCreated() {
++        val f = Fixture()
++
++        f.start()
++
++        val id = saved(f.router.saveFromEditor("secret-marker-one"))
++        val meta = f.storage.get(id)!!
++
++        assertEquals(StorageState.ACTIVE, meta.storageState)
++        assertEquals(ClipAction.EDIT, meta.lastAction)
++        assertTrue("no UTF-8 body may appear in the legacy folder", f.legacyBodyNames().isEmpty())
++        assertEquals(1, f.encFiles().size)
++        assertTrue(f.tmpFiles().isEmpty())
++        assertFalse(anyFileContains(f.root, "secret-marker-one"))
++        assertEquals("secret-marker-one", f.router.readText(id))
++
++        val captured = saved(f.router.saveCaptured("secret-marker-two"))
++
++        assertEquals(StorageState.ACTIVE, f.storage.get(captured)!!.storageState)
++        assertEquals(ClipAction.COPY, f.storage.get(captured)!!.lastAction)
++        assertFalse(anyFileContains(f.root, "secret-marker-two"))
++    }
++
++    @Test
++    fun afterTheVaultStartsWithoutASessionWritesAreDeniedAndNothingIsWritten() {
++        val f = Fixture()
++
++        f.start(withSession = false)
++
++        assertEquals(SaveResult.Denied(ClipAccessDeniedException.Reason.NO_SESSION), f.router.saveFromEditor("never stored"))
++        assertEquals(SaveResult.Denied(ClipAccessDeniedException.Reason.NO_SESSION), f.router.saveCaptured("never stored"))
++        assertTrue(f.storage.allIncludingHidden().isEmpty())
++        assertTrue(f.legacyBodyNames().isEmpty())
++        assertTrue(f.encFiles().isEmpty())
++        assertFalse(anyFileContains(f.root, "never stored"))
++    }
++
++    @Test
++    fun theVaultStaysStartedEvenIfTheSessionIsClosedLaterAndWritesStillNeverFallBackToPlaintext() {
++        val f = Fixture()
++
++        f.start()
++
++        val id = saved(f.router.saveFromEditor("kept"))
++
++        session.close()
++
++        assertEquals(SaveResult.Denied(ClipAccessDeniedException.Reason.NO_SESSION), f.router.saveFromEditor("after lock"))
++        assertFalse(anyFileContains(f.root, "after lock"))
++        assertEquals(1, f.storage.all().size)
++        assertEquals(StorageState.ACTIVE, f.storage.get(id)!!.storageState)
++    }
++
++    // ---------------- القراءة والفتح ----------------
++
++    @Test
++    fun activeReadsAndOpenGoThroughTheSessionAndAreDeniedWithoutOne() {
++        val f = Fixture()
++
++        f.start()
++
++        val id = saved(f.router.saveFromEditor("line one\nline two"))
++
++        assertEquals("line one\nline two", f.router.readText(id))
++
++        f.router.openBody(id)!!.use { source ->
++            assertEquals("line one\nline two".toByteArray().size.toLong(), source.length)
++        }
++
++        assertEquals("line one\nline two", f.router.meta(id)!!.let { f.router.readText(it.id) })
++
++        f.gate.current = null
++
++        assertEquals(ClipAccessDeniedException.Reason.NO_SESSION, denied { f.router.readText(id) })
++        assertEquals(ClipAccessDeniedException.Reason.NO_SESSION, denied { f.router.openBody(id) })
++        assertEquals(ClipAccessDeniedException.Reason.NO_SESSION, denied { f.router.meta(id) })
++    }
++
++    @Test
++    fun aSessionClosedMidReadStopsTheStream() {
++        val f = Fixture()
++
++        f.start()
++
++        val id = saved(f.router.saveFromEditor("x".repeat(40_000)))
++        val source = f.router.openBody(id)!!
++
++        session.close()
++
++        try {
++            val buffer = ByteArray(16)
++
++            source.read(0L, buffer, 0, buffer.size)
++            fail("a closed session must not keep serving content")
++        } catch (e: Exception) {
++            // المتوقع: رفض مغلق.
++        } finally {
++            source.close()
++        }
++    }
++
++    @Test
++    fun theLegacyRepositoryCannotReadOrEditAnActiveBody() {
++        val f = Fixture()
++
++        f.start()
++
++        val id = saved(f.router.saveFromEditor("only via secure"))
++
++        assertNull(f.legacy.readText(id))
++        assertNull(f.legacy.openBody(id))
++        assertEquals(UpdateResult.Failed, f.legacy.updateText(id, "tamper"))
++        assertEquals("only via secure", f.router.readText(id))
++        assertEquals(1, f.encFiles().size)
++    }
++
++    @Test
++    fun activeRowsNeverExposeAPreviewFromTheLegacyColumns() {
++        val f = Fixture()
++
++        f.start()
++
++        val id = saved(f.router.saveFromEditor("preview must stay encrypted"))
++        val row = f.storage.get(id)!!
++
++        assertEquals("", row.preview)
++        assertEquals(0, row.charCount)
++        assertEquals(0L, row.byteCount)
++        assertTrue(f.legacy.snapshot().items.all { it.preview.isEmpty() })
++
++        f.gate.current = null
++
++        assertTrue(f.router.snapshot().items.isEmpty())
++    }
++
++    // ---------------- العرض ----------------
++
++    @Test
++    fun snapshotMixesLegacyAndActiveAndHidesActiveWithoutASession() {
++        val f = Fixture()
++        val old = f.legacyClip("old legacy")
++
++        f.start()
++
++        val fresh = saved(f.router.saveFromEditor("new\nactive\nclip"))
++        val withSession = f.router.snapshot()
++
++        assertEquals(setOf(old, fresh), withSession.items.map { it.id }.toSet())
++        assertTrue(withSession.items.first { it.id == fresh }.preview.startsWith("new"))
++        assertEquals(3, withSession.items.first { it.id == fresh }.lineCount)
++        assertEquals(fresh, withSession.recentId)
++
++        f.gate.current = null
++
++        val locked = f.router.snapshot()
++
++        assertEquals(listOf(old), locked.items.map { it.id })
++        assertEquals("old legacy", locked.items.single().preview)
++        assertEquals(withSession.usedBytes, locked.usedBytes)
++        assertTrue(locked.usedBytes >= "old legacy".length + "new\nactive\nclip".length)
++    }
++
++    // ---------------- التعديل ----------------
++
++    @Test
++    fun editingAnActiveClipKeepsIdentityPinOrderAndTimestamps() {
++        val f = Fixture()
++
++        f.start()
++
++        val id = saved(f.router.saveFromEditor("before"))
++
++        assertTrue(f.router.setPinned(id, true))
++
++        val before = f.storage.get(id)!!
++        val oldFile = before.bodyFile
++
++        f.now += 5_000
++
++        assertEquals(UpdateResult.Updated(id), f.router.updateText(id, "after the edit"))
++
++        val after = f.storage.get(id)!!
++
++        assertEquals(before.id, after.id)
++        assertEquals(before.createdAt, after.createdAt)
++        assertEquals(before.updatedAt, after.updatedAt)
++        assertTrue(after.pinned)
++        assertEquals(before.pinPos, after.pinPos)
++        assertEquals(StorageState.ACTIVE, after.storageState)
++        assertEquals(ClipAction.EDIT, after.lastAction)
++        assertNotEquals(oldFile, after.bodyFile)
++        assertNotEquals(before.fileIdHex, after.fileIdHex)
++        assertFalse(f.enc.exists(oldFile))
++        assertEquals(1, f.encFiles().size)
++        assertEquals("after the edit", f.router.readText(id))
++        assertEquals("after the edit", f.router.snapshot().items.single().preview)
++        assertFalse(anyFileContains(f.root, "after the edit"))
++    }
++
++    @Test
++    fun aFailureBeforeTheSwapKeepsTheOldBodyAndCleansTheNewFile() {
++        val f = Fixture(ioHook(SecurePoints.UPD_AFTER_VERIFY))
++
++        f.start()
++
++        val id = saved(f.router.saveFromEditor("original"))
++        val before = f.storage.get(id)!!
++
++        assertEquals(UpdateResult.Failed, f.router.updateText(id, "replacement"))
++
++        assertEquals("original", f.router.readText(id))
++        assertEquals(before.bodyFile, f.storage.get(id)!!.bodyFile)
++        assertEquals(1, f.encFiles().size)
++        assertTrue(f.tmpFiles().isEmpty())
++    }
++
++    @Test
++    fun aCrashAfterTheNewFileIsCommittedLeavesTheOldBodyAuthoritativeAndReconcileCleansTheOrphan() {
++        val f = Fixture(crashHook(SecurePoints.UPD_AFTER_COMMIT))
++
++        f.start()
++
++        val id = saved(f.router.saveFromEditor("original"))
++
++        try {
++            f.router.updateText(id, "replacement")
++            fail("expected a simulated crash")
++        } catch (e: SimulatedCrash) {
++            // المتوقع.
++        }
++
++        assertEquals("original", f.router.readText(id))
++        assertEquals(2, f.encFiles().size)
++
++        f.now += 120_000
++        f.router.reconcile()
++
++        assertEquals(1, f.encFiles().size)
++        assertEquals("original", f.router.readText(id))
++    }
++
++    @Test
++    fun editingTheSameTextWritesNothingAndRecordsNoAction() {
++        val f = Fixture()
++
++        f.start()
++
++        val id = saved(f.router.saveFromEditor("stable"))
++        val before = f.storage.get(id)!!
++        val files = f.encFiles().map { it.name }
++
++        assertEquals(UpdateResult.Updated(id), f.router.updateText(id, "stable"))
++
++        val after = f.storage.get(id)!!
++
++        assertEquals(before.bodyFile, after.bodyFile)
++        assertEquals(before.lastActionAt, after.lastActionAt)
++        assertEquals(files, f.encFiles().map { it.name })
++    }
++
++    @Test
++    fun editingAnActiveClipIntoAnExistingTextMergesAndRaisesTheExistingClip() {
++        val f = Fixture()
++
++        f.start()
++
++        val a = saved(f.router.saveFromEditor("shared text"))
++        val b = saved(f.router.saveFromEditor("other text"))
++
++        assertEquals(UpdateResult.MergedInto(a), f.router.updateText(b, "shared text"))
++
++        assertNull(f.storage.get(b))
++        assertEquals(1, f.encFiles().size)
++        assertEquals("shared text", f.router.readText(a))
++        assertEquals(ClipAction.EDIT, f.storage.get(a)!!.lastAction)
++    }
++
++    @Test
++    fun editingALegacyClipAfterTheVaultStartsMigratesOnlyThatClip() {
++        val f = Fixture()
++        val one = f.legacyClip("one")
++        val two = f.legacyClip("two")
++        val twoBody = f.storage.get(two)!!.bodyFile
++
++        f.start()
++
++        assertEquals(UpdateResult.Updated(one), f.router.updateText(one, "one edited"))
++
++        assertEquals(StorageState.ACTIVE, f.storage.get(one)!!.storageState)
++        assertEquals(StorageState.LEGACY_PLAINTEXT, f.storage.get(two)!!.storageState)
++        assertEquals(listOf(twoBody), f.legacyBodyNames())
++        assertEquals("one edited", f.router.readText(one))
++        assertEquals("two", f.router.readText(two))
++        assertEquals(1, f.encFiles().size)
++        assertFalse(anyFileContains(f.root, "one edited"))
++    }
++
++    @Test
++    fun aDeniedMigrationLeavesTheLegacyClipUntouched() {
++        val f = Fixture()
++        val one = f.legacyClip("one")
++        val body = f.storage.get(one)!!.bodyFile
++
++        f.start(withSession = false)
++
++        assertEquals(UpdateResult.Denied(ClipAccessDeniedException.Reason.NO_SESSION), f.router.updateText(one, "changed"))
++
++        assertEquals(StorageState.LEGACY_PLAINTEXT, f.storage.get(one)!!.storageState)
++        assertEquals(body, f.storage.get(one)!!.bodyFile)
++        assertEquals("one", f.router.readText(one))
++        assertTrue(f.encFiles().isEmpty())
++        assertTrue(f.storage.allIncludingHidden().all { it.storageState == StorageState.LEGACY_PLAINTEXT })
++    }
++
++    @Test
++    fun aFailedMigrationKeepsTheLegacySourceAndAllowsAFreshAttempt() {
++        val f = Fixture(ioHook(SecurePoints.MIG_AFTER_COMMIT))
++        val one = f.legacyClip("one")
++
++        f.start()
++
++        assertEquals(UpdateResult.Failed, f.router.updateText(one, "changed"))
++
++        assertEquals(StorageState.LEGACY_PLAINTEXT, f.storage.get(one)!!.storageState)
++        assertEquals("one", f.router.readText(one))
++        assertTrue(f.encFiles().isEmpty())
++        assertTrue(f.tmpFiles().isEmpty())
++    }
++
++    @Test
++    fun editingALegacyClipWithIdenticalTextNeverMigrates() {
++        val f = Fixture()
++        val one = f.legacyClip("one")
++        val action = f.storage.get(one)!!.lastActionAt
++
++        f.start()
++
++        assertEquals(UpdateResult.Updated(one), f.router.updateText(one, "one"))
++
++        assertEquals(StorageState.LEGACY_PLAINTEXT, f.storage.get(one)!!.storageState)
++        assertEquals(action, f.storage.get(one)!!.lastActionAt)
++        assertTrue(f.encFiles().isEmpty())
++    }
++
++    @Test
++    fun oversizedEditsAreRejectedWithoutMigratingOrWritingAnything() {
++        val f = Fixture()
++        val legacyId = f.legacyClip("small")
++        val tooManyLines = "x\n".repeat(ClipLimits.MAX_LINES + 1)
++
++        f.start()
++
++        val active = saved(f.router.saveFromEditor("active small"))
++
++        assertEquals(UpdateResult.Rejected(ClipLimits.Violation.TOO_MANY_LINES), f.router.updateText(legacyId, tooManyLines))
++        assertEquals(UpdateResult.Rejected(ClipLimits.Violation.TOO_MANY_LINES), f.router.updateText(active, tooManyLines))
++
++        assertEquals(StorageState.LEGACY_PLAINTEXT, f.storage.get(legacyId)!!.storageState)
++        assertEquals("small", f.router.readText(legacyId))
++        assertEquals("active small", f.router.readText(active))
++        assertEquals(1, f.encFiles().size)
++    }
++
++    // ---------------- التكرار والحدود ----------------
++
++    @Test
++    fun duplicateDetectionVerifiesTheActualTextAcrossLegacyAndActive() {
++        val f = Fixture()
++        val legacyId = f.legacyClip("same")
++
++        f.start()
++
++        assertEquals(SaveResult.Duplicate(legacyId), f.router.saveFromEditor("same"))
++        assertEquals(1, f.storage.all().size)
++        assertTrue(f.encFiles().isEmpty())
++
++        val active = saved(f.router.saveFromEditor("fresh"))
++
++        assertEquals(SaveResult.Duplicate(active), f.router.saveCaptured("fresh"))
++        assertEquals(2, f.storage.all().size)
++    }
++
++    @Test
++    fun aMatchingLegacyHashWithDifferentTextIsNotADuplicate() {
++        val f = Fixture()
++
++        val temp = f.bodies.writeTemp("completely different body")
++        val name = f.bodies.newFinalName()
++
++        f.bodies.commitTemp(temp, name)
++        f.storage.insert(NewRow(f.now, f.now, 1, 24, 24L, f.hasher.hash("target"), "completely different body", name, ""))
++
++        f.start()
++
++        val id = saved(f.router.saveFromEditor("target"))
++
++        assertEquals(StorageState.ACTIVE, f.storage.get(id)!!.storageState)
++        assertEquals(2, f.storage.all().size)
++    }
++
++    @Test
++    fun theClipCountLimitIsUnchangedAndNothingIsDeletedAutomatically() {
++        val f = Fixture()
++
++        for (i in 1..ClipLimits.MAX_CLIPS) {
++            f.storage.insert(NewRow(f.now, f.now, 1, 1, 1L, "h$i", "p$i", "file$i.txt", ""))
++        }
++
++        f.start()
++
++        assertEquals(SaveResult.Rejected(ClipLimits.Violation.TOO_MANY_CLIPS), f.router.saveFromEditor("one too many"))
++        assertEquals(ClipLimits.MAX_CLIPS, f.storage.count())
++        assertTrue(f.encFiles().isEmpty())
++    }
++
++    // ---------------- التنظيم والحذف على مزيج LEGACY/ACTIVE ----------------
++
++    @Test
++    fun pinUnpinAndRecordActionWorkOnMixedClipsWithoutMixingPinAndRecency() {
++        val f = Fixture()
++        val legacyId = f.legacyClip("legacy clip")
++
++        f.start()
++
++        val active = saved(f.router.saveFromEditor("active clip"))
++
++        assertTrue(f.router.setPinned(legacyId, true))
++        assertTrue(f.router.setPinned(active, true))
++        assertEquals(2, f.router.snapshot().pinnedCount)
++        assertTrue(f.storage.get(legacyId)!!.pinned && f.storage.get(active)!!.pinned)
++
++        assertTrue(f.router.recordAction(legacyId, ClipAction.COPY))
++        assertEquals(legacyId, f.router.snapshot().recentId)
++        assertEquals(ClipAction.COPY, f.storage.get(legacyId)!!.lastAction)
++
++        assertTrue(f.router.setPinned(active, false))
++        assertFalse(f.storage.get(active)!!.pinned)
++        assertEquals(1, f.router.snapshot().pinnedCount)
++        assertFalse(f.router.recordAction(9_999L, ClipAction.COPY))
++        assertFalse(f.router.setPinned(9_999L, true))
++    }
++
++    @Test
++    fun mixedDeletesKeepPinnedClipsAndRemoveOnlyTheirOwnFiles() {
++        val f = Fixture()
++        val legacyPlain = f.legacyClip("legacy plain")
++        val legacyPinned = f.legacyClip("legacy pinned")
++
++        f.start()
++
++        val activePlain = saved(f.router.saveFromEditor("active plain"))
++        val activePinned = saved(f.router.saveFromEditor("active pinned"))
++
++        assertTrue(f.router.setPinned(legacyPinned, true))
++        assertTrue(f.router.setPinned(activePinned, true))
++
++        assertEquals(setOf(legacyPlain, activePlain), f.router.deleteUnpinnedIds().toSet())
++        assertEquals(setOf(legacyPinned, activePinned), f.storage.all().map { it.id }.toSet())
++        assertEquals(1, f.legacyBodyNames().size)
++        assertEquals(1, f.encFiles().size)
++
++        assertEquals(listOf(activePinned), f.router.deleteManyIds(listOf(activePinned)))
++        assertTrue(f.encFiles().isEmpty())
++
++        f.router.clearAll()
++
++        assertTrue(f.storage.all().isEmpty())
++        assertTrue(f.legacyBodyNames().isEmpty())
++        assertTrue(f.encFiles().isEmpty())
++    }
++
++    // ---------------- PENDING والمصالحة ----------------
++
++    @Test
++    fun pendingRowsAreHiddenAndUntouchedByOrdinaryOperations() {
++        val f = Fixture()
++        val id = f.legacyClip("migrating")
++        val row = f.storage.get(id)!!
++
++        f.start()
++
++        assertTrue(f.storage.beginMigration(id, ByteArray(16) { 5 }, row.bodyFile, "dest.enc"))
++        assertEquals(StorageState.PENDING, f.storage.get(id)!!.storageState)
++
++        assertTrue(f.router.snapshot().items.isEmpty())
++        assertNull(f.router.readText(id))
++        assertNull(f.router.openBody(id))
++        assertNull(f.router.meta(id))
++        assertEquals(UpdateResult.Failed, f.router.updateText(id, "x"))
++        assertFalse(f.router.setPinned(id, true))
++        assertFalse(f.router.recordAction(id, ClipAction.COPY))
++
++        f.router.delete(id)
++
++        assertTrue(f.router.deleteManyIds(listOf(id)).isEmpty())
++        assertTrue(f.router.deleteUnpinnedIds().isEmpty())
++
++        f.router.clearAll()
++
++        assertNotNull(f.storage.getIncludingHidden(id))
++        assertEquals(StorageState.PENDING, f.storage.getIncludingHidden(id)!!.storageState)
++        assertEquals(listOf(row.bodyFile), f.legacyBodyNames())
++    }
++
++    @Test
++    fun reconcileDefersWithoutASessionAndCompletesAnInterruptedCreateWithOne() {
++        val f = Fixture(crashHook(SecurePoints.AFTER_TEMP_WRITE))
++
++        f.start()
++
++        try {
++            f.router.saveFromEditor("interrupted create")
++            fail("expected a simulated crash")
++        } catch (e: SimulatedCrash) {
++            // المتوقع.
++        }
++
++        val id = f.storage.allIncludingHidden().single().id
++
++        assertEquals(StorageState.PENDING, f.storage.getIncludingHidden(id)!!.storageState)
++        assertTrue(f.router.snapshot().items.isEmpty())
++
++        f.now += 120_000
++        f.gate.current = null
++        f.router.reconcile()
++
++        assertEquals(StorageState.PENDING, f.storage.getIncludingHidden(id)!!.storageState)
++
++        f.gate.current = session
++        f.router.reconcile()
++
++        assertEquals(StorageState.ACTIVE, f.storage.get(id)!!.storageState)
++        assertEquals("interrupted create", f.router.readText(id))
++    }
++}
+--- /dev/null
++++ b/app/src/test/java/com/arabicsmart/keyboard/ClipRoutingStructureTest.kt
+@@ -0,0 +1,180 @@
++package com.arabicsmart.keyboard
++
++import java.io.File
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertTrue
++import org.junit.Test
++
++/** 8.2-B2-2 — حدود الربط (فحوص نصية على الكود بعد إزالة التعليقات): لا مسارات جانبية تتجاوز الموجّه. */
++class ClipRoutingStructureTest {
++
++    private val root = "src/main/java/com/arabicsmart/keyboard/keyboard/"
++
++    private fun read(path: String): String = File(root + path).readText(Charsets.UTF_8)
++
++    private fun code(path: String): String = stripComments(read(path))
++
++    private fun stripComments(source: String): String {
++        val out = StringBuilder(source.length)
++        var i = 0
++        var depth = 0
++
++        while (i < source.length) {
++            val c = source[i]
++            val next = if (i + 1 < source.length) source[i + 1] else '\u0000'
++
++            if (depth > 0) {
++                if (c == '/' && next == '*') {
++                    depth++
++                    i += 2
++                } else if (c == '*' && next == '/') {
++                    depth--
++                    i += 2
++                } else {
++                    i++
++                }
++            } else if (c == '/' && next == '*') {
++                depth = 1
++                i += 2
++            } else if (c == '/' && next == '/') {
++                while (i < source.length && source[i] != '\n') {
++                    i++
++                }
++            } else if (c == '"' || c == '\'') {
++                out.append(c)
++                i++
++
++                while (i < source.length && source[i] != c) {
++                    if (source[i] == '\\' && i + 1 < source.length) {
++                        out.append(source[i])
++                        i++
++                    }
++
++                    out.append(source[i])
++                    i++
++                }
++
++                if (i < source.length) {
++                    out.append(c)
++                    i++
++                }
++            } else {
++                out.append(c)
++                i++
++            }
++        }
++
++        return out.toString()
++    }
++
++    private val repositoryNames = listOf("ClipRepository", "SecureClipRepository", "ClipBodyFiles", "EncryptedBodyFiles")
++
++    @Test
++    fun noActivityServiceOrPanelTouchesARepositoryDirectly() {
++        val callers = listOf(
++            "ime/ArabicImeService.kt",
++            "settings/ClipEditActivity.kt",
++            "settings/SettingsActivity.kt",
++            "settings/ProtectionActivity.kt",
++            "clip/ClipboardPanel.kt",
++            "clip/ClipViewerPanel.kt",
++            "clip/ClipShareEngine.kt",
++            "clip/ClipEditSession.kt",
++            "clip/ClipCapture.kt",
++            "clip/CaptureFlow.kt",
++            "clip/ClipManager.kt"
++        )
++
++        for (path in callers) {
++            val text = code(path)
++
++            for (name in repositoryNames) {
++                assertFalse("$path references $name", text.contains(name))
++            }
++        }
++    }
++
++    @Test
++    fun theManagerRunsEveryOperationThroughTheRouterOnItsSingleExecutor() {
++        val manager = code("clip/ClipManager.kt")
++
++        assertTrue(manager.contains("fun <T> run(work: (ClipOperations) -> T"))
++        assertTrue(manager.contains("ClipRouterFactory.create(appContext)"))
++        assertEquals(1, Regex("Executors\\.newSingleThreadExecutor").findAll(manager).count())
++        assertFalse(manager.contains("SqliteClipStorage"))
++        assertFalse(manager.contains("VaultManager"))
++        assertFalse(manager.contains("Log."))
++
++        // العمليات الثقيلة تُنفَّذ داخل executor.execute فقط.
++        val run = manager.substring(manager.indexOf("fun <T> run("), manager.indexOf("fun recordAction"))
++
++        assertTrue(run.contains("executor.execute"))
++        assertTrue(run.indexOf("executor.execute") < run.indexOf("operations()"))
++    }
++
++    @Test
++    fun theRouterIsBuiltOnlyInTheFactoryAndItsInputsAreTheSingleDatabase() {
++        val factory = code("clip/ClipRouterFactory.kt")
++
++        assertTrue(factory.contains("ClipOperationRouter("))
++        assertEquals(1, Regex("SqliteClipStorage\\(").findAll(factory).count())
++        assertTrue(factory.contains("vault.exists()"))
++        assertTrue(factory.contains("vault.currentSession()"))
++
++        for (path in listOf("ime/ArabicImeService.kt", "settings/ClipEditActivity.kt", "clip/ClipManager.kt", "clip/ClipboardPanel.kt")) {
++            assertFalse(path, code(path).contains("ClipOperationRouter("))
++        }
++    }
++
++    @Test
++    fun theRouterDecidesFromStorageStateAndTheVaultNotFromThePinToggle() {
++        val router = code("clip/ClipOperationRouter.kt")
++
++        assertTrue(router.contains("gate.encryptionStarted()"))
++        assertTrue(router.contains("gate.session()"))
++        assertFalse(router.contains("ClipSettings"))
++        assertFalse(router.contains("settings."))
++        assertFalse(router.contains("Log."))
++        // لا مسار نصي بعد التهيئة: الحفظ الجديد يذهب إلى createClip عند بدء التشفير.
++        assertTrue(router.contains("secure.createClip("))
++        assertTrue(router.contains("secure.migrateOne("))
++        assertTrue(router.contains("StorageState.PENDING"))
++    }
++
++    @Test
++    fun legacyRepositoryKeepsItsGuardsAgainstEncryptedBodies() {
++        val repo = read("clip/ClipRepository.kt")
++
++        for (fn in listOf("fun updateText", "fun readText", "fun openBody")) {
++            val start = repo.indexOf(fn)
++            val body = repo.substring(start, minOf(repo.length, start + 700))
++
++            assertTrue("$fn must refuse encrypted rows", body.contains("isEncrypted(meta)"))
++        }
++    }
++
++    @Test
++    fun nothingForbiddenWasAddedByThisBatch() {
++        val manifest = File("src/main/AndroidManifest.xml").readText(Charsets.UTF_8)
++
++        assertFalse(manifest.contains("INTERNET"))
++        assertFalse(manifest.contains("READ_MEDIA"))
++        assertFalse(manifest.contains("READ_EXTERNAL_STORAGE"))
++
++        for (path in listOf(
++            "clip/ClipOperationRouter.kt",
++            "clip/ClipOperations.kt",
++            "clip/ClipRouterFactory.kt",
++            "clip/SecureClipRepository.kt"
++        )) {
++            val text = code(path)
++
++            assertFalse(path, text.contains("MediaStore"))
++            assertFalse(path, text.contains("ContentObserver"))
++            assertFalse(path, text.contains("primaryClip"))
++            assertFalse(path, text.contains("ClipboardManager"))
++            assertFalse(path, Regex("\\bLog\\.").containsMatchIn(text))
++        }
++    }
++}
+--- a/app/src/test/java/com/arabicsmart/keyboard/SecureTestSupport.kt
++++ b/app/src/test/java/com/arabicsmart/keyboard/SecureTestSupport.kt
+@@ -275,6 +275,26 @@
+ 
+         return true
+     }
++
++    override fun replaceActiveContent(
++        id: Long,
++        expectedBodyFile: String,
++        newBodyFile: String,
++        newFileId: ByteArray,
++        metaBlob: ByteArray
++    ): Boolean {
++        val row = rows[id] ?: return false
++
++        if (row.meta.storageState != StorageState.ACTIVE || row.meta.bodyFile != expectedBodyFile) {
++            return false
++        }
++
++        row.meta = row.meta.copy(bodyFile = newBodyFile, fileIdHex = hex(newFileId))
++        row.fileId = newFileId.copyOf()
++        row.metaBlob = metaBlob.copyOf()
++
++        return true
++    }
+ }
+ 
+ /** انقطاع محاكى (Error لا Exception كي لا تلتقطه خطوات التنظيف العادية). */
+--- /dev/null
++++ b/app/src/test/java/com/arabicsmart/keyboard/VaultManagerExistsTest.kt
+@@ -0,0 +1,122 @@
++package com.arabicsmart.keyboard
++
++import com.arabicsmart.keyboard.vault.DeviceKeyProvider
++import com.arabicsmart.keyboard.vault.EnvelopeCipher
++import com.arabicsmart.keyboard.vault.FileAttemptStorage
++import com.arabicsmart.keyboard.vault.FileVaultStore
++import com.arabicsmart.keyboard.vault.VaultError
++import com.arabicsmart.keyboard.vault.VaultManager
++import com.arabicsmart.keyboard.vault.VaultOutcome
++import com.arabicsmart.keyboard.vault.VaultStore
++import java.io.File
++import java.io.IOException
++import java.util.concurrent.Executor
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertTrue
++import org.junit.Rule
++import org.junit.Test
++import org.junit.rules.TemporaryFolder
++
++/** 8.2-B2-2 — VaultManager.exists(): «بدأ التشفير» مستقل عن الجلسة وعن حالة القفل، ويفشل مغلقًا. */
++class VaultManagerExistsTest {
++
++    @get:Rule
++    val tmp = TemporaryFolder()
++
++    private class Device : DeviceKeyProvider {
++        private val cipher = SoftDeviceCipher()
++        var present = false
++
++        override fun exists() = present
++
++        override fun create() {
++            present = true
++        }
++
++        override fun delete() {
++            present = false
++        }
++
++        override fun cipher(): EnvelopeCipher = cipher
++    }
++
++    private fun manager(dir: File, store: VaultStore, device: Device = Device(), pepper: SoftHmacKey = SoftHmacKey()): VaultManager =
++        VaultManager(
++            dir,
++            store,
++            FileAttemptStorage(File(dir, "attempts.bin")),
++            pepper,
++            SoftHmacKey(VaultError.KEY_MISSING),
++            device,
++            { true },
++            Executor { it.run() },
++            { it.run() },
++            FakeClock(),
++            100_000
++        )
++
++    private fun call(op: ((VaultOutcome) -> Unit) -> Unit): VaultOutcome {
++        var result: VaultOutcome? = null
++
++        op { result = it }
++
++        return result!!
++    }
++
++    @Test
++    fun noVaultFileMeansEncryptionHasNotStarted() {
++        val dir = File(tmp.newFolder(), "vault")
++
++        assertFalse(manager(dir, FileVaultStore(File(dir, "vault.bin"))).exists())
++        assertFalse(dir.exists())
++    }
++
++    @Test
++    fun afterSetupItStaysTrueWhetherLockedUnlockedOrInANewProcess() {
++        val dir = File(tmp.newFolder(), "vault")
++        val device = Device()
++        val pepper = SoftHmacKey()
++        val m = manager(dir, FileVaultStore(File(dir, "vault.bin")), device, pepper)
++
++        assertTrue(call { m.beginSetup(it) }.ok)
++        assertTrue(call { m.completeSetup("123456".toCharArray(), it) }.ok)
++        assertTrue(m.exists())
++
++        m.lock()
++
++        assertTrue(m.exists())
++        assertTrue(manager(dir, FileVaultStore(File(dir, "vault.bin")), device, pepper).exists())
++    }
++
++    @Test
++    fun aCorruptOrReplacedVaultFileStillCountsAsStarted() {
++        val dir = File(tmp.newFolder(), "vault")
++
++        dir.mkdirs()
++        File(dir, "vault.bin").writeBytes(ByteArray(40) { 9 })
++
++        assertTrue(manager(dir, FileVaultStore(File(dir, "vault.bin"))).exists())
++
++        val other = File(tmp.newFolder(), "vault")
++
++        File(other, "vault.bin").mkdirs()
++
++        assertTrue(manager(other, FileVaultStore(File(other, "vault.bin"))).exists())
++    }
++
++    @Test
++    fun aStoreThatCannotBeReadFailsClosedAsStarted() {
++        val dir = File(tmp.newFolder(), "vault")
++        val broken = object : VaultStore {
++            override fun read(): ByteArray? {
++                throw IOException("unreadable")
++            }
++
++            override fun write(data: ByteArray) {
++                throw IOException("unreadable")
++            }
++        }
++
++        assertTrue(manager(dir, broken).exists())
++    }
++}

@@ -11,6 +11,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 /**
  * نقطة الدخول إلى الحافظة: خيط خلفي واحد لكل عمليات القاعدة والملفات،
  * ونتائجها تعود إلى الخيط الرئيسي. نسخة واحدة لكل العملية (تشاركها الخدمة وشاشة الإعدادات).
+ * كل العمليات تمر عبر [ClipOperations] (منفّذ التوجيه)؛ لا يصل أحد من خارجه إلى ClipRepository ولا SecureClipRepository.
  */
 class ClipManager private constructor(context: Context) {
 
@@ -23,8 +24,8 @@ class ClipManager private constructor(context: Context) {
         thread
     }
 
-    // يُلمس من خيط الحافظة فقط.
-    private var repo: ClipRepository? = null
+    // يُلمس من خيط الحافظة فقط. منفّذ التوجيه هو المسار الوحيد إلى المستودعات (8.2-B2-2).
+    private var ops: ClipOperations? = null
 
     val settings = ClipSettings(File(ClipPaths.root(appContext), "settings.properties"))
 
@@ -38,6 +39,17 @@ class ClipManager private constructor(context: Context) {
 
     fun removeChangeListener(listener: () -> Unit) {
         changeListeners.remove(listener)
+    }
+
+    // مراقبو رفض الوصول (تُستدعى على الخيط الرئيسي): خزنة مقفلة أو بلا جلسة أو مقطع بلا تصريح.
+    private val denialListeners = CopyOnWriteArrayList<(ClipAccessDeniedException.Reason) -> Unit>()
+
+    fun addDenialListener(listener: (ClipAccessDeniedException.Reason) -> Unit) {
+        denialListeners.add(listener)
+    }
+
+    fun removeDenialListener(listener: (ClipAccessDeniedException.Reason) -> Unit) {
+        denialListeners.remove(listener)
     }
 
     /**
@@ -59,24 +71,12 @@ class ClipManager private constructor(context: Context) {
         }
     }
 
-    private fun repository(): ClipRepository {
-        repo?.let { return it }
+    private fun operations(): ClipOperations {
+        ops?.let { return it }
 
-        val root = ClipPaths.root(appContext)
-        root.mkdirs()
+        val created = ClipRouterFactory.create(appContext)
 
-        val storage = SqliteClipStorage(ClipPaths.dbFile(appContext))
-        val bodies = ClipBodyFiles(root)
-        val hasher = ClipHasher(ClipHashKey.load(root))
-
-        val created = ClipRepository(
-            storage,
-            bodies,
-            { text -> hasher.hash(text) },
-            { System.currentTimeMillis() }
-        )
-
-        repo = created
+        ops = created
 
         return created
     }
@@ -85,9 +85,9 @@ class ClipManager private constructor(context: Context) {
     fun start() {
         executor.execute {
             try {
-                val repo = repository()
-                repo.reconcile()
-                cleanOrphanDrafts(repo.rowIds())
+                val operations = operations()
+                operations.reconcile()
+                cleanOrphanDrafts(operations.rowIds())
             } catch (e: Exception) {
                 // لا تسجيل: يُعاد المحاولة عند أول عملية.
             }
@@ -146,10 +146,10 @@ class ClipManager private constructor(context: Context) {
         var processed = 0
 
         try {
-            val repo = repository()
+            val operations = operations()
 
             while (true) {
-                val n = repo.backfillPreviewTails()
+                val n = operations.backfillPreviewTails()
 
                 if (n <= 0) {
                     break
@@ -170,15 +170,31 @@ class ClipManager private constructor(context: Context) {
      * ينفذ [work] في خيط الحافظة ثم يستدعي [done] في الخيط الرئيسي.
      * [done] تتلقى null إن فشلت العملية بخطأ.
      */
-    fun <T> run(work: (ClipRepository) -> T, done: (T?) -> Unit) {
+    fun <T> run(work: (ClipOperations) -> T, done: (T?) -> Unit) {
         executor.execute {
+            var denial: ClipAccessDeniedException.Reason? = null
+
             val result: T? = try {
-                work(repository())
+                work(operations())
+            } catch (e: ClipAccessDeniedException) {
+                // رفض مغلق: النتيجة null ولا تسريب؛ ويُبلَّغ المراقبون بالسبب ليعرض أحدهم رسالة حالة مفهومة.
+                denial = e.reason
+                null
             } catch (e: Exception) {
                 null
             }
 
-            main.post { done(result) }
+            val reason = denial
+
+            main.post {
+                if (reason != null) {
+                    for (listener in denialListeners) {
+                        listener(reason)
+                    }
+                }
+
+                done(result)
+            }
         }
     }
 

@@ -1,0 +1,297 @@
+package com.arabicsmart.keyboard.clip
+
+import java.io.IOException
+
+/**
+ * منفذ التوجيه الوحيد لعمليات الحافظة (8.2-B2-2). يملكه ClipManager على خيط الحافظة الواحد، ويقرر لكل عملية
+ * المستودع الصحيح بحسب storageState وحالة تهيئة الخزنة:
+ *
+ *  - LEGACY_PLAINTEXT قبل تهيئة الخزنة: ClipRepository كما كان تمامًا.
+ *  - LEGACY_PLAINTEXT بعد التهيئة: القراءة من المصدر القديم؛ لا كتابة نصية جديدة؛ تعديل جسم قديم = ترحيل ذلك
+ *    المقطع وحده (SecureClipRepository.migrateOne) ثم تعديل مشفر. لا مسح جماعي (B2-3).
+ *  - ACTIVE: كل قراءة/فتح/تحديث جسم عبر SecureClipRepository بجلسة صالحة حصريًا.
+ *  - PENDING: مخفي عن العرض والعمليات العادية؛ تتولاه المصالحة وحدها (لا تحويل بالتخمين).
+ *  - الخزنة مهيأة ولا جلسة: رفض مغلق (Denied/استثناء) دون رجوع إلى plaintext.
+ *
+ * العمليات التنظيمية (التثبيت وتسجيل آخر إجراء) لا تمس الأجسام؛ تمر بعد فحص حالة المقطع عبر منطق ClipRepository
+ * نفسه فتحفظ دلالات الترتيب (pinPos وسطر الحداثة) بلا نسخة ثانية منه.
+ * يُستدعى من خيط واحد فقط. لا يسجل شيئًا.
+ */
+class ClipOperationRouter(
+    private val storage: ClipStorage,
+    private val legacy: ClipRepository,
+    private val secure: SecureClipRepository,
+    private val legacyBodies: ClipBodies,
+    private val gate: ClipVaultGate
+) : ClipOperations {
+
+    /** true ما لم يوجد أي صف بحالة أو تنسيق غير «قديم صريح»: يبقى السلوك السابق حرفيًا. */
+    private fun legacyOnly(): Boolean = !ClipReconcilerV3.hasV3Rows(storage.allIncludingHidden())
+
+    // ---------------- العرض ----------------
+
+    override fun snapshot(): ClipSnapshot {
+        if (legacyOnly()) {
+            return legacy.snapshot()
+        }
+
+        val session = gate.session()
+        val shown = ArrayList<ClipMeta>()
+
+        for (view in secure.list(session)) {
+            val meta = view.meta
+
+            if (meta.storageState == StorageState.PENDING || view.status != SecureClipView.Status.VISIBLE) {
+                // PENDING مخفي؛ والمحجوب (بلا جلسة/مقفل/غير مقروء) لا تُعرض له معاينة ولا أي بديل نصي.
+                continue
+            }
+
+            shown.add(withPlain(meta, view.content))
+        }
+
+        return ClipSnapshot(
+            items = ClipOrdering.display(shown),
+            pinnedCount = shown.count { it.pinned },
+            usedBytes = secure.usedBytesTotal(),
+            extraBytes = legacyBodies.extraBytes(),
+            recentId = ClipOrdering.recentId(shown)
+        )
+    }
+
+    /** ACTIVE: البيانات المفكوكة مكان الأعمدة الصريحة المفرَّغة؛ غير ذلك كما هو. */
+    private fun withPlain(meta: ClipMeta, plain: ClipMetaPlain?): ClipMeta {
+        if (meta.storageState != StorageState.ACTIVE || plain == null) {
+            return meta
+        }
+
+        return meta.copy(
+            preview = plain.preview,
+            previewTail = plain.previewTail,
+            lineCount = plain.lineCount,
+            charCount = plain.charCount,
+            byteCount = plain.byteCount
+        )
+    }
+
+    override fun meta(id: Long): ClipMeta? {
+        val meta = storage.get(id) ?: return null
+
+        return when (meta.storageState) {
+            StorageState.LEGACY_PLAINTEXT -> meta
+
+            StorageState.ACTIVE -> {
+                val view = secure.view(id, gate.session()) ?: return null
+
+                when (view.status) {
+                    SecureClipView.Status.VISIBLE -> withPlain(meta, view.content)
+                    SecureClipView.Status.HIDDEN_LOCKED ->
+                        throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NO_GRANT)
+                    SecureClipView.Status.HIDDEN_NO_SESSION ->
+                        throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NO_SESSION)
+                    SecureClipView.Status.UNREADABLE -> throw IOException("unreadable metadata")
+                }
+            }
+
+            else -> null
+        }
+    }
+
+    // ---------------- القراءة ----------------
+
+    override fun readText(id: Long): String? {
+        val meta = storage.get(id) ?: return null
+
+        return when (meta.storageState) {
+            StorageState.LEGACY_PLAINTEXT -> legacy.readText(id)
+            StorageState.ACTIVE -> secure.readText(id, gate.session())
+            else -> null
+        }
+    }
+
+    override fun openBody(id: Long): ClipByteSource? {
+        val meta = storage.get(id) ?: return null
+
+        return when (meta.storageState) {
+            StorageState.LEGACY_PLAINTEXT -> legacy.openBody(id)
+            StorageState.ACTIVE -> secure.openBody(id, gate.session())
+            else -> null
+        }
+    }
+
+    // ---------------- الإنشاء ----------------
+
+    override fun saveCaptured(text: String): SaveResult = saveNew(text, ClipAction.COPY)
+
+    override fun saveFromEditor(text: String): SaveResult = saveNew(text, ClipAction.EDIT)
+
+    private fun saveNew(text: String, action: Int): SaveResult {
+        if (!gate.encryptionStarted()) {
+            return if (action == ClipAction.COPY) legacy.saveCaptured(text) else legacy.saveFromEditor(text)
+        }
+
+        // بعد تهيئة الخزنة لا مسار نصي أبدًا: بلا جلسة ⇒ Denied.
+        val result = when (val created = secure.createClip(text, gate.session())) {
+            is SecureSaveResult.Saved -> SaveResult.Saved(created.id)
+            is SecureSaveResult.Duplicate -> SaveResult.Duplicate(created.id)
+            is SecureSaveResult.Rejected -> SaveResult.Rejected(created.violation)
+            is SecureSaveResult.Denied -> SaveResult.Denied(created.reason)
+            is SecureSaveResult.Failed -> SaveResult.Failed
+        }
+
+        when (result) {
+            is SaveResult.Saved -> recordAction(result.id, action)
+            is SaveResult.Duplicate -> recordAction(result.id, action)
+            else -> Unit
+        }
+
+        return result
+    }
+
+    // ---------------- التعديل ----------------
+
+    override fun updateText(id: Long, text: String): UpdateResult {
+        val meta = storage.get(id) ?: return UpdateResult.NotFound
+
+        return when (meta.storageState) {
+            StorageState.LEGACY_PLAINTEXT ->
+                if (gate.encryptionStarted()) updateLegacyAfterStart(id, text) else legacy.updateText(id, text)
+
+            StorageState.ACTIVE -> updateActive(id, text)
+
+            else -> UpdateResult.Failed
+        }
+    }
+
+    /** مقطع قديم بعد تهيئة الخزنة: لا تعديل نصي؛ يُرحَّل هذا المقطع وحده ثم يُعدَّل مشفرًا. */
+    private fun updateLegacyAfterStart(id: Long, text: String): UpdateResult {
+        val stats = ClipLimits.statsOf(text)
+
+        ClipLimits.checkPerClip(stats)?.let {
+            return UpdateResult.Rejected(it)
+        }
+
+        val stored: String? = try {
+            legacy.readText(id)
+        } catch (e: Exception) {
+            null
+        }
+
+        if (stored == null) {
+            return UpdateResult.Failed
+        }
+
+        if (stored == text) {
+            // مطابق للمحفوظ: لا ترحيل ولا كتابة ولا تسجيل إجراء (دلالة ClipRepository.updateText).
+            return UpdateResult.Updated(id)
+        }
+
+        when (val migrated = secure.migrateOne(id, gate.session())) {
+            is MigrateResult.Migrated -> Unit
+            is MigrateResult.Denied -> return UpdateResult.Denied(migrated.reason)
+            is MigrateResult.NotMigratable -> return UpdateResult.Failed
+            is MigrateResult.Failed -> return UpdateResult.Failed
+        }
+
+        return updateActive(id, text)
+    }
+
+    private fun updateActive(id: Long, text: String): UpdateResult =
+        when (val updated = secure.updateText(id, text, gate.session())) {
+            is SecureUpdateResult.Updated -> {
+                if (updated.changed) {
+                    recordAction(id, ClipAction.EDIT)
+                }
+
+                UpdateResult.Updated(id)
+            }
+
+            is SecureUpdateResult.MergedInto -> {
+                recordAction(updated.existingId, ClipAction.EDIT)
+
+                UpdateResult.MergedInto(updated.existingId)
+            }
+
+            is SecureUpdateResult.NotFound -> UpdateResult.NotFound
+            is SecureUpdateResult.Rejected -> UpdateResult.Rejected(updated.violation)
+            is SecureUpdateResult.Denied -> UpdateResult.Denied(updated.reason)
+            is SecureUpdateResult.Failed -> UpdateResult.Failed
+        }
+
+    // ---------------- العمليات التنظيمية ----------------
+
+    private fun organizable(id: Long): Boolean {
+        val meta = storage.get(id) ?: return false
+
+        return meta.storageState != StorageState.PENDING
+    }
+
+    override fun recordAction(id: Long, action: Int): Boolean = organizable(id) && legacy.recordAction(id, action)
+
+    override fun setPinned(id: Long, pinned: Boolean): Boolean = organizable(id) && legacy.setPinned(id, pinned)
+
+    // ---------------- الحذف ----------------
+
+    override fun delete(id: Long) {
+        if (legacyOnly()) {
+            legacy.delete(id)
+
+            return
+        }
+
+        val meta = storage.get(id) ?: return
+
+        if (meta.storageState != StorageState.PENDING) {
+            secure.delete(id)
+        }
+    }
+
+    override fun deleteManyReport(ids: Collection<Long>): DeleteReport {
+        if (legacyOnly()) {
+            return legacy.deleteManyReport(ids)
+        }
+
+        // PENDING تتولاه المصالحة وحدها: لا يدخل في أي حذف عادي أو جماعي.
+        val eligible = ids.distinct().filter { storage.get(it)?.storageState != StorageState.PENDING }
+
+        return secure.deleteMany(eligible)
+    }
+
+    override fun deleteManyIds(ids: Collection<Long>): List<Long> = deleteManyReport(ids).deleted
+
+    override fun deleteUnpinnedReport(): DeleteReport {
+        if (legacyOnly()) {
+            return legacy.deleteUnpinnedReport()
+        }
+
+        return deleteManyReport(storage.all().filter { !it.pinned }.map { it.id })
+    }
+
+    override fun deleteUnpinnedIds(): List<Long> = deleteUnpinnedReport().deleted
+
+    override fun clearAll() {
+        if (legacyOnly()) {
+            legacy.clearAll()
+
+            return
+        }
+
+        // لا حذف شامل أعمى: كل مقطع بحسب حالته، والمقفل بلا تصريح يبقى.
+        deleteManyReport(storage.all().map { it.id })
+    }
+
+    // ---------------- الصيانة ----------------
+
+    override fun rowIds(): Set<Long> = legacy.rowIds()
+
+    override fun reconcile() {
+        if (legacyOnly()) {
+            legacy.reconcile()
+
+            return
+        }
+
+        secure.reconcile(gate.session())
+    }
+
+    override fun backfillPreviewTails(): Int = legacy.backfillPreviewTails()
+}

@@ -316,7 +316,7 @@ class ClipViewerPanel(
     // الفتح والفهرسة
     // ------------------------------------------------------------------
 
-    private fun openJob(repo: ClipRepository, token: CancelToken): OpenOutcome {
+    private fun openJob(repo: ClipOperations, token: CancelToken): OpenOutcome {
         val meta = repo.meta(clipId) ?: return OpenOutcome.Missing
         val source = repo.openBody(clipId) ?: return OpenOutcome.Missing
 
@@ -437,7 +437,7 @@ class ClipViewerPanel(
     // ------------------------------------------------------------------
 
     private fun batchJob(
-        repo: ClipRepository,
+        repo: ClipOperations,
         token: CancelToken,
         idx: ClipLineIndex,
         start: Long,
@@ -714,7 +714,7 @@ class ClipViewerPanel(
         )
     }
 
-    private fun readAllJob(repo: ClipRepository, token: CancelToken): CappedText? {
+    private fun readAllJob(repo: ClipOperations, token: CancelToken): CappedText? {
         val source = repo.openBody(clipId) ?: return null
 
         return try {

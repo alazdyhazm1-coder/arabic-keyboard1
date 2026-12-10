@@ -37,4 +37,18 @@ interface SecureRowStorage {
 
     /** يضبط القفل الفردي وغلاف DEK (يُستدعى من مسار مفوَّض فقط). */
     fun setLockedAndWrap(id: Long, locked: Boolean, dekWrap: ByteArray?): Boolean
+
+    /**
+     * تعديل مقطع ACTIVE (8.2-B2-2): يستبدل ملفه ومعرّف ملفه وبياناته الوصفية المشفرة في عملية واحدة، بشرط أن
+     * يكون الصف ACTIVE وأن يكون ملفه الحالي هو [expectedBodyFile] (فلا تُستبدل نسخة تغيّرت). لا يمس المعرّف ولا
+     * created_at ولا updated_at ولا التثبيت ولا pin_pos ولا آخر إجراء ولا القفل. الافتراضي false (رفض مغلق)
+     * كي لا تُعتبر تنفيذات قديمة داعمة له بالخطأ.
+     */
+    fun replaceActiveContent(
+        id: Long,
+        expectedBodyFile: String,
+        newBodyFile: String,
+        newFileId: ByteArray,
+        metaBlob: ByteArray
+    ): Boolean = false
 }

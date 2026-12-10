@@ -28,6 +28,7 @@ import com.arabicsmart.keyboard.keyboard.ToolbarState
 import com.arabicsmart.keyboard.clip.ClipCapture
 import com.arabicsmart.keyboard.clip.ClipEditHost
 import com.arabicsmart.keyboard.clip.ClipEditLogic
+import com.arabicsmart.keyboard.clip.ClipAccessDeniedException
 import com.arabicsmart.keyboard.clip.ClipManager
 import com.arabicsmart.keyboard.clip.ClipMessages
 import com.arabicsmart.keyboard.clip.ClipAction
@@ -69,6 +70,11 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
 
     // الحافظة: تُزاد قيمة الرمز مع كل جلسة إدخال، فيتوقف اللصق إن تغيّر الحقل.
     private lateinit var clipManager: ClipManager
+
+    // رفض الوصول إلى مقطع مشفر (خزنة مقفلة/لا جلسة): رسالة حالة مفهومة بدل «تعذر القراءة» العامة.
+    private val clipDenialListener: (ClipAccessDeniedException.Reason) -> Unit = { reason ->
+        setStatus(ClipMessages.accessDenied(reason), true)
+    }
     private lateinit var clipCapture: ClipCapture
     private lateinit var clipPaster: ClipPaster
     private lateinit var shareFiles: ShareFiles
@@ -118,6 +124,7 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
         shortcuts = EditShortcuts { currentInputConnection }
 
         clipManager = ClipManager.get(this)
+        clipManager.addDenialListener(clipDenialListener)
         clipManager.start()
 
         // تنظيف ملفات المشاركة الأقدم من 24 ساعة عند بدء الخدمة (في خيط الحافظة).
@@ -713,6 +720,7 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
     }
 
     override fun onDestroy() {
+        clipManager.removeDenialListener(clipDenialListener)
         disposeViewer()
         clipPaster.stop()
         clipCapture.stop()

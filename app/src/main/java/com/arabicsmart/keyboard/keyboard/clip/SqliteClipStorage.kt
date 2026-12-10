@@ -376,6 +376,26 @@ class SqliteClipStorage(dbFile: File) : ClipStorage, SecureRowStorage {
         return db.update("clips", values, "id = ?", arrayOf(id.toString())) > 0
     }
 
+    override fun replaceActiveContent(
+        id: Long,
+        expectedBodyFile: String,
+        newBodyFile: String,
+        newFileId: ByteArray,
+        metaBlob: ByteArray
+    ): Boolean {
+        val values = ContentValues()
+        values.put("body_file", newBodyFile)
+        values.put("file_id", newFileId)
+        values.put("meta_blob", metaBlob)
+
+        return db.update(
+            "clips",
+            values,
+            "id = ? AND storage_state = ? AND body_file = ?",
+            arrayOf(id.toString(), StorageState.ACTIVE.toString(), expectedBodyFile)
+        ) > 0
+    }
+
     companion object {
         const val SCHEMA_VERSION = ClipSchema.CURRENT_VERSION
 

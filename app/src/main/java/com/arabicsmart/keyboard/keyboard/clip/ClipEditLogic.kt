@@ -95,6 +95,7 @@ object ClipEditLogic {
         is SaveResult.Saved -> UpdateResult.Updated(saved.id)
         is SaveResult.Duplicate -> UpdateResult.MergedInto(saved.id)
         is SaveResult.Rejected -> UpdateResult.Rejected(saved.violation)
+        is SaveResult.Denied -> UpdateResult.Denied(saved.reason)
         is SaveResult.Failed -> UpdateResult.Failed
     }
 

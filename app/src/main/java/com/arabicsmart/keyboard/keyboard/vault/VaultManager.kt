@@ -43,11 +43,12 @@ class KeystoreDeviceKeyProvider(private val key: KeystoreDeviceKey = KeystoreDev
  * - لا إنشاء لخزنة جديدة إلا في [completeSetup] وعند غياب أي سجل؛ تلف السجل أو فقد مفتاح لا يتحول
  *   إلى إنشاء ولا إلى plaintext.
  * - لا يُكتب شيء في السجلات، ولا يُخزَّن الرقم السري ولا VMK في أي مكان غير الجلسة.
- * - لا علاقة له بـClipManager ولا بمحتويات الحافظة في هذه الدفعة: نجاح الإعداد لا يعني تشفير شيء.
+ * - لا يعرف شيئًا عن الحافظة: يستهلكه موجّه عمليات الحافظة عبر بوابة صغيرة ([exists] و[currentSession]) فقط،
+ *   ولا يُعدّ نجاح الإعداد وحده دليلًا على تشفير أي مقطع (حالة كل مقطع من storageState والتحقق من جسمه).
  */
 class VaultManager internal constructor(
     private val vaultDir: File,
-    store: VaultStore,
+    private val store: VaultStore,
     attemptStorage: AttemptStorage,
     private val pepper: HmacKey,
     private val attemptsKey: HmacKey,
@@ -101,6 +102,23 @@ class VaultManager internal constructor(
     fun currentSession(): VaultSession? = synchronized(sessionLock) { session?.takeIf { it.isOpen } }
 
     fun isUnlocked(): Boolean = currentSession() != null
+
+    /**
+     * هل بدأ مسار التشفير؟ true ما دام للخزنة سجل (سليمًا كان أم تالفًا أم غير قابل للقراءة) أو دخل مكان ملفها
+     * شيء غير ملف. متزامن وخفيف: يستدعيه خيط الحافظة قبل كل كتابة؛ لا يقرأ مفاتيح ولا يغيّر شيئًا. أي خطأ قراءة
+     * يُعدّ «بدأ» (رفض مغلق: لا رجوع إلى plaintext). لا يعتمد على مفتاح تفعيل PIN اليومي.
+     */
+    fun exists(): Boolean {
+        if (VaultPaths.vaultFile(vaultDir).exists()) {
+            return true
+        }
+
+        return try {
+            store.read() != null
+        } catch (e: Exception) {
+            true
+        }
+    }
 
     /** يغلق الجلسة فورًا على الخيط المستدعي (يمسح VMK ويسحب المرجع) ثم يُبلّغ مراقبي القفل. */
     fun lock(callback: ((VaultOutcome) -> Unit)? = null) {

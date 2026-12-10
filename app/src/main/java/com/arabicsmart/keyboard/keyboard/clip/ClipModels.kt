@@ -102,6 +102,9 @@ sealed class UpdateResult {
     data class MergedInto(val existingId: Long) : UpdateResult()
     object NotFound : UpdateResult()
     data class Rejected(val violation: ClipLimits.Violation) : UpdateResult()
+
+    /** رُفض الوصول (خزنة مقفلة/لا جلسة/لا تصريح): لم يُكتب شيء ولم يُحذف مصدر سليم (8.2-B2-2). */
+    data class Denied(val reason: ClipAccessDeniedException.Reason) : UpdateResult()
     object Failed : UpdateResult()
 }
 
@@ -109,6 +112,9 @@ sealed class SaveResult {
     data class Saved(val id: Long) : SaveResult()
     data class Duplicate(val id: Long) : SaveResult()
     data class Rejected(val violation: ClipLimits.Violation) : SaveResult()
+
+    /** رُفض الوصول (الخزنة مهيأة ولا جلسة صالحة): لا كتابة نصية بديلة (8.2-B2-2). */
+    data class Denied(val reason: ClipAccessDeniedException.Reason) : SaveResult()
     object Failed : SaveResult()
 }
 

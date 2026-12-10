@@ -30,6 +30,13 @@ object SecurePoints {
     const val MIG_AFTER_ACTIVATE = "mig_after_activate"
     const val MIG_AFTER_SOURCE_DELETE = "mig_after_source_delete"
 
+    const val UPD_AFTER_TEMP_WRITE = "upd_after_temp_write"
+    const val UPD_AFTER_COMMIT = "upd_after_commit"
+    const val UPD_AFTER_VERIFY = "upd_after_verify"
+    const val UPD_AFTER_SWAP = "upd_after_swap"
+
+    val UPDATE_POINTS = listOf(UPD_AFTER_TEMP_WRITE, UPD_AFTER_COMMIT, UPD_AFTER_VERIFY, UPD_AFTER_SWAP)
+
     val CREATE_POINTS = listOf(AFTER_RESERVE, AFTER_TEMP_WRITE, AFTER_COMMIT, AFTER_VERIFY, AFTER_META, AFTER_ACTIVATE)
 
     val MIGRATE_POINTS = listOf(
@@ -58,6 +65,16 @@ sealed class MigrateResult {
     object NotMigratable : MigrateResult()
     object Failed : MigrateResult()
     data class Denied(val reason: ClipAccessDeniedException.Reason) : MigrateResult()
+}
+
+/** نتيجة تعديل نص مقطع ACTIVE (8.2-B2-2). [Updated.changed] false = النص مطابق للمحفوظ فلم يُكتب شيء. */
+sealed class SecureUpdateResult {
+    data class Updated(val id: Long, val changed: Boolean) : SecureUpdateResult()
+    data class MergedInto(val existingId: Long) : SecureUpdateResult()
+    object NotFound : SecureUpdateResult()
+    data class Rejected(val violation: ClipLimits.Violation) : SecureUpdateResult()
+    data class Denied(val reason: ClipAccessDeniedException.Reason) : SecureUpdateResult()
+    object Failed : SecureUpdateResult()
 }
 
 class DeleteReport(val deleted: List<Long>, val skippedLocked: Int)
@@ -120,7 +137,7 @@ class SecureClipRepository(
 
             if (lock == null) {
                 findDuplicate(text, hash, k)?.let {
-                    return SecureSaveResult.Duplicate(it)
+                    return SecureSaveResult.Duplicate(it.id)
                 }
             }
 
@@ -232,16 +249,32 @@ class SecureClipRepository(
         return total
     }
 
-    /** اكتشاف التكرار في المقاطع المسموح بالوصول إليها فقط؛ لا يلمس المقفلة ولا يفكها. */
-    private fun findDuplicate(text: String, hash: String, keys: ClipKeys): Long? {
-        storage.findByHash(legacyHasher(text))?.let {
-            if (!it.locked) {
-                return it.id
+    /**
+     * اكتشاف التكرار في المقاطع المسموح بالوصول إليها فقط؛ لا يلمس المقفلة ولا يفكها. التجزئة وحدها لا تثبت
+     * التطابق (8.2-B2-2): كل مرشح يُتحقق من نصه الفعلي (القديم من ملفه الصريح، والمشفر بفك جسمه بالمفاتيح)،
+     * وما لا يمكن التحقق منه يُتجاهل ولا يُعدّ تكرارًا. [excludeId] يستثني المقطع الجاري تعديله.
+     */
+    private fun findDuplicate(text: String, hash: String, keys: ClipKeys, excludeId: Long = -1L): ClipMeta? {
+        val matches = ArrayList<ClipMeta>()
+
+        for (candidate in storage.findAllByHash(legacyHasher(text))) {
+            if (candidate.id == excludeId || candidate.locked || candidate.storageState != StorageState.LEGACY_PLAINTEXT) {
+                continue
+            }
+
+            val body = try {
+                legacyBodies.readText(candidate.bodyFile)
+            } catch (e: Exception) {
+                null
+            }
+
+            if (body == text) {
+                matches.add(candidate)
             }
         }
 
         for (meta in storage.all()) {
-            if (meta.storageState != StorageState.ACTIVE || meta.locked) {
+            if (meta.id == excludeId || meta.storageState != StorageState.ACTIVE || meta.locked) {
                 continue
             }
 
@@ -255,13 +288,34 @@ class SecureClipRepository(
                 continue
             }
 
-            if (plain.contentHash == hash) {
-                return meta.id
+            if (plain.contentHash != hash) {
+                continue
+            }
+
+            if (readPlainBody(meta, keys) == text) {
+                matches.add(meta)
             }
         }
 
-        return null
+        return ClipOrdering.sorted(matches).firstOrNull()
     }
+
+    /** نص جسم مقطع ACTIVE بمفاتيح [keys]، أو null عند أي فشل (لا بيانات جزئية). */
+    private fun readPlainBody(meta: ClipMeta, keys: ClipKeys): String? = try {
+        enc.open(meta.bodyFile, meta.id, keys.wrapper).use { source ->
+            val bytes = ClipStreams.readRange(source, 0L, source.length) { false }
+
+            if (bytes == null) null else String(bytes, Charsets.UTF_8)
+        }
+    } catch (e: Exception) {
+        null
+    }
+
+    /** مجموع حجم المقاطع (القديمة بالأعمدة، والمشفرة بطول نصها في ترويسة الملف) دون مفاتيح. */
+    fun usedBytesTotal(): Long = usedBytes()
+
+    /** عرض مقطع واحد (بيانات وصفية مفكوكة بجلسة صالحة، أو سبب الحجب). null إن لم يوجد. */
+    fun view(id: Long, session: VaultSession?): SecureClipView? = storage.get(id)?.let { viewOf(it, session) }
 
     // ---------------- القراءة والعرض ----------------
 
@@ -374,6 +428,148 @@ class SecureClipRepository(
                 enc.deleteTemp(it)
             }
         }
+    }
+
+    // ---------------- تعديل مقطع ACTIVE (8.2-B2-2) ----------------
+
+    /**
+     * تعديل نص مقطع ACTIVE بتسلسل ذري: ملف مشفر جديد (معرّف ملف جديد) ← كتابة ونقل ← تحقق كامل ← معاملة واحدة
+     * تستبدل الملف والبيانات الوصفية المشفرة فقط (المعرّف وcreated_at وupdated_at والتثبيت وpin_pos وآخر إجراء
+     * كما هي) ← حذف الجسم القديم بعد الاعتماد فقط. أي فشل قبل المعاملة يترك الجسم القديم سليمًا والجديد يُنظَّف.
+     * النص المطابق لنص المقطع نفسه لا يكتب شيئًا. النص المطابق لمقطع آخر (بتحقق من المحتوى لا التجزئة) يدمج
+     * المقطع الجاري تعديله في الموجود كما في [ClipRepository.updateText]. لا اقتطاع ولا حذف تلقائي بسبب الحدود.
+     * تسجيل آخر إجراء من مسؤولية المستدعي بعد النجاح.
+     */
+    fun updateText(id: Long, text: String, session: VaultSession?): SecureUpdateResult {
+        val meta = storage.get(id) ?: return SecureUpdateResult.NotFound
+
+        if (meta.storageState != StorageState.ACTIVE) {
+            return SecureUpdateResult.Failed
+        }
+
+        val stats = ClipLimits.statsOf(text)
+
+        ClipLimits.checkPerClip(stats)?.let {
+            return SecureUpdateResult.Rejected(it)
+        }
+
+        val keys = try {
+            authority.openKeys(meta, session)
+        } catch (e: ClipAccessDeniedException) {
+            return SecureUpdateResult.Denied(e.reason)
+        }
+
+        keys.use { k ->
+            return replaceActive(meta, text, stats, k)
+        }
+    }
+
+    private fun replaceActive(meta: ClipMeta, text: String, stats: ClipLimits.TextStats, k: ClipKeys): SecureUpdateResult {
+        val id = meta.id
+        val row = rows.readSecure(id) ?: return SecureUpdateResult.Failed
+        val oldFileId = row.fileId ?: return SecureUpdateResult.Failed
+        val oldBlob = row.metaBlob ?: return SecureUpdateResult.Failed
+
+        val current = try {
+            ClipMetaCodec.open(oldBlob, k.metaKey, id, oldFileId)
+        } catch (e: CryptoException) {
+            return SecureUpdateResult.Failed
+        }
+
+        val hash = SecureContentHasher.hash(k.hashKey, text)
+
+        if (current.contentHash == hash) {
+            val stored = readPlainBody(meta, k) ?: return SecureUpdateResult.Failed
+
+            if (stored == text) {
+                // النص المحفوظ هو نفسه: لا كتابة ولا حذف ولا تسجيل إجراء.
+                return SecureUpdateResult.Updated(id, false)
+            }
+        }
+
+        findDuplicate(text, hash, k, id)?.let {
+            return mergeInto(id, meta, it)
+        }
+
+        val replacing = enc.peekHeader(meta.bodyFile)?.plainLength ?: current.byteCount
+
+        ClipLimits.checkCapacity(stats, storage.count(), usedBytes(), false, replacing)?.let {
+            return SecureUpdateResult.Rejected(it)
+        }
+
+        val bytes = text.toByteArray(Charsets.UTF_8)
+        val fileId = randomBytes(16)
+        val dest = enc.newFileName()
+        var swapped = false
+
+        try {
+            enc.writeTemp(dest, id, fileId, bytes, k.wrapper)
+            hook.at(SecurePoints.UPD_AFTER_TEMP_WRITE)
+
+            enc.commit(dest)
+            hook.at(SecurePoints.UPD_AFTER_COMMIT)
+
+            verifyFile(dest, id, k.wrapper, bytes)
+            hook.at(SecurePoints.UPD_AFTER_VERIFY)
+
+            val blob = ClipMetaCodec.seal(metaOf(text, stats, hash), k.metaKey, id, fileId, random)
+            val ok = storage.inTransaction { rows.replaceActiveContent(id, meta.bodyFile, dest, fileId, blob) }
+
+            if (!ok) {
+                throw IllegalStateException("replacement rejected")
+            }
+
+            swapped = true
+            hook.at(SecurePoints.UPD_AFTER_SWAP)
+        } catch (e: Exception) {
+            if (!swapped) {
+                ClipReconcileExecutor.quietly { enc.deleteTemp(dest) }
+                ClipReconcileExecutor.quietly { enc.delete(dest) }
+
+                return SecureUpdateResult.Failed
+            }
+        }
+
+        // الجسم القديم لا يُحذف إلا بعد اعتماد الجديد؛ فشل حذفه تعالجه المصالحة (ملف يتيم).
+        ClipReconcileExecutor.quietly { enc.delete(meta.bodyFile) }
+
+        return SecureUpdateResult.Updated(id, true)
+    }
+
+    /**
+     * دمج المقطع المعدَّل في المقطع المطابق: حذف المعدَّل ورفع المطابق إلى المقدمة في معاملة واحدة (المثبّت يبقى
+     * مثبتًا ويصير أول المثبتة، وغير المثبّت يصير أول غير المثبتة). أي فشل يتراجع كله.
+     */
+    private fun mergeInto(editedId: Long, edited: ClipMeta, target: ClipMeta): SecureUpdateResult {
+        try {
+            storage.inTransaction {
+                val all = storage.all()
+                val current = all.firstOrNull { it.id == target.id }
+
+                if (current == null || all.none { it.id == editedId }) {
+                    throw IllegalStateException("clip vanished during merge")
+                }
+
+                val rest = all.filter { it.id != editedId }
+
+                storage.delete(editedId)
+
+                if (current.pinned) {
+                    ClipOrdering.pinnedToFront(rest, current.id)?.let {
+                        storage.setPinPositions(it)
+                    }
+                } else {
+                    storage.touch(current.id, ClipOrdering.frontUpdatedAt(rest, current.id, clock()))
+                }
+            }
+        } catch (e: Exception) {
+            return SecureUpdateResult.Failed
+        }
+
+        authority.revoke(editedId)
+        ClipReconcileExecutor.quietly { deleteFilesOf(edited) }
+
+        return SecureUpdateResult.MergedInto(target.id)
     }
 
     // ---------------- ترحيل مقطع واحد (أساس B2) ----------------

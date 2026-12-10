@@ -47,7 +47,7 @@ class ClipShareEngine(
         gate.cancelAll()
     }
 
-    private fun prepareJob(repo: ClipRepository, clipId: Long, token: CancelToken): Prep {
+    private fun prepareJob(repo: ClipOperations, clipId: Long, token: CancelToken): Prep {
         shareFiles.cleanup()
 
         val source = repo.openBody(clipId) ?: return Prep.Missing

@@ -1,0 +1,710 @@
+package com.arabicsmart.keyboard
+
+import com.arabicsmart.keyboard.clip.ClipAccessAuthority
+import com.arabicsmart.keyboard.clip.ClipAccessDeniedException
+import com.arabicsmart.keyboard.clip.ClipAction
+import com.arabicsmart.keyboard.clip.ClipBodyFiles
+import com.arabicsmart.keyboard.clip.ClipHasher
+import com.arabicsmart.keyboard.clip.ClipLimits
+import com.arabicsmart.keyboard.clip.ClipOperationRouter
+import com.arabicsmart.keyboard.clip.ClipRepository
+import com.arabicsmart.keyboard.clip.ClipVaultGate
+import com.arabicsmart.keyboard.clip.EncryptedBodyFiles
+import com.arabicsmart.keyboard.clip.NewRow
+import com.arabicsmart.keyboard.clip.SaveResult
+import com.arabicsmart.keyboard.clip.SecureClipRepository
+import com.arabicsmart.keyboard.clip.SecurePoints
+import com.arabicsmart.keyboard.clip.StepHook
+import com.arabicsmart.keyboard.clip.StorageState
+import com.arabicsmart.keyboard.clip.UpdateResult
+import com.arabicsmart.keyboard.vault.PinAttemptGuard
+import com.arabicsmart.keyboard.vault.VaultCore
+import com.arabicsmart.keyboard.vault.VaultError
+import com.arabicsmart.keyboard.vault.VaultSession
+import java.io.File
+import java.io.IOException
+import java.security.SecureRandom
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+
+/**
+ * 8.2-B2-2 — منفّذ التوجيه [ClipOperationRouter]: توجيه LEGACY/ACTIVE/PENDING وحالة الخزنة، عدم وجود
+ * رجوع إلى plaintext، حجب ACTIVE بلا جلسة، التعديل الذري وترحيل المقطع الواحد، الحذف المختلط، المصالحة.
+ * JVM بتخزين وهمي في الذاكرة وملفات حقيقية (سلامة SQLite الفعلية في اختبارات Instrumentation).
+ */
+class ClipOperationRouterTest {
+
+    @get:Rule
+    val tmp = TemporaryFolder()
+
+    private val random = SecureRandom()
+
+    private fun newSession(): VaultSession = VaultCore(
+        MemoryVaultStore(),
+        SoftHmacKey().also { it.create() },
+        PinAttemptGuard(MemoryAttemptStorage(), SoftHmacKey(VaultError.KEY_MISSING), FakeClock()),
+        random,
+        100_000
+    ).setup("123456".toCharArray(), SoftDeviceCipher())
+
+    private val session: VaultSession by lazy { newSession() }
+
+    private class FakeGate : ClipVaultGate {
+        var started = false
+        var current: VaultSession? = null
+
+        override fun encryptionStarted(): Boolean = started
+
+        override fun session(): VaultSession? = current?.takeIf { it.isOpen }
+    }
+
+    private inner class Fixture(hook: StepHook = StepHook.NONE) {
+        val root: File = tmp.newFolder()
+        var now: Long = System.currentTimeMillis()
+        val storage = MemorySecureStorage()
+        val bodies = ClipBodyFiles(root)
+        val enc = EncryptedBodyFiles(root)
+        val authority = ClipAccessAuthority { now }
+        val hasher = ClipHasher(ByteArray(32) { 3 })
+        val legacy = ClipRepository(storage, bodies, { hasher.hash(it) }, { now }, authority, enc)
+        val secure = SecureClipRepository(storage, storage, bodies, enc, authority, { hasher.hash(it) }, { now }, random, hook)
+        val gate = FakeGate()
+        val router = ClipOperationRouter(storage, legacy, secure, bodies, gate)
+
+        fun start(withSession: Boolean = true) {
+            gate.started = true
+            gate.current = if (withSession) session else null
+        }
+
+        fun legacyClip(text: String): Long = saved(router.saveFromEditor(text))
+
+        fun encFiles(): List<File> = File(root, "enc").listFiles()?.toList() ?: emptyList()
+
+        fun tmpFiles(): List<File> = File(root, "enc_tmp").listFiles()?.toList() ?: emptyList()
+
+        fun legacyBodyNames(): List<String> = bodies.listFiles()!!.filter { !it.temp }.map { it.name }
+    }
+
+    private fun saved(r: SaveResult): Long {
+        assertTrue("expected Saved but was $r", r is SaveResult.Saved)
+
+        return (r as SaveResult.Saved).id
+    }
+
+    private fun denied(block: () -> Unit): ClipAccessDeniedException.Reason {
+        try {
+            block()
+        } catch (e: ClipAccessDeniedException) {
+            return e.reason
+        }
+
+        fail("expected ClipAccessDeniedException")
+        throw IllegalStateException()
+    }
+
+    private fun ioHook(point: String) = StepHook { p ->
+        if (p == point) {
+            throw IOException("injected failure at $p")
+        }
+    }
+
+    private fun crashHook(point: String) = StepHook { p ->
+        if (p == point) {
+            throw SimulatedCrash(p)
+        }
+    }
+
+    // ---------------- قبل تهيئة الخزنة: السلوك السابق ----------------
+
+    @Test
+    fun beforeTheVaultEverythingBehavesAsTheLegacyRepository() {
+        val f = Fixture()
+        val id = f.legacyClip("alpha")
+        val meta = f.storage.get(id)!!
+
+        assertEquals(StorageState.LEGACY_PLAINTEXT, meta.storageState)
+        assertEquals("alpha", f.router.readText(id))
+        assertTrue(f.encFiles().isEmpty())
+        assertEquals(1, f.legacyBodyNames().size)
+
+        assertEquals(UpdateResult.Updated(id), f.router.updateText(id, "beta"))
+        assertEquals("beta", f.router.readText(id))
+        assertEquals(ClipAction.EDIT, f.storage.get(id)!!.lastAction)
+        assertEquals(f.legacy.snapshot().items, f.router.snapshot().items)
+        assertEquals(f.legacy.snapshot().usedBytes, f.router.snapshot().usedBytes)
+
+        assertTrue(f.router.setPinned(id, true))
+        assertTrue(f.router.recordAction(id, ClipAction.COPY))
+        assertTrue(f.encFiles().isEmpty())
+    }
+
+    @Test
+    fun beforeTheVaultCaptureSavesThroughTheLegacyPathAndRecordsCopy() {
+        val f = Fixture()
+        val id = saved(f.router.saveCaptured("captured"))
+
+        assertEquals(ClipAction.COPY, f.storage.get(id)!!.lastAction)
+        assertEquals(StorageState.LEGACY_PLAINTEXT, f.storage.get(id)!!.storageState)
+        assertTrue(f.encFiles().isEmpty())
+    }
+
+    @Test
+    fun beforeTheVaultDeletesUseTheLegacyPathAndRemoveTheBodies() {
+        val f = Fixture()
+        val a = f.legacyClip("one")
+        val b = f.legacyClip("two")
+
+        f.router.delete(a)
+
+        assertNull(f.storage.get(a))
+        assertEquals(1, f.legacyBodyNames().size)
+        assertEquals(listOf(b), f.router.deleteUnpinnedIds())
+        assertTrue(f.legacyBodyNames().isEmpty())
+    }
+
+    // ---------------- بعد تهيئة الخزنة: الكتابة الجديدة مشفرة فقط ----------------
+
+    @Test
+    fun afterTheVaultStartsNewClipsAreActiveEncryptedAndNoPlaintextFileIsCreated() {
+        val f = Fixture()
+
+        f.start()
+
+        val id = saved(f.router.saveFromEditor("secret-marker-one"))
+        val meta = f.storage.get(id)!!
+
+        assertEquals(StorageState.ACTIVE, meta.storageState)
+        assertEquals(ClipAction.EDIT, meta.lastAction)
+        assertTrue("no UTF-8 body may appear in the legacy folder", f.legacyBodyNames().isEmpty())
+        assertEquals(1, f.encFiles().size)
+        assertTrue(f.tmpFiles().isEmpty())
+        assertFalse(anyFileContains(f.root, "secret-marker-one"))
+        assertEquals("secret-marker-one", f.router.readText(id))
+
+        val captured = saved(f.router.saveCaptured("secret-marker-two"))
+
+        assertEquals(StorageState.ACTIVE, f.storage.get(captured)!!.storageState)
+        assertEquals(ClipAction.COPY, f.storage.get(captured)!!.lastAction)
+        assertFalse(anyFileContains(f.root, "secret-marker-two"))
+    }
+
+    @Test
+    fun afterTheVaultStartsWithoutASessionWritesAreDeniedAndNothingIsWritten() {
+        val f = Fixture()
+
+        f.start(withSession = false)
+
+        assertEquals(SaveResult.Denied(ClipAccessDeniedException.Reason.NO_SESSION), f.router.saveFromEditor("never stored"))
+        assertEquals(SaveResult.Denied(ClipAccessDeniedException.Reason.NO_SESSION), f.router.saveCaptured("never stored"))
+        assertTrue(f.storage.allIncludingHidden().isEmpty())
+        assertTrue(f.legacyBodyNames().isEmpty())
+        assertTrue(f.encFiles().isEmpty())
+        assertFalse(anyFileContains(f.root, "never stored"))
+    }
+
+    @Test
+    fun theVaultStaysStartedEvenIfTheSessionIsClosedLaterAndWritesStillNeverFallBackToPlaintext() {
+        val f = Fixture()
+
+        f.start()
+
+        val id = saved(f.router.saveFromEditor("kept"))
+
+        session.close()
+
+        assertEquals(SaveResult.Denied(ClipAccessDeniedException.Reason.NO_SESSION), f.router.saveFromEditor("after lock"))
+        assertFalse(anyFileContains(f.root, "after lock"))
+        assertEquals(1, f.storage.all().size)
+        assertEquals(StorageState.ACTIVE, f.storage.get(id)!!.storageState)
+    }
+
+    // ---------------- القراءة والفتح ----------------
+
+    @Test
+    fun activeReadsAndOpenGoThroughTheSessionAndAreDeniedWithoutOne() {
+        val f = Fixture()
+
+        f.start()
+
+        val id = saved(f.router.saveFromEditor("line one\nline two"))
+
+        assertEquals("line one\nline two", f.router.readText(id))
+
+        f.router.openBody(id)!!.use { source ->
+            assertEquals("line one\nline two".toByteArray().size.toLong(), source.length)
+        }
+
+        assertEquals("line one\nline two", f.router.meta(id)!!.let { f.router.readText(it.id) })
+
+        f.gate.current = null
+
+        assertEquals(ClipAccessDeniedException.Reason.NO_SESSION, denied { f.router.readText(id) })
+        assertEquals(ClipAccessDeniedException.Reason.NO_SESSION, denied { f.router.openBody(id) })
+        assertEquals(ClipAccessDeniedException.Reason.NO_SESSION, denied { f.router.meta(id) })
+    }
+
+    @Test
+    fun aSessionClosedMidReadStopsTheStream() {
+        val f = Fixture()
+
+        f.start()
+
+        val id = saved(f.router.saveFromEditor("x".repeat(40_000)))
+        val source = f.router.openBody(id)!!
+
+        session.close()
+
+        try {
+            val buffer = ByteArray(16)
+
+            source.read(0L, buffer, 0, buffer.size)
+            fail("a closed session must not keep serving content")
+        } catch (e: Exception) {
+            // المتوقع: رفض مغلق.
+        } finally {
+            source.close()
+        }
+    }
+
+    @Test
+    fun theLegacyRepositoryCannotReadOrEditAnActiveBody() {
+        val f = Fixture()
+
+        f.start()
+
+        val id = saved(f.router.saveFromEditor("only via secure"))
+
+        assertNull(f.legacy.readText(id))
+        assertNull(f.legacy.openBody(id))
+        assertEquals(UpdateResult.Failed, f.legacy.updateText(id, "tamper"))
+        assertEquals("only via secure", f.router.readText(id))
+        assertEquals(1, f.encFiles().size)
+    }
+
+    @Test
+    fun activeRowsNeverExposeAPreviewFromTheLegacyColumns() {
+        val f = Fixture()
+
+        f.start()
+
+        val id = saved(f.router.saveFromEditor("preview must stay encrypted"))
+        val row = f.storage.get(id)!!
+
+        assertEquals("", row.preview)
+        assertEquals(0, row.charCount)
+        assertEquals(0L, row.byteCount)
+        assertTrue(f.legacy.snapshot().items.all { it.preview.isEmpty() })
+
+        f.gate.current = null
+
+        assertTrue(f.router.snapshot().items.isEmpty())
+    }
+
+    // ---------------- العرض ----------------
+
+    @Test
+    fun snapshotMixesLegacyAndActiveAndHidesActiveWithoutASession() {
+        val f = Fixture()
+        val old = f.legacyClip("old legacy")
+
+        f.start()
+
+        val fresh = saved(f.router.saveFromEditor("new\nactive\nclip"))
+        val withSession = f.router.snapshot()
+
+        assertEquals(setOf(old, fresh), withSession.items.map { it.id }.toSet())
+        assertTrue(withSession.items.first { it.id == fresh }.preview.startsWith("new"))
+        assertEquals(3, withSession.items.first { it.id == fresh }.lineCount)
+        assertEquals(fresh, withSession.recentId)
+
+        f.gate.current = null
+
+        val locked = f.router.snapshot()
+
+        assertEquals(listOf(old), locked.items.map { it.id })
+        assertEquals("old legacy", locked.items.single().preview)
+        assertEquals(withSession.usedBytes, locked.usedBytes)
+        assertTrue(locked.usedBytes >= "old legacy".length + "new\nactive\nclip".length)
+    }
+
+    // ---------------- التعديل ----------------
+
+    @Test
+    fun editingAnActiveClipKeepsIdentityPinOrderAndTimestamps() {
+        val f = Fixture()
+
+        f.start()
+
+        val id = saved(f.router.saveFromEditor("before"))
+
+        assertTrue(f.router.setPinned(id, true))
+
+        val before = f.storage.get(id)!!
+        val oldFile = before.bodyFile
+
+        f.now += 5_000
+
+        assertEquals(UpdateResult.Updated(id), f.router.updateText(id, "after the edit"))
+
+        val after = f.storage.get(id)!!
+
+        assertEquals(before.id, after.id)
+        assertEquals(before.createdAt, after.createdAt)
+        assertEquals(before.updatedAt, after.updatedAt)
+        assertTrue(after.pinned)
+        assertEquals(before.pinPos, after.pinPos)
+        assertEquals(StorageState.ACTIVE, after.storageState)
+        assertEquals(ClipAction.EDIT, after.lastAction)
+        assertNotEquals(oldFile, after.bodyFile)
+        assertNotEquals(before.fileIdHex, after.fileIdHex)
+        assertFalse(f.enc.exists(oldFile))
+        assertEquals(1, f.encFiles().size)
+        assertEquals("after the edit", f.router.readText(id))
+        assertEquals("after the edit", f.router.snapshot().items.single().preview)
+        assertFalse(anyFileContains(f.root, "after the edit"))
+    }
+
+    @Test
+    fun aFailureBeforeTheSwapKeepsTheOldBodyAndCleansTheNewFile() {
+        val f = Fixture(ioHook(SecurePoints.UPD_AFTER_VERIFY))
+
+        f.start()
+
+        val id = saved(f.router.saveFromEditor("original"))
+        val before = f.storage.get(id)!!
+
+        assertEquals(UpdateResult.Failed, f.router.updateText(id, "replacement"))
+
+        assertEquals("original", f.router.readText(id))
+        assertEquals(before.bodyFile, f.storage.get(id)!!.bodyFile)
+        assertEquals(1, f.encFiles().size)
+        assertTrue(f.tmpFiles().isEmpty())
+    }
+
+    @Test
+    fun aCrashAfterTheNewFileIsCommittedLeavesTheOldBodyAuthoritativeAndReconcileCleansTheOrphan() {
+        val f = Fixture(crashHook(SecurePoints.UPD_AFTER_COMMIT))
+
+        f.start()
+
+        val id = saved(f.router.saveFromEditor("original"))
+
+        try {
+            f.router.updateText(id, "replacement")
+            fail("expected a simulated crash")
+        } catch (e: SimulatedCrash) {
+            // المتوقع.
+        }
+
+        assertEquals("original", f.router.readText(id))
+        assertEquals(2, f.encFiles().size)
+
+        f.now += 120_000
+        f.router.reconcile()
+
+        assertEquals(1, f.encFiles().size)
+        assertEquals("original", f.router.readText(id))
+    }
+
+    @Test
+    fun editingTheSameTextWritesNothingAndRecordsNoAction() {
+        val f = Fixture()
+
+        f.start()
+
+        val id = saved(f.router.saveFromEditor("stable"))
+        val before = f.storage.get(id)!!
+        val files = f.encFiles().map { it.name }
+
+        assertEquals(UpdateResult.Updated(id), f.router.updateText(id, "stable"))
+
+        val after = f.storage.get(id)!!
+
+        assertEquals(before.bodyFile, after.bodyFile)
+        assertEquals(before.lastActionAt, after.lastActionAt)
+        assertEquals(files, f.encFiles().map { it.name })
+    }
+
+    @Test
+    fun editingAnActiveClipIntoAnExistingTextMergesAndRaisesTheExistingClip() {
+        val f = Fixture()
+
+        f.start()
+
+        val a = saved(f.router.saveFromEditor("shared text"))
+        val b = saved(f.router.saveFromEditor("other text"))
+
+        assertEquals(UpdateResult.MergedInto(a), f.router.updateText(b, "shared text"))
+
+        assertNull(f.storage.get(b))
+        assertEquals(1, f.encFiles().size)
+        assertEquals("shared text", f.router.readText(a))
+        assertEquals(ClipAction.EDIT, f.storage.get(a)!!.lastAction)
+    }
+
+    @Test
+    fun editingALegacyClipAfterTheVaultStartsMigratesOnlyThatClip() {
+        val f = Fixture()
+        val one = f.legacyClip("one")
+        val two = f.legacyClip("two")
+        val twoBody = f.storage.get(two)!!.bodyFile
+
+        f.start()
+
+        assertEquals(UpdateResult.Updated(one), f.router.updateText(one, "one edited"))
+
+        assertEquals(StorageState.ACTIVE, f.storage.get(one)!!.storageState)
+        assertEquals(StorageState.LEGACY_PLAINTEXT, f.storage.get(two)!!.storageState)
+        assertEquals(listOf(twoBody), f.legacyBodyNames())
+        assertEquals("one edited", f.router.readText(one))
+        assertEquals("two", f.router.readText(two))
+        assertEquals(1, f.encFiles().size)
+        assertFalse(anyFileContains(f.root, "one edited"))
+    }
+
+    @Test
+    fun aDeniedMigrationLeavesTheLegacyClipUntouched() {
+        val f = Fixture()
+        val one = f.legacyClip("one")
+        val body = f.storage.get(one)!!.bodyFile
+
+        f.start(withSession = false)
+
+        assertEquals(UpdateResult.Denied(ClipAccessDeniedException.Reason.NO_SESSION), f.router.updateText(one, "changed"))
+
+        assertEquals(StorageState.LEGACY_PLAINTEXT, f.storage.get(one)!!.storageState)
+        assertEquals(body, f.storage.get(one)!!.bodyFile)
+        assertEquals("one", f.router.readText(one))
+        assertTrue(f.encFiles().isEmpty())
+        assertTrue(f.storage.allIncludingHidden().all { it.storageState == StorageState.LEGACY_PLAINTEXT })
+    }
+
+    @Test
+    fun aFailedMigrationKeepsTheLegacySourceAndAllowsAFreshAttempt() {
+        val f = Fixture(ioHook(SecurePoints.MIG_AFTER_COMMIT))
+        val one = f.legacyClip("one")
+
+        f.start()
+
+        assertEquals(UpdateResult.Failed, f.router.updateText(one, "changed"))
+
+        assertEquals(StorageState.LEGACY_PLAINTEXT, f.storage.get(one)!!.storageState)
+        assertEquals("one", f.router.readText(one))
+        assertTrue(f.encFiles().isEmpty())
+        assertTrue(f.tmpFiles().isEmpty())
+    }
+
+    @Test
+    fun editingALegacyClipWithIdenticalTextNeverMigrates() {
+        val f = Fixture()
+        val one = f.legacyClip("one")
+        val action = f.storage.get(one)!!.lastActionAt
+
+        f.start()
+
+        assertEquals(UpdateResult.Updated(one), f.router.updateText(one, "one"))
+
+        assertEquals(StorageState.LEGACY_PLAINTEXT, f.storage.get(one)!!.storageState)
+        assertEquals(action, f.storage.get(one)!!.lastActionAt)
+        assertTrue(f.encFiles().isEmpty())
+    }
+
+    @Test
+    fun oversizedEditsAreRejectedWithoutMigratingOrWritingAnything() {
+        val f = Fixture()
+        val legacyId = f.legacyClip("small")
+        val tooManyLines = "x\n".repeat(ClipLimits.MAX_LINES + 1)
+
+        f.start()
+
+        val active = saved(f.router.saveFromEditor("active small"))
+
+        assertEquals(UpdateResult.Rejected(ClipLimits.Violation.TOO_MANY_LINES), f.router.updateText(legacyId, tooManyLines))
+        assertEquals(UpdateResult.Rejected(ClipLimits.Violation.TOO_MANY_LINES), f.router.updateText(active, tooManyLines))
+
+        assertEquals(StorageState.LEGACY_PLAINTEXT, f.storage.get(legacyId)!!.storageState)
+        assertEquals("small", f.router.readText(legacyId))
+        assertEquals("active small", f.router.readText(active))
+        assertEquals(1, f.encFiles().size)
+    }
+
+    // ---------------- التكرار والحدود ----------------
+
+    @Test
+    fun duplicateDetectionVerifiesTheActualTextAcrossLegacyAndActive() {
+        val f = Fixture()
+        val legacyId = f.legacyClip("same")
+
+        f.start()
+
+        assertEquals(SaveResult.Duplicate(legacyId), f.router.saveFromEditor("same"))
+        assertEquals(1, f.storage.all().size)
+        assertTrue(f.encFiles().isEmpty())
+
+        val active = saved(f.router.saveFromEditor("fresh"))
+
+        assertEquals(SaveResult.Duplicate(active), f.router.saveCaptured("fresh"))
+        assertEquals(2, f.storage.all().size)
+    }
+
+    @Test
+    fun aMatchingLegacyHashWithDifferentTextIsNotADuplicate() {
+        val f = Fixture()
+
+        val temp = f.bodies.writeTemp("completely different body")
+        val name = f.bodies.newFinalName()
+
+        f.bodies.commitTemp(temp, name)
+        f.storage.insert(NewRow(f.now, f.now, 1, 24, 24L, f.hasher.hash("target"), "completely different body", name, ""))
+
+        f.start()
+
+        val id = saved(f.router.saveFromEditor("target"))
+
+        assertEquals(StorageState.ACTIVE, f.storage.get(id)!!.storageState)
+        assertEquals(2, f.storage.all().size)
+    }
+
+    @Test
+    fun theClipCountLimitIsUnchangedAndNothingIsDeletedAutomatically() {
+        val f = Fixture()
+
+        for (i in 1..ClipLimits.MAX_CLIPS) {
+            f.storage.insert(NewRow(f.now, f.now, 1, 1, 1L, "h$i", "p$i", "file$i.txt", ""))
+        }
+
+        f.start()
+
+        assertEquals(SaveResult.Rejected(ClipLimits.Violation.TOO_MANY_CLIPS), f.router.saveFromEditor("one too many"))
+        assertEquals(ClipLimits.MAX_CLIPS, f.storage.count())
+        assertTrue(f.encFiles().isEmpty())
+    }
+
+    // ---------------- التنظيم والحذف على مزيج LEGACY/ACTIVE ----------------
+
+    @Test
+    fun pinUnpinAndRecordActionWorkOnMixedClipsWithoutMixingPinAndRecency() {
+        val f = Fixture()
+        val legacyId = f.legacyClip("legacy clip")
+
+        f.start()
+
+        val active = saved(f.router.saveFromEditor("active clip"))
+
+        assertTrue(f.router.setPinned(legacyId, true))
+        assertTrue(f.router.setPinned(active, true))
+        assertEquals(2, f.router.snapshot().pinnedCount)
+        assertTrue(f.storage.get(legacyId)!!.pinned && f.storage.get(active)!!.pinned)
+
+        assertTrue(f.router.recordAction(legacyId, ClipAction.COPY))
+        assertEquals(legacyId, f.router.snapshot().recentId)
+        assertEquals(ClipAction.COPY, f.storage.get(legacyId)!!.lastAction)
+
+        assertTrue(f.router.setPinned(active, false))
+        assertFalse(f.storage.get(active)!!.pinned)
+        assertEquals(1, f.router.snapshot().pinnedCount)
+        assertFalse(f.router.recordAction(9_999L, ClipAction.COPY))
+        assertFalse(f.router.setPinned(9_999L, true))
+    }
+
+    @Test
+    fun mixedDeletesKeepPinnedClipsAndRemoveOnlyTheirOwnFiles() {
+        val f = Fixture()
+        val legacyPlain = f.legacyClip("legacy plain")
+        val legacyPinned = f.legacyClip("legacy pinned")
+
+        f.start()
+
+        val activePlain = saved(f.router.saveFromEditor("active plain"))
+        val activePinned = saved(f.router.saveFromEditor("active pinned"))
+
+        assertTrue(f.router.setPinned(legacyPinned, true))
+        assertTrue(f.router.setPinned(activePinned, true))
+
+        assertEquals(setOf(legacyPlain, activePlain), f.router.deleteUnpinnedIds().toSet())
+        assertEquals(setOf(legacyPinned, activePinned), f.storage.all().map { it.id }.toSet())
+        assertEquals(1, f.legacyBodyNames().size)
+        assertEquals(1, f.encFiles().size)
+
+        assertEquals(listOf(activePinned), f.router.deleteManyIds(listOf(activePinned)))
+        assertTrue(f.encFiles().isEmpty())
+
+        f.router.clearAll()
+
+        assertTrue(f.storage.all().isEmpty())
+        assertTrue(f.legacyBodyNames().isEmpty())
+        assertTrue(f.encFiles().isEmpty())
+    }
+
+    // ---------------- PENDING والمصالحة ----------------
+
+    @Test
+    fun pendingRowsAreHiddenAndUntouchedByOrdinaryOperations() {
+        val f = Fixture()
+        val id = f.legacyClip("migrating")
+        val row = f.storage.get(id)!!
+
+        f.start()
+
+        assertTrue(f.storage.beginMigration(id, ByteArray(16) { 5 }, row.bodyFile, "dest.enc"))
+        assertEquals(StorageState.PENDING, f.storage.get(id)!!.storageState)
+
+        assertTrue(f.router.snapshot().items.isEmpty())
+        assertNull(f.router.readText(id))
+        assertNull(f.router.openBody(id))
+        assertNull(f.router.meta(id))
+        assertEquals(UpdateResult.Failed, f.router.updateText(id, "x"))
+        assertFalse(f.router.setPinned(id, true))
+        assertFalse(f.router.recordAction(id, ClipAction.COPY))
+
+        f.router.delete(id)
+
+        assertTrue(f.router.deleteManyIds(listOf(id)).isEmpty())
+        assertTrue(f.router.deleteUnpinnedIds().isEmpty())
+
+        f.router.clearAll()
+
+        assertNotNull(f.storage.getIncludingHidden(id))
+        assertEquals(StorageState.PENDING, f.storage.getIncludingHidden(id)!!.storageState)
+        assertEquals(listOf(row.bodyFile), f.legacyBodyNames())
+    }
+
+    @Test
+    fun reconcileDefersWithoutASessionAndCompletesAnInterruptedCreateWithOne() {
+        val f = Fixture(crashHook(SecurePoints.AFTER_TEMP_WRITE))
+
+        f.start()
+
+        try {
+            f.router.saveFromEditor("interrupted create")
+            fail("expected a simulated crash")
+        } catch (e: SimulatedCrash) {
+            // المتوقع.
+        }
+
+        val id = f.storage.allIncludingHidden().single().id
+
+        assertEquals(StorageState.PENDING, f.storage.getIncludingHidden(id)!!.storageState)
+        assertTrue(f.router.snapshot().items.isEmpty())
+
+        f.now += 120_000
+        f.gate.current = null
+        f.router.reconcile()
+
+        assertEquals(StorageState.PENDING, f.storage.getIncludingHidden(id)!!.storageState)
+
+        f.gate.current = session
+        f.router.reconcile()
+
+        assertEquals(StorageState.ACTIVE, f.storage.get(id)!!.storageState)
+        assertEquals("interrupted create", f.router.readText(id))
+    }
+}

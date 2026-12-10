@@ -275,6 +275,26 @@ class MemorySecureStorage : ClipStorage, SecureRowStorage {
 
         return true
     }
+
+    override fun replaceActiveContent(
+        id: Long,
+        expectedBodyFile: String,
+        newBodyFile: String,
+        newFileId: ByteArray,
+        metaBlob: ByteArray
+    ): Boolean {
+        val row = rows[id] ?: return false
+
+        if (row.meta.storageState != StorageState.ACTIVE || row.meta.bodyFile != expectedBodyFile) {
+            return false
+        }
+
+        row.meta = row.meta.copy(bodyFile = newBodyFile, fileIdHex = hex(newFileId))
+        row.fileId = newFileId.copyOf()
+        row.metaBlob = metaBlob.copyOf()
+
+        return true
+    }
 }
 
 /** انقطاع محاكى (Error لا Exception كي لا تلتقطه خطوات التنظيف العادية). */

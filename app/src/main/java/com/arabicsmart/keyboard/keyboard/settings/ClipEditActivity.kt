@@ -609,6 +609,7 @@ class ClipEditActivity : Activity(), EditRequestTarget {
 
             is UpdateResult.NotFound -> failSave(ClipEditMessages.NOT_FOUND_ON_SAVE)
             is UpdateResult.Rejected -> failSave(ClipMessages.rejected(result.violation))
+            is UpdateResult.Denied -> failSave(ClipMessages.accessDenied(result.reason))
             is UpdateResult.Failed -> failSave(ClipEditMessages.SAVE_FAILED)
             null -> failSave(ClipEditMessages.SAVE_FAILED)
         }
@@ -629,6 +630,7 @@ class ClipEditActivity : Activity(), EditRequestTarget {
     private fun failMessage(result: UpdateResult?): String = when (result) {
         is UpdateResult.NotFound -> ClipEditMessages.NOT_FOUND_ON_SAVE
         is UpdateResult.Rejected -> ClipMessages.rejected(result.violation)
+        is UpdateResult.Denied -> ClipMessages.accessDenied(result.reason)
         else -> ClipEditMessages.SAVE_FAILED
     }
 

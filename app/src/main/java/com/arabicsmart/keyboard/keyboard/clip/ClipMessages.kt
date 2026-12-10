@@ -38,6 +38,19 @@ object ClipMessages {
     fun extraLine(extraBytes: Long): String =
         "مساحة إضافية خارج الحصة (مسودات ومؤقتة): " + mib(extraBytes)
 
+    /** الخزنة مهيأة ولا جلسة مفتوحة: لا كتابة ولا قراءة تحتاج المفاتيح، ولا بديل نصي. */
+    const val VAULT_LOCKED = "الخزنة مقفلة: افتحها من «حماية الحافظة» في الإعدادات ثم أعد المحاولة."
+
+    const val CLIP_LOCKED = "المقطع مقفل ويحتاج تصريح وصول."
+
+    const val ACCESS_DENIED = "تعذر الوصول إلى المقطع."
+
+    fun accessDenied(reason: ClipAccessDeniedException.Reason): String = when (reason) {
+        ClipAccessDeniedException.Reason.NO_SESSION -> VAULT_LOCKED
+        ClipAccessDeniedException.Reason.NO_GRANT, ClipAccessDeniedException.Reason.GRANT_EXPIRED -> CLIP_LOCKED
+        ClipAccessDeniedException.Reason.NOT_ENCRYPTED -> ACCESS_DENIED
+    }
+
     fun rejected(violation: ClipLimits.Violation): String = when (violation) {
         ClipLimits.Violation.TOO_MANY_CLIPS ->
             "الحافظة ممتلئة (300 من 300). لا تُحفظ مقاطع جديدة حتى تحذف بعضها."
@@ -65,6 +78,8 @@ object ClipMessages {
         when (result) {
             is SaveResult.Rejected ->
                 if (shown.add(result.violation)) rejected(result.violation) else null
+
+            is SaveResult.Denied -> accessDenied(result.reason)
 
             is SaveResult.Failed, null -> SAVE_FAILED
 
