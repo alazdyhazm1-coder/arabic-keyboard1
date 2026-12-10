@@ -182,7 +182,7 @@ class ClipPanelStructureTest {
         assertTrue(service.contains("clipPaster.stop()"))
         assertTrue(service.contains("inputToken++"))
 
-        val editor = File("src/main/java/com/arabicsmart/keyboard/settings/ClipEditActivity.kt")
+        val editor = File(root + "settings/ClipEditActivity.kt")
             .readText(Charsets.UTF_8)
         assertTrue(editor.contains("manager.addVaultLockListener(vaultLockListener)"))
         assertTrue(editor.contains("drafts.delete(clipId)"))
