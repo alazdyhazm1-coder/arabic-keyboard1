@@ -100,6 +100,84 @@ jobs:
       - name: Build debug APK
         run: gradle --no-daemon :app:testDebugUnitTest :app:assembleDebug
 
+      - name: Summarize JVM test results
+        if: always()
+        shell: bash
+        run: |
+          mkdir -p build/diagnostics
+          python3 - <<'PYTHON'
+          import glob
+          import os
+          import xml.etree.ElementTree as ET
+
+          patterns = [
+              "app/build/test-results/testDebugUnitTest/TEST-*.xml",
+              "app/build/test-results/testDebugUnitTest/*.xml",
+          ]
+          files = sorted(set(path for pattern in patterns for path in glob.glob(pattern)))
+          totals = {"tests": 0, "failures": 0, "errors": 0, "skipped": 0}
+          failed_cases = []
+          parse_errors = []
+
+          for path in files:
+              try:
+                  root = ET.parse(path).getroot()
+              except (ET.ParseError, OSError) as exc:
+                  parse_errors.append(f"{path}: {exc}")
+                  continue
+
+              suites = [root] if root.tag == "testsuite" else list(root.iter("testsuite"))
+              for suite in suites:
+                  for key in totals:
+                      totals[key] += int(suite.get(key, 0))
+                  for case in suite.iter("testcase"):
+                      for child in list(case):
+                          if child.tag in ("failure", "error"):
+                              message = child.get("message", "").strip()
+                              detail = (child.text or "").strip()
+                              failed_cases.append(
+                                  f"- {case.get('classname', '<unknown>')}.{case.get('name', '<unknown>')} "
+                                  f"[{child.tag}]: {message}\n  {detail[:3000]}"
+                              )
+
+          passed = totals["tests"] - totals["failures"] - totals["errors"] - totals["skipped"]
+          lines = [
+              "JVM unit-test report",
+              f"XML result files: {len(files)}",
+              f"Tests: {totals['tests']}",
+              f"Passed: {passed}",
+              f"Failures: {totals['failures']}",
+              f"Errors: {totals['errors']}",
+              f"Skipped: {totals['skipped']}",
+          ]
+          if failed_cases:
+              lines += ["", "Failed test cases:", *failed_cases]
+          if parse_errors:
+              lines += ["", "XML parse errors:", *parse_errors]
+          if not files:
+              lines += ["", "No JVM XML result files were found. The test task may not have started or may have failed before producing reports."]
+
+          report = "\n".join(lines) + "\n"
+          with open("build/diagnostics/jvm-test-summary.txt", "w", encoding="utf-8") as out:
+              out.write(report)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as out:
+              out.write("### JVM unit-test results\n\n")
+              out.write("\n".join(f"- {line}" for line in lines[:7]) + "\n")
+          print(report)
+          PYTHON
+
+      - name: Upload JVM test reports
+        if: always()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: jvm-test-reports-${{ github.run_number }}
+          path: |
+            app/build/test-results/testDebugUnitTest/
+            app/build/reports/tests/testDebugUnitTest/
+            build/diagnostics/jvm-test-summary.txt
+          if-no-files-found: warn
+          retention-days: 14
+
       - name: Verify APK exists
         run: |
           DIR="app/build/outputs/apk/debug"
