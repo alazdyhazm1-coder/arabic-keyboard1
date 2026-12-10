@@ -407,7 +407,7 @@ class SecureClipRepositoryTest {
 
         assertEquals(ClipAccessDeniedException.Reason.NO_GRANT, denied { repo.delete(locked) })
 
-        val report: DeleteReport = repo.deleteUnpinned()
+        val report: DeleteReport = repo.deleteUnpinned(session)
 
         assertEquals(listOf(normal), report.deleted)
         assertEquals(1, report.skippedLocked)

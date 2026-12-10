@@ -344,12 +344,21 @@ class ClipEditConfigTest {
 
         val row = p.substring(start, end)
 
-        // لا معالج لمس/نقر على الصف نفسه (الحاوية)، فلا لصق من فراغات حول الأزرار.
-        assertFalse(row.contains("card.setOnClickListener"))
-        assertFalse(row.contains("card.isClickable"))
-        assertFalse(row.contains("card.setOnLongClickListener"))
+        // الصف لا يملك معالجًا في الوضع العادي؛ أما وضع الإدارة فيجعل البطاقة كلها
+        // قابلة للتحديد عمدًا، بما فيها مربع الاختيار.
+        val manageStart = row.indexOf("if (manageMode) {")
+        val normalStart = row.indexOf("} else {", manageStart)
+        val normalEnd = row.indexOf("val column = LinearLayout(context)", normalStart)
+        assertTrue(manageStart >= 0 && normalStart > manageStart && normalEnd > normalStart)
 
-        // النص وحده يلصق ويفتح البطاقة.
+        val manageBranch = row.substring(manageStart, normalStart)
+        val normalBranch = row.substring(normalStart, normalEnd)
+        assertTrue(manageBranch.contains("card.setOnClickListener { toggleSelection(meta.id) }"))
+        assertFalse(normalBranch.contains("card.setOnClickListener"))
+        assertFalse(normalBranch.contains("card.isClickable"))
+        assertFalse(normalBranch.contains("card.setOnLongClickListener"))
+
+        // النص وحده يلصق ويفتح البطاقة في الوضع العادي.
         assertTrue(row.contains("column.setOnClickListener"))
         assertTrue(row.contains("column.setOnLongClickListener"))
 
