@@ -154,6 +154,27 @@ class ClipEditSessionTest {
     }
 
     @Test
+    fun lockingTheVaultClearsRetainedEditorTextAndDraftSnapshots() {
+        val session = ClipEditSession(5L)
+        val runner = ManualRunner()
+        session.encryptedClip = true
+        session.snapshot = EditSnapshot(5L, "original secret", "edited secret", 0, 13, true)
+        session.olderDraft = EditSnapshot(5L, "original secret", "older secret", 0, 12, true)
+
+        session.attach { }
+        assertTrue(session.save("pending secret", runner))
+        assertEquals("pending secret", session.saveText)
+
+        session.clearSensitiveState()
+
+        assertNull(session.snapshot)
+        assertNull(session.olderDraft)
+        assertEquals("", session.saveText)
+        assertFalse(session.encryptedClip)
+        assertEquals(com.arabicsmart.keyboard.clip.ClipEditLogic.NO_ID, session.saveTarget)
+    }
+
+    @Test
     fun theSessionNeverTouchesTheTextItWasGiven() {
         val session = ClipEditSession(5L)
         val runner = ManualRunner()

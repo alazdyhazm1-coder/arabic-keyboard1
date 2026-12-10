@@ -18,11 +18,16 @@ class ClipVaultLifecycleBindingTest {
         var lockListener: (() -> Unit)? = null
         var stateListener: (() -> Unit)? = null
         var refreshes = 0
+        var lockNotifications = 0
 
         ClipVaultLifecycleBinding(
             registerLock = { listener -> lockListener = listener },
             registerState = { listener -> stateListener = listener },
             authority = authority,
+            onVaultLocked = {
+                lockNotifications++
+                assertFalse(authority.hasGrant(41L))
+            },
             onStateChanged = {
                 refreshes++
                 if (refreshes == 1) assertFalse(authority.hasGrant(41L))
@@ -33,6 +38,7 @@ class ClipVaultLifecycleBindingTest {
         lockListener!!.invoke()
 
         assertFalse(authority.hasGrant(41L))
+        assertEquals(1, lockNotifications)
         assertEquals(1, refreshes)
         stateListener!!.invoke()
         assertEquals(2, refreshes)

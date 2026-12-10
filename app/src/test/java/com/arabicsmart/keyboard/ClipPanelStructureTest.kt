@@ -146,6 +146,52 @@ class ClipPanelStructureTest {
     }
 
     @Test
+    fun manageModeMakesTheWholeRowIncludingTheCheckboxSelectable() {
+        val row = section(panel, "private fun rowView(", "/** معاينة الصف")
+
+        assertTrue(row.contains("card.setOnClickListener { toggleSelection(meta.id) }"))
+        assertTrue(row.contains("check.isClickable = false"))
+        assertTrue(row.contains("column.isClickable = false"))
+        assertTrue(panel.contains("private fun toggleSelection(id: Long)"))
+        assertTrue(panel.contains("selected.retainAll(items.map { it.id }.toSet())"))
+    }
+
+    @Test
+    fun vaultLockInvalidatesClipboardOverlaysAndViewerContent() {
+        assertTrue(panel.contains("private val vaultLockListener"))
+        assertTrue(panel.contains("closeCard()"))
+        assertTrue(panel.contains("closeBar()"))
+        assertTrue(panel.contains("selected.clear()"))
+        assertTrue(panel.contains("items = emptyList()"))
+        assertTrue(panel.contains("reloadGate.next()"))
+        assertTrue(panel.contains("reloadGate.isCurrent(token)"))
+
+        val viewer = File(root + "clip/ClipViewerPanel.kt").readText(Charsets.UTF_8)
+        assertTrue(viewer.contains("manager.addVaultLockListener(vaultLockListener)"))
+        assertTrue(viewer.contains("callbacks.onBack()"))
+        assertTrue(viewer.contains("currentText = \"\""))
+
+        val share = File(root + "clip/ClipShareEngine.kt").readText(Charsets.UTF_8)
+        assertTrue(share.contains("manager.addVaultLockListener(vaultLockListener)"))
+        assertTrue(share.contains("gate.cancelAll()"))
+
+        val factory = File(root + "ClipRouterFactory.kt").readText(Charsets.UTF_8)
+        assertTrue(factory.contains("ShareFiles(File(app.cacheDir, ShareFiles.DIR_NAME)).deleteAll()"))
+
+        assertTrue(service.contains("clipManager.addVaultLockListener(vaultLockListener)"))
+        assertTrue(service.contains("clipPaster.stop()"))
+        assertTrue(service.contains("inputToken++"))
+
+        val editor = File("src/main/java/com/arabicsmart/keyboard/settings/ClipEditActivity.kt")
+            .readText(Charsets.UTF_8)
+        assertTrue(editor.contains("manager.addVaultLockListener(vaultLockListener)"))
+        assertTrue(editor.contains("drafts.delete(clipId)"))
+        assertTrue(editor.contains("session.clearSensitiveState()"))
+        assertTrue(editor.contains("if (encryptedClip)"))
+        assertTrue(editor.contains("session.encryptedClip = encryptedClip"))
+    }
+
+    @Test
     fun greenKeyboardClipboardEntryButtonIsUntouched() {
         val kb = File(root + "KeyboardView.kt").readText(Charsets.UTF_8)
 

@@ -65,13 +65,22 @@ class ClipOperationRouterInstrumentedTest {
         created.add(it)
     }
 
-    private fun session(root: File): VaultSession = VaultCore(
+    private fun vaultCore(root: File): VaultCore = VaultCore(
         FileVaultStore(File(root, "vault.bin")),
         KeystoreHmacKey(pepperAlias, VaultError.PEPPER_MISSING),
-        PinAttemptGuard(FileAttemptStorage(File(root, "attempts.bin")), KeystoreHmacKey(attemptsAlias, VaultError.KEY_MISSING)),
+        PinAttemptGuard(
+            FileAttemptStorage(File(root, "attempts.bin")),
+            KeystoreHmacKey(attemptsAlias, VaultError.KEY_MISSING)
+        ),
         random,
         100_000
-    ).setup("123456".toCharArray(), SoftDevice())
+    )
+
+    private fun session(root: File, device: SoftDevice = SoftDevice()): VaultSession =
+        vaultCore(root).setup("123456".toCharArray(), device)
+
+    private fun reopenSession(root: File): VaultSession =
+        vaultCore(root).unlockWithPin("123456".toCharArray())
 
     private class Gate(var started: Boolean, var current: VaultSession?) : ClipVaultGate {
         override fun encryptionStarted(): Boolean = started
@@ -158,6 +167,9 @@ class ClipOperationRouterInstrumentedTest {
         assertFalse(contains(dbBytes(env.dbFile), "sqlite before"))
         assertFalse(contains(dbBytes(env.dbFile), "sqlite after the edit"))
         assertFalse(anyFileContains(root, "sqlite after the edit"))
+
+        val reopened = Env(root, Gate(true, env.gate.current), random)
+        assertEquals("sqlite after the edit", reopened.router.readText(id))
     }
 
     @Test
@@ -264,10 +276,39 @@ class ClipOperationRouterInstrumentedTest {
         val savedSession = gate.current
         gate.current = null
 
+        // بعد القفل: لا معاينة ولا قراءة/مشاركة/تعديل/حذف/تثبيت للمقاطع ACTIVE غير المقفلة فرديًا.
         assertEquals(listOf(oldTwo), env.router.snapshot().items.map { it.id })
+        try {
+            env.router.readText(fresh)
+            fail("ACTIVE body must not be readable without a vault session")
+        } catch (e: ClipAccessDeniedException) {
+            assertEquals(ClipAccessDeniedException.Reason.NO_SESSION, e.reason)
+        }
+        try {
+            env.router.openBody(fresh)
+            fail("ACTIVE body source must not open without a vault session")
+        } catch (e: ClipAccessDeniedException) {
+            assertEquals(ClipAccessDeniedException.Reason.NO_SESSION, e.reason)
+        }
+        assertEquals(UpdateResult.Denied(ClipAccessDeniedException.Reason.NO_SESSION),
+            env.router.updateText(fresh, "edit while locked"))
+        assertFalse(env.router.setPinned(fresh, true))
+        assertFalse(env.router.recordAction(fresh, ClipAction.SHARE))
+        assertTrue(env.router.deleteManyIds(listOf(fresh, oldOne)).isEmpty())
+        try {
+            env.router.delete(fresh)
+            fail("ACTIVE clip deletion must be denied without a vault session")
+        } catch (e: ClipAccessDeniedException) {
+            assertEquals(ClipAccessDeniedException.Reason.NO_SESSION, e.reason)
+        }
+        assertTrue(env.storage.all().any { it.id == fresh })
+        assertTrue(env.storage.all().any { it.id == oldOne })
         assertNull(env.router.deleteManyIds(listOf(9_999L)).firstOrNull())
 
+        // إعادة الفتح تعيد الوصول إلى المحتوى المحفوظ كما كان.
         gate.current = savedSession
+        assertEquals("encrypted fresh", env.router.readText(fresh))
+        assertEquals("legacy one edited", env.router.readText(oldOne))
         env.router.setPinned(oldTwo, true)
 
         assertEquals(setOf(oldOne, fresh), env.router.deleteUnpinnedIds().toSet())
@@ -279,6 +320,49 @@ class ClipOperationRouterInstrumentedTest {
 
         assertTrue(env.storage.all().isEmpty())
         assertTrue(env.bodies.listFiles()!!.none { !it.temp })
+    }
+
+    @Test
+    fun capturedAndEditorClipsPersistAcrossDatabaseReopenAndEncryptedEditIsReadableAgain() {
+        val root = dir()
+        val device = SoftDevice()
+        val initialSession = session(root, device)
+        val gate = Gate(true, initialSession)
+        val first = Env(root, gate, random)
+
+        val capturedId = saved(first.router.saveCaptured("captured encrypted and durable"))
+        val editorId = saved(first.router.saveFromEditor("editor encrypted and durable"))
+
+        assertEquals(StorageState.ACTIVE, first.storage.get(capturedId)!!.storageState)
+        assertEquals(StorageState.ACTIVE, first.storage.get(editorId)!!.storageState)
+        assertFalse(anyFileContains(root, "captured encrypted and durable"))
+        assertFalse(anyFileContains(root, "editor encrypted and durable"))
+
+        // محاكاة فقد الجلسة وإعادة إنشاء اتصال التخزين: تبدأ الخزنة مقفلة ثم تُفتح من سجلها نفسه.
+        initialSession.close()
+        gate.current = null
+        val lockedAfterRestart = Env(root, gate, random)
+        try {
+            lockedAfterRestart.router.readText(capturedId)
+            fail("a restarted vault must begin locked")
+        } catch (e: ClipAccessDeniedException) {
+            assertEquals(ClipAccessDeniedException.Reason.NO_SESSION, e.reason)
+        }
+
+        gate.current = reopenSession(root)
+        val reopened = Env(root, gate, random)
+        assertEquals("captured encrypted and durable", reopened.router.readText(capturedId))
+        assertEquals("editor encrypted and durable", reopened.router.readText(editorId))
+
+        assertEquals(
+            UpdateResult.Updated(editorId),
+            reopened.router.updateText(editorId, "editor encrypted after reopen")
+        )
+
+        val reopenedAgain = Env(root, gate, random)
+        assertEquals("captured encrypted and durable", reopenedAgain.router.readText(capturedId))
+        assertEquals("editor encrypted after reopen", reopenedAgain.router.readText(editorId))
+        assertFalse(anyFileContains(root, "editor encrypted after reopen"))
     }
 
     @Test

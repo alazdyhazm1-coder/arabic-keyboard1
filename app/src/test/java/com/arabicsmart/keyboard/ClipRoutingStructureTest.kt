@@ -101,7 +101,8 @@ class ClipRoutingStructureTest {
 
         assertTrue(manager.contains("fun <T> run(work: (ClipOperations) -> T"))
         assertTrue(manager.contains("fun <T> runWithDenial("))
-        assertTrue(manager.contains("ClipRouterFactory.create(appContext, ::notifyChanged)"))
+        assertTrue(manager.contains("ClipRouterFactory.create(appContext, ::notifyChanged, ::notifyVaultLocked)"))
+        assertTrue(manager.contains("fun addVaultLockListener(listener: () -> Unit)"))
         assertEquals(1, Regex("Executors\\.newSingleThreadExecutor").findAll(manager).count())
         assertFalse(manager.contains("SqliteClipStorage"))
         assertFalse(manager.contains("VaultManager"))

@@ -19,6 +19,16 @@ class VaultSession internal constructor(
     @get:Synchronized
     val isOpen: Boolean get() = vmk != null
 
+    /** ينفّذ اعتمادًا حساسًا بينما إغلاق الجلسة ينتظر؛ إما أن يسبق الاعتماد القفل أو يُرفض بعده. */
+    @Synchronized
+    internal fun <T> withOpen(block: () -> T): T {
+        if (vmk == null) {
+            throw VaultException(VaultError.SESSION_CLOSED, "session closed")
+        }
+
+        return block()
+    }
+
     @Synchronized
     internal fun <T> withVmk(block: (ByteArray) -> T): T {
         val key = vmk ?: throw VaultException(VaultError.SESSION_CLOSED, "session closed")

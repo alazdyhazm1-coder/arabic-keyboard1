@@ -72,12 +72,15 @@ internal class ClipVaultLifecycleBinding(
     private val registerLock: ((() -> Unit) -> Unit),
     private val registerState: ((() -> Unit) -> Unit),
     private val authority: ClipAccessAuthority,
+    private val onVaultLocked: () -> Unit,
     private val onStateChanged: () -> Unit
 ) {
 
     fun attach() {
         registerLock {
+            // سحب المفاتيح المؤقتة أولًا، ثم إبطال واجهات العرض والعمليات المعلقة.
             authority.revokeAll()
+            onVaultLocked()
             onStateChanged()
         }
         registerState(onStateChanged)

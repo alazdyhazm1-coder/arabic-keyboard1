@@ -48,6 +48,7 @@ import com.arabicsmart.keyboard.clip.TxOutcome
 import com.arabicsmart.keyboard.clip.EditSnapshot
 import com.arabicsmart.keyboard.clip.EditStateCodec
 import com.arabicsmart.keyboard.clip.UpdateResult
+import com.arabicsmart.keyboard.clip.StorageState
 import java.io.File
 
 /**
@@ -71,6 +72,7 @@ class ClipEditActivity : Activity(), EditRequestTarget {
     private var clipId = NO_ID
     private var original = ""
     private var loaded = false
+    private var encryptedClip = false
     private var loadDenialReason: ClipAccessDeniedException.Reason? = null
     private var firstTapDone = false
     private var discardDialog: AlertDialog? = null
@@ -78,6 +80,28 @@ class ClipEditActivity : Activity(), EditRequestTarget {
 
     // بوابة صلاحية التحميل: نتيجة تحميل عنصر سابق لا تُطبَّق بعد الانتقال إلى عنصر آخر.
     private val loadGate = RequestGate()
+
+    /** لا تبقى نسخة محرر مفكوكة أو مسودة نصية لمقطع خزنة بعد القفل. */
+    private val vaultLockListener: () -> Unit = {
+        if (!ClipEditLogic.isNewClip(clipId) && (!loaded || encryptedClip)) {
+            loadGate.next()
+            loaded = false
+            encryptedClip = false
+            session.encryptedClip = false
+            original = ""
+            session.clearSensitiveState()
+            drafts.delete(clipId)
+            if (::editText.isInitialized) {
+                editText.text?.clear()
+                editText.isEnabled = false
+            }
+            if (::saveButton.isInitialized) {
+                saveButton.isEnabled = false
+            }
+            toast(ClipMessages.accessDenied(ClipAccessDeniedException.Reason.NO_SESSION))
+            finish()
+        }
+    }
 
     // استعادة تركيز الحقل ولوحة المفاتيح بعد التدوير (تُسلَّح فقط من حالة محفوظة كان فيها الحقل مركّزًا).
     private val focusGate = FocusRestoreGate()
@@ -94,13 +118,15 @@ class ClipEditActivity : Activity(), EditRequestTarget {
     private class LoadResult(
         val stored: String?,
         val choice: ClipEditLogic.StartChoice,
-        val draft: EditSnapshot?
+        val draft: EditSnapshot?,
+        val storageState: Int? = null
     )
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
         manager = ClipManager.get(this)
+        manager.addVaultLockListener(vaultLockListener)
         drafts = ClipDraftStore(File(ClipPaths.root(this), "drafts"))
         clipId = intent?.getLongExtra(EXTRA_CLIP_ID, NO_ID) ?: NO_ID
 
@@ -112,6 +138,7 @@ class ClipEditActivity : Activity(), EditRequestTarget {
         } else {
             ClipEditSession(clipId)
         }
+        encryptedClip = session.encryptedClip
 
         if (session.saving && session.saveTarget != NO_ID) {
             // أُعيد إنشاء الشاشة أثناء معاملة حفظ-وانتقال: لا يُعاد الحفظ ولا تُقبل طلبات جديدة.
@@ -332,32 +359,45 @@ class ClipEditActivity : Activity(), EditRequestTarget {
 
         loadDenialReason = null
         manager.runWithDenial<LoadResult>({ repo ->
-            val stored = repo.readText(id)
-
-            if (stored == null) {
+            // نقرأ حالة التخزين من الصف نفسه قبل الجسم؛ ACTIVE لا يُحمّل إلا عبر المستودع المشفر.
+            val meta = repo.meta(id)
+            if (meta == null) {
                 store.delete(id)
                 LoadResult(null, ClipEditLogic.StartChoice.STORED, null)
             } else {
-                val read = store.read(id)
-
-                val draft = when (read) {
-                    is ClipDraftStore.ReadResult.Valid -> read.draft
-                    else -> null
-                }
-
-                if (read is ClipDraftStore.ReadResult.Invalid) {
+                val stored = repo.readText(id)
+                if (stored == null) {
                     store.delete(id)
+                    LoadResult(null, ClipEditLogic.StartChoice.STORED, null, meta.storageState)
+                } else {
+                    val read = store.read(id)
+
+                    val draft = when (read) {
+                        is ClipDraftStore.ReadResult.Valid -> read.draft
+                        else -> null
+                    }
+
+                    if (read is ClipDraftStore.ReadResult.Invalid) {
+                        store.delete(id)
+                    }
+
+                    val choice = ClipEditLogic.chooseStart(stored, draft)
+
+                    if (choice == ClipEditLogic.StartChoice.STALE_DRAFT) {
+                        store.delete(id)
+                    }
+
+                    LoadResult(stored, choice, draft, meta.storageState)
                 }
-
-                val choice = ClipEditLogic.chooseStart(stored, draft)
-
-                if (choice == ClipEditLogic.StartChoice.STALE_DRAFT) {
-                    store.delete(id)
-                }
-
-                LoadResult(stored, choice, draft)
             }
         }, { reason ->
+            if (reason == ClipAccessDeniedException.Reason.NO_SESSION ||
+                reason == ClipAccessDeniedException.Reason.NO_GRANT ||
+                reason == ClipAccessDeniedException.Reason.GRANT_EXPIRED
+            ) {
+                // لا نترك مسودة نصية لمقطع مشفر بعد رفض فتحه والخزنة مقفلة.
+                drafts.delete(id)
+            }
             if (loadGate.isCurrent(token) && !isFinishing && !isDestroyed) {
                 loadDenialReason = reason
             }
@@ -409,6 +449,8 @@ class ClipEditActivity : Activity(), EditRequestTarget {
             return
         }
 
+        encryptedClip = result.storageState == StorageState.ACTIVE
+        session.encryptedClip = encryptedClip
         val draft = result.draft
 
         if (result.choice == ClipEditLogic.StartChoice.DRAFT && draft != null) {
@@ -516,12 +558,18 @@ class ClipEditActivity : Activity(), EditRequestTarget {
     /** يحتفظ بالجلسة وحالتها عبر تدوير الشاشة بلا حد Bundle (ذاكرة فقط). */
     @Suppress("DEPRECATION")
     override fun onRetainNonConfigurationInstance(): Any? {
+        session.encryptedClip = encryptedClip
         session.snapshot = snapshot()
         return session
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
+
+        // لا نضع نص مقطع ACTIVE المفكوك في Bundle قد يبقى بعد موت العملية والخزنة مقفلة.
+        if (encryptedClip) {
+            return
+        }
 
         val map = snapshot()?.let { EditStateCodec.encode(it) } ?: return
 
@@ -976,6 +1024,7 @@ class ClipEditActivity : Activity(), EditRequestTarget {
         session = ClipEditSession(newId)
         original = ""
         loaded = false
+        encryptedClip = false
         firstTapDone = false
 
         setIntent(ClipEditActivity.intent(this, newId))
@@ -1060,6 +1109,7 @@ class ClipEditActivity : Activity(), EditRequestTarget {
     }
 
     override fun onDestroy() {
+        manager.removeVaultLockListener(vaultLockListener)
         ClipEditHost.unregister(this)
 
         session.detach()

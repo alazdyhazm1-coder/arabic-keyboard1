@@ -3,6 +3,8 @@ package com.arabicsmart.keyboard.clip
 import android.content.Context
 import android.os.Handler
 import android.os.Looper
+import com.arabicsmart.keyboard.vault.VaultError
+import com.arabicsmart.keyboard.vault.VaultException
 import java.io.File
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
@@ -31,6 +33,7 @@ class ClipManager private constructor(context: Context) {
 
     // مراقبو تغيّر بيانات الحافظة (تُستدعى على الخيط الرئيسي).
     private val changeListeners = CopyOnWriteArrayList<() -> Unit>()
+    private val vaultLockListeners = CopyOnWriteArrayList<() -> Unit>()
     private val notifyPending = AtomicBoolean(false)
 
     fun addChangeListener(listener: () -> Unit) {
@@ -39,6 +42,33 @@ class ClipManager private constructor(context: Context) {
 
     fun removeChangeListener(listener: () -> Unit) {
         changeListeners.remove(listener)
+    }
+
+    /** مراقبو قفل الخزنة: لإبطال أي نصوص/عمليات معلقة في الواجهات قبل إعادة تحميل القائمة. */
+    fun addVaultLockListener(listener: () -> Unit) {
+        vaultLockListeners.add(listener)
+    }
+
+    fun removeVaultLockListener(listener: () -> Unit) {
+        vaultLockListeners.remove(listener)
+    }
+
+    private fun notifyVaultLocked() {
+        val dispatch = {
+            for (listener in vaultLockListeners) {
+                try {
+                    listener()
+                } catch (e: Exception) {
+                    // فشل مستمع واحد لا يمنع بقية الواجهات من إبطال محتواها.
+                }
+            }
+        }
+
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            dispatch()
+        } else {
+            main.post { dispatch() }
+        }
     }
 
     // مراقبو رفض الوصول (تُستدعى على الخيط الرئيسي): خزنة مقفلة أو بلا جلسة أو مقطع بلا تصريح.
@@ -74,7 +104,7 @@ class ClipManager private constructor(context: Context) {
     private fun operations(): ClipOperations {
         ops?.let { return it }
 
-        val created = ClipRouterFactory.create(appContext, ::notifyChanged)
+        val created = ClipRouterFactory.create(appContext, ::notifyChanged, ::notifyVaultLocked)
 
         ops = created
 
@@ -187,6 +217,11 @@ class ClipManager private constructor(context: Context) {
             } catch (e: ClipAccessDeniedException) {
                 // رفض مغلق: لا تسريب، ويظل السبب متميزًا عن «المقطع غير موجود».
                 denial = e.reason
+                null
+            } catch (e: VaultException) {
+                if (e.error == VaultError.SESSION_CLOSED) {
+                    denial = ClipAccessDeniedException.Reason.NO_SESSION
+                }
                 null
             } catch (e: Exception) {
                 null

@@ -109,21 +109,68 @@ class ClipAccessAuthority(private val clock: () -> Long) {
     }
 
     /**
-     * يتحقق دون فتح مفاتيح: المقطع المقفل يتطلب تصريحًا صالحًا لمعرّفه (للحذف والتثبيت والتعديل
-     * وتغيير حالة القفل والدمج وغيرها). المقطع غير المقفل لا يتطلب شيئًا هنا.
+     * يتحقق دون فتح مفاتيح: ACTIVE غير المقفل يتطلب جلسة خزنة مفتوحة، والمقطع المقفل فرديًا يتطلب
+     * تصريحًا صالحًا لمعرّفه. LEGACY غير المقفل يبقى متاحًا وفق سياسة التوافق.
      */
-    fun requireAccess(meta: ClipMeta) {
-        if (!meta.locked) {
+    fun requireAccess(meta: ClipMeta, session: VaultSession? = null) {
+        if (meta.locked) {
+            if (!hasGrant(meta.id)) {
+                throw ClipAccessDeniedException(
+                    ClipAccessDeniedException.Reason.NO_GRANT,
+                    "locked clip requires access"
+                )
+            }
+
             return
         }
 
-        if (!hasGrant(meta.id)) {
-            throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NO_GRANT, "locked clip requires access")
+        // ACTIVE غير المقفل ما زال محتوى خزنة: لا تكفي حقيقة أنه غير مقفل فرديًا.
+        // يجب أن تكون جلسة الخزنة العامة مفتوحة لكل عملية تمس جسمه أو تحذفه.
+        if (meta.storageState == StorageState.ACTIVE && (session == null || !session.isOpen)) {
+            throw ClipAccessDeniedException(
+                ClipAccessDeniedException.Reason.NO_SESSION,
+                "active clip requires an open vault session"
+            )
         }
     }
 
-    /** تحقق لا يرمي: هل يُسمح بالعملية التنظيمية على [meta] الآن؟ */
-    fun isAllowed(meta: ClipMeta): Boolean = !meta.locked || hasGrant(meta.id)
+    /**
+     * يثبت التفويض طوال عملية اعتماد حساسة (مثل حذف سجل أو تبديل جسم مشفر).
+     * جلسة VMK لا تُغلق في منتصف المعاملة، والتصريح الفردي لا يُسحب حتى تنتهي العملية.
+     */
+    fun <T> withAccess(meta: ClipMeta, session: VaultSession?, block: () -> T): T =
+        withAccess(listOf(meta), session, block)
+
+    fun <T> withAccess(metas: Collection<ClipMeta>, session: VaultSession?, block: () -> T): T =
+        synchronized(this) {
+            metas.forEach { requireAccess(it, session) }
+
+            if (metas.any { !it.locked && it.storageState == StorageState.ACTIVE }) {
+                try {
+                    val current = session
+                        ?: throw ClipAccessDeniedException(
+                            ClipAccessDeniedException.Reason.NO_SESSION,
+                            "active clip requires an open vault session"
+                        )
+                    current.withOpen(block)
+                } catch (e: VaultException) {
+                    throw ClipAccessDeniedException(
+                        ClipAccessDeniedException.Reason.NO_SESSION,
+                        "vault session closed"
+                    )
+                }
+            } else {
+                block()
+            }
+        }
+
+    /** تحقق لا يرمي: هل يُسمح بالعملية على [meta] الآن؟ */
+    fun isAllowed(meta: ClipMeta, session: VaultSession? = null): Boolean = when {
+        meta.locked -> hasGrant(meta.id)
+        meta.storageState == StorageState.ACTIVE -> session?.isOpen == true
+        meta.storageState == StorageState.PENDING -> false
+        else -> true
+    }
 
     /** بوابة فتح المفاتيح لمقطع ACTIVE قائم. */
     internal fun openKeys(meta: ClipMeta, session: VaultSession?): ClipKeys {

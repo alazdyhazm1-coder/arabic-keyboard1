@@ -68,6 +68,21 @@ class ClipViewerPanel(
 
     private var restoreState: ViewerState? = restore
     private var disposed = false
+    private val vaultLockListener: () -> Unit = {
+        if (!disposed) {
+            // إبطال أي نتيجة قراءة/نسخ معلقة قبل مغادرة العارض.
+            viewGate.cancelAll()
+            actionGate.cancelAll()
+            currentText = ""
+            currentBatch = null
+            index = null
+            if (::textView.isInitialized) {
+                textView.text = ""
+            }
+            dispose()
+            callbacks.onBack()
+        }
+    }
     private var index: ClipLineIndex? = null
     private var currentBatch: ViewBatch? = null
     private var currentText: String = ""
@@ -98,6 +113,7 @@ class ClipViewerPanel(
 
     init {
         build()
+        manager.addVaultLockListener(vaultLockListener)
         startOpen()
     }
 
@@ -107,9 +123,20 @@ class ClipViewerPanel(
 
     /** يُلغي كل العمليات ويُبطل أي نتيجة قادمة (عند إغلاق العارض أو تغيّر السياق). */
     fun dispose() {
+        if (disposed) {
+            return
+        }
+
         disposed = true
+        manager.removeVaultLockListener(vaultLockListener)
         viewGate.cancelAll()
         actionGate.cancelAll()
+        currentText = ""
+        currentBatch = null
+        index = null
+        if (::textView.isInitialized) {
+            textView.text = ""
+        }
     }
 
     /** حالة العارض للعودة من المشاركة (ذاكرة فقط، بلا نص). */

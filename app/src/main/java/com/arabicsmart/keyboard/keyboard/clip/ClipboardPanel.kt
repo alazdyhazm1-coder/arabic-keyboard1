@@ -85,6 +85,7 @@ class ClipboardPanel(
     private var barClipId = NONE
     private var barDeleteButton: ImageView? = null
     private var barDeleteArmed = false
+    private val reloadGate = RequestGate()
 
     // يُسجَّل عند ارتباط اللوحة بالنافذة ويُلغى عند فصلها (تحديث القائمة بعد تعديل خارجي).
     private val changeListener: () -> Unit = {
@@ -93,6 +94,21 @@ class ClipboardPanel(
         if (cardLayer != null) {
             loadCardText()
         }
+    }
+
+    /** لا تبقى بطاقة/معاينة/تحديد قديم ظاهرًا بعد القفل، حتى قبل اكتمال إعادة تحميل القائمة. */
+    private val vaultLockListener: () -> Unit = {
+        reloadGate.next()
+        closeBar()
+        closeCard()
+        closeConfirm()
+        selected.clear()
+        for (index in 0 until listView.childCount) {
+            clearRenderedText(listView.getChildAt(index))
+        }
+        items = emptyList()
+        adapter.notifyDataSetChanged()
+        refreshChrome()
     }
 
     private lateinit var manageButton: ImageView
@@ -276,10 +292,18 @@ class ClipboardPanel(
         view.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
             override fun onViewAttachedToWindow(v: View) {
                 manager.addChangeListener(changeListener)
+                manager.addVaultLockListener(vaultLockListener)
+                // إعادة التحقق عند عودة اللوحة من الخلفية تمنع عرض لقطة قديمة بعد قفل حدث أثناء انفصالها.
+                closeBar()
+                closeCard()
+                selected.clear()
+                reload()
             }
 
             override fun onViewDetachedFromWindow(v: View) {
+                reloadGate.next()
                 manager.removeChangeListener(changeListener)
+                manager.removeVaultLockListener(vaultLockListener)
             }
         })
 
@@ -487,8 +511,9 @@ class ClipboardPanel(
     }
 
     fun reload() {
+        val token = reloadGate.next()
         manager.run({ it.snapshot() }) { snapshot ->
-            if (snapshot != null) {
+            if (reloadGate.isCurrent(token) && snapshot != null) {
                 // القائمة عند أعلاها: يبقى أعلاها ظاهرًا فيظهر العنصر الجديد (يُدرج في المقدمة)؛ وإلا
                 // يحتفظ ListView بالعنصر الظاهر نفسه (بمعرّفه) فلا تقفز القائمة.
                 val first = listView.getChildAt(0)
@@ -496,6 +521,8 @@ class ClipboardPanel(
                     (first == null || first.top >= listView.paddingTop)
 
                 items = snapshot.items
+                // لا نحتفظ بتحديد لمعرّفات لم تعد مرئية (خصوصًا ACTIVE بعد قفل الخزنة).
+                selected.retainAll(items.map { it.id }.toSet())
                 applySnapshot(snapshot)
                 refreshChrome()
                 adapter.notifyDataSetChanged()
@@ -587,10 +614,14 @@ class ClipboardPanel(
         if (manageMode) {
             val check = CheckBox(context)
             check.isChecked = meta.id in selected
+            // مربع الاختيار مرئي فقط؛ اللمس يصعد إلى البطاقة القابلة للنقر في وضع الإدارة.
             check.isClickable = false
             check.isFocusable = false
             check.setPadding(dp(8), 0, dp(8), 0)
             card.addView(check, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, fill))
+            card.isClickable = true
+            card.isFocusable = true
+            card.setOnClickListener { toggleSelection(meta.id) }
         } else {
             // RTL: أقصى اليمين خانة آخر إجراء (محجوزة دائمًا كي يبدأ النص بمحاذاة واحدة)، ثم النص.
             card.addView(actionSlot(meta), LinearLayout.LayoutParams(dp(ACTION_SLOT_DP), fill))
@@ -615,27 +646,21 @@ class ClipboardPanel(
             column.addView(metaText)
         }
 
-        // منطقة النص وحدها: لصق بالضغط العادي، وبطاقة العنصر بالضغط المطوّل.
-        column.isClickable = true
-        column.isLongClickable = true
+        // الوضع العادي: النص وحده يلصق/يفتح البطاقة. وضع الإدارة: النقر على البطاقة كلها
+        // (بما فيها مربع الاختيار) يبدّل التحديد، ولا يمر عبر مسار اللصق.
+        if (manageMode) {
+            column.isClickable = false
+            column.isLongClickable = false
+        } else {
+            column.isClickable = true
+            column.isLongClickable = true
 
-        column.setOnLongClickListener {
-            if (manageMode) {
-                false
-            } else {
+            column.setOnLongClickListener {
                 openCard(meta.id)
                 true
             }
-        }
 
-        column.setOnClickListener {
-            if (manageMode) {
-                if (!selected.add(meta.id)) {
-                    selected.remove(meta.id)
-                }
-
-                adapter.notifyDataSetChanged()
-            } else {
+            column.setOnClickListener {
                 callbacks.onPaste(meta.id)
             }
         }
@@ -653,6 +678,30 @@ class ClipboardPanel(
         wrapper.addView(card)
 
         return wrapper
+    }
+
+    private fun clearRenderedText(target: View) {
+        if (target is TextView) {
+            target.text = ""
+        }
+
+        if (target is ViewGroup) {
+            for (index in 0 until target.childCount) {
+                clearRenderedText(target.getChildAt(index))
+            }
+        }
+    }
+
+    private fun toggleSelection(id: Long) {
+        if (!manageMode || items.none { it.id == id }) {
+            return
+        }
+
+        if (!selected.add(id)) {
+            selected.remove(id)
+        }
+
+        adapter.notifyDataSetChanged()
     }
 
     /** معاينة الصف 27+3+27 بقياس العرض الفعلي دون تصغير الخط (8.1 §5). */
@@ -1111,6 +1160,9 @@ class ClipboardPanel(
     }
 
     private fun closeCard() {
+        // إزالة الطبقة وحدها لا تمحو النص الذي بقي في TextView إذا احتُفظ بمرجع عابر.
+        cardBody?.text = ""
+        cardHint?.text = ""
         cardLayer?.let {
             view.removeView(it)
         }

@@ -122,6 +122,12 @@ class ClipOperationRouterTest {
         }
     }
 
+    private fun closeSessionHook(point: String) = StepHook { p ->
+        if (p == point) {
+            session.close()
+        }
+    }
+
     // ---------------- قبل تهيئة الخزنة: السلوك السابق ----------------
 
     @Test
@@ -227,6 +233,26 @@ class ClipOperationRouterTest {
     }
 
     // ---------------- القراءة والفتح ----------------
+
+    @Test
+    fun activeClipsCannotBeDeletedPinnedOrMarkedAfterTheVaultLocks() {
+        val f = Fixture()
+        f.start()
+        val id = saved(f.router.saveFromEditor("locked active clip"))
+        val session = f.gate.current
+
+        f.gate.current = null
+
+        assertFalse(f.router.setPinned(id, true))
+        assertFalse(f.router.recordAction(id, ClipAction.SHARE))
+        assertTrue(f.router.deleteManyIds(listOf(id)).isEmpty())
+        assertEquals(1, f.storage.all().size)
+        assertEquals(1, f.encFiles().size)
+        assertEquals(ClipAccessDeniedException.Reason.NO_SESSION, denied { f.router.delete(id) })
+
+        f.gate.current = session
+        assertEquals("locked active clip", f.router.readText(id))
+    }
 
     @Test
     fun activeReadsAndOpenGoThroughTheSessionAndAreDeniedWithoutOne() {
@@ -373,6 +399,21 @@ class ClipOperationRouterTest {
     }
 
     @Test
+    fun lockingDuringNewClipCreationPreventsActivationAndCleansThePendingRecord() {
+        val f = Fixture(closeSessionHook(SecurePoints.AFTER_VERIFY))
+        f.start()
+
+        assertEquals(
+            SaveResult.Denied(ClipAccessDeniedException.Reason.NO_SESSION),
+            f.router.saveFromEditor("must not activate after lock")
+        )
+        assertTrue(f.storage.allIncludingHidden().isEmpty())
+        assertTrue(f.encFiles().isEmpty())
+        assertTrue(f.tmpFiles().isEmpty())
+        assertFalse(anyFileContains(f.root, "must not activate after lock"))
+    }
+
+    @Test
     fun aFailureBeforeTheSwapKeepsTheOldBodyAndCleansTheNewFile() {
         val f = Fixture(ioHook(SecurePoints.UPD_AFTER_VERIFY))
 
@@ -387,6 +428,45 @@ class ClipOperationRouterTest {
         assertEquals(before.bodyFile, f.storage.get(id)!!.bodyFile)
         assertEquals(1, f.encFiles().size)
         assertTrue(f.tmpFiles().isEmpty())
+    }
+
+    @Test
+    fun lockingDuringSingleLegacyMigrationRestoresTheOriginalLegacyClip() {
+        val f = Fixture(closeSessionHook(SecurePoints.MIG_AFTER_VERIFY))
+        val id = f.legacyClip("legacy source remains")
+        f.start()
+
+        assertEquals(
+            UpdateResult.Denied(ClipAccessDeniedException.Reason.NO_SESSION),
+            f.router.updateText(id, "edited while locking")
+        )
+
+        assertEquals(StorageState.LEGACY_PLAINTEXT, f.storage.get(id)!!.storageState)
+        assertEquals("legacy source remains", f.router.readText(id))
+        assertEquals(1, f.legacyBodyNames().size)
+        assertTrue(f.encFiles().isEmpty())
+        assertTrue(f.tmpFiles().isEmpty())
+    }
+
+    @Test
+    fun lockingDuringEncryptedEditKeepsTheOldBodyAndRejectsTheNewOne() {
+        val f = Fixture(closeSessionHook(SecurePoints.UPD_AFTER_VERIFY))
+        f.start()
+        val id = saved(f.router.saveFromEditor("before concurrent lock"))
+        val before = f.storage.get(id)!!
+
+        assertEquals(
+            UpdateResult.Denied(ClipAccessDeniedException.Reason.NO_SESSION),
+            f.router.updateText(id, "must not replace after lock")
+        )
+
+        // لا نقرأ بعد القفل؛ نثبت أن سجل المصدر وملفه القديم بقيا كما هما، وأن القراءة أصبحت مرفوضة.
+        assertEquals(ClipAccessDeniedException.Reason.NO_SESSION, denied { f.router.readText(id) })
+        assertEquals(before.bodyFile, f.storage.get(id)!!.bodyFile)
+        assertTrue(f.enc.exists(before.bodyFile))
+        assertEquals(1, f.encFiles().size)
+        assertTrue(f.tmpFiles().isEmpty())
+        assertFalse(anyFileContains(f.root, "must not replace after lock"))
     }
 
     @Test

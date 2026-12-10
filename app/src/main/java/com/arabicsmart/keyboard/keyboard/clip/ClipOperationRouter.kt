@@ -219,15 +219,26 @@ class ClipOperationRouter(
 
     // ---------------- العمليات التنظيمية ----------------
 
-    private fun organizable(id: Long): Boolean {
+    private fun organizable(id: Long, operation: () -> Boolean): Boolean {
         val meta = storage.get(id) ?: return false
 
-        return meta.storageState != StorageState.PENDING
+        return when (meta.storageState) {
+            StorageState.PENDING -> false
+            // ACTIVE يمر عبر التفويض ويظل القفل متزامنًا مع معاملة الترتيب/الإجراء.
+            StorageState.ACTIVE -> try {
+                secure.withAccess(meta, gate.session(), operation)
+            } catch (e: ClipAccessDeniedException) {
+                false
+            }
+            else -> operation() // LEGACY يبقى قابلًا للإدارة وفق تفويضه الفردي القديم.
+        }
     }
 
-    override fun recordAction(id: Long, action: Int): Boolean = organizable(id) && legacy.recordAction(id, action)
+    override fun recordAction(id: Long, action: Int): Boolean =
+        organizable(id) { legacy.recordAction(id, action) }
 
-    override fun setPinned(id: Long, pinned: Boolean): Boolean = organizable(id) && legacy.setPinned(id, pinned)
+    override fun setPinned(id: Long, pinned: Boolean): Boolean =
+        organizable(id) { legacy.setPinned(id, pinned) }
 
     // ---------------- الحذف ----------------
 
@@ -241,7 +252,7 @@ class ClipOperationRouter(
         val meta = storage.get(id) ?: return
 
         if (meta.storageState != StorageState.PENDING) {
-            secure.delete(id)
+            secure.delete(id, gate.session())
         }
     }
 
@@ -253,7 +264,7 @@ class ClipOperationRouter(
         // PENDING تتولاه المصالحة وحدها: لا يدخل في أي حذف عادي أو جماعي.
         val eligible = ids.distinct().filter { storage.get(it)?.storageState != StorageState.PENDING }
 
-        return secure.deleteMany(eligible)
+        return secure.deleteMany(eligible, gate.session())
     }
 
     override fun deleteManyIds(ids: Collection<Long>): List<Long> = deleteManyReport(ids).deleted

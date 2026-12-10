@@ -31,6 +31,11 @@ class ClipShareEngine(
     private val shareFiles = ShareFiles(File(context.cacheDir, ShareFiles.DIR_NAME)) {
         System.currentTimeMillis()
     }
+    private val vaultLockListener: () -> Unit = { onVaultLocked() }
+
+    init {
+        manager.addVaultLockListener(vaultLockListener)
+    }
 
     /** يجهّز مشاركة المقطع [clipId]؛ تجهيز جديد يُبطل السابق، و[cancel] يُبطل النتيجة القادمة. */
     fun prepare(clipId: Long, onResult: (Result) -> Unit) {
@@ -44,6 +49,16 @@ class ClipShareEngine(
     }
 
     fun cancel() {
+        gate.cancelAll()
+    }
+
+    /** يبطل أي تجهيز جارٍ ويحذف ملفات المشاركة المؤقتة عند قفل الخزنة. */
+    fun onVaultLocked() {
+        gate.cancelAll()
+    }
+
+    fun dispose() {
+        manager.removeVaultLockListener(vaultLockListener)
         gate.cancelAll()
     }
 

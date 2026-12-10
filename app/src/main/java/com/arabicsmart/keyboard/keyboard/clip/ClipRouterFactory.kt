@@ -3,6 +3,7 @@ package com.arabicsmart.keyboard.clip
 import android.content.Context
 import com.arabicsmart.keyboard.vault.VaultManager
 import com.arabicsmart.keyboard.vault.VaultSession
+import java.io.File
 
 /** بوابة الخزنة الفعلية: [VaultManager.exists] لبدء التشفير و[VaultManager.currentSession] للجلسة المفتوحة فقط. */
 internal class VaultClipGate(private val vault: VaultManager) : ClipVaultGate {
@@ -18,7 +19,11 @@ internal class VaultClipGate(private val vault: VaultManager) : ClipVaultGate {
  */
 internal object ClipRouterFactory {
 
-    fun create(context: Context, onVaultStateChanged: () -> Unit = {}): ClipOperations {
+    fun create(
+        context: Context,
+        onVaultStateChanged: () -> Unit = {},
+        onVaultLocked: () -> Unit = {}
+    ): ClipOperations {
         val app = context.applicationContext
         val root = ClipPaths.root(app)
 
@@ -30,10 +35,19 @@ internal object ClipRouterFactory {
         val hasher = ClipHasher(ClipHashKey.load(root))
         val authority = ClipAccessAuthority { System.currentTimeMillis() }
         val vault = VaultManager.get(app)
+        if (vault.exists() && vault.currentSession() == null) {
+            // بعد موت العملية تبدأ الخزنة مقفلة؛ لا نُبقي ملفات مشاركة صريحة من جلسة سابقة.
+            ShareFiles(File(app.cacheDir, ShareFiles.DIR_NAME)).deleteAll()
+        }
         ClipVaultLifecycleBinding(
             registerLock = vault::addLockListener,
             registerState = vault::addStateListener,
             authority = authority,
+            onVaultLocked = {
+                // تُسحب ملفات المشاركة المؤقتة حتى لو كانت شاشة المشاركة/خدمة IME قد أُغلقت.
+                ShareFiles(File(app.cacheDir, ShareFiles.DIR_NAME)).deleteAll()
+                onVaultLocked()
+            },
             onStateChanged = onVaultStateChanged
         ).attach()
         val hash: (String) -> String = { text -> hasher.hash(text) }

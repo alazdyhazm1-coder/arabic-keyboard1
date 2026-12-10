@@ -15,6 +15,9 @@ class ClipEditSession(val clipId: Long) {
     /** آخر حالة محتفظ بها عند إعادة الإنشاء (للنص الجاري تعديله). */
     var snapshot: EditSnapshot? = null
 
+    /** هل الهدف الحالي مقطع ACTIVE؟ تحفظ هذه المعلومة عبر تدوير الشاشة لإبطال النص عند قفل الخزنة. */
+    var encryptedClip: Boolean = false
+
     var saving: Boolean = false
         private set
 
@@ -57,6 +60,20 @@ class ClipEditSession(val clipId: Long) {
 
     fun detach() {
         listener = null
+    }
+
+    /** يمحو كل نسخ النص/المسودات المحتفظ بها في الذاكرة عند قفل الخزنة. */
+    fun clearSensitiveState() {
+        snapshot = null
+        olderDraft = null
+        saveText = ""
+        pendingSwitch = null
+        sessionWroteDraft = false
+        switchRejectedDuringSave = false
+        saveTarget = ClipEditLogic.NO_ID
+        pending = null
+        hasPending = false
+        encryptedClip = false
     }
 
     /** يبدأ الحفظ؛ false إن كان حفظ جاريًا (لا تكرار ولا تحديثات متعارضة). */

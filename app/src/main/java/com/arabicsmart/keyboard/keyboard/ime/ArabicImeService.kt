@@ -80,9 +80,21 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
     private lateinit var shareFiles: ShareFiles
     private var viewerPanel: ClipViewerPanel? = null
     private val shareReturn = ShareReturn()
-    private val shareEngine by lazy { ClipShareEngine(this, clipManager) }
+    private val shareEngineDelegate = lazy { ClipShareEngine(this, clipManager) }
+    private val shareEngine by shareEngineDelegate
     private val shareFlow = ShareFlow()
     private var shareFieldKey: String? = null
+
+    /** يبطل اللصق/المشاركة المعلّقين فور قفل الخزنة؛ لا تُرسل دفعات نصية بعد القفل. */
+    private val vaultLockListener: () -> Unit = {
+        inputToken++
+        if (this::clipPaster.isInitialized) {
+            clipPaster.stop()
+        }
+        shareFlow.reset()
+        shareReturn.cancel()
+        keyboardView?.closeExclusive()
+    }
     private var inputToken = 0
     private val session = TextProcessingSession()
 
@@ -125,6 +137,7 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
 
         clipManager = ClipManager.get(this)
         clipManager.addDenialListener(clipDenialListener)
+        clipManager.addVaultLockListener(vaultLockListener)
         clipManager.start()
 
         // تنظيف ملفات المشاركة الأقدم من 24 ساعة عند بدء الخدمة (في خيط الحافظة).
@@ -428,7 +441,7 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
         pairing.invalidate()
         input.deleteBackward(wordMode)
     }
-    
+
     /** اختيار بديل أو علامة تشكيل من قائمة الضغط المطوّل على حرف. */
     override fun onAlternateSelected(text: String, replaceBase: Boolean) {
         clearStatusForKey()
@@ -721,6 +734,10 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
 
     override fun onDestroy() {
         clipManager.removeDenialListener(clipDenialListener)
+        clipManager.removeVaultLockListener(vaultLockListener)
+        if (shareEngineDelegate.isInitialized()) {
+            shareEngine.dispose()
+        }
         disposeViewer()
         clipPaster.stop()
         clipCapture.stop()
