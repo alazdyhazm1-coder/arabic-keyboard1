@@ -33,11 +33,13 @@ internal object ClipRouterFactory {
         val bodies = ClipBodyFiles(root)
         val enc = EncryptedBodyFiles(root)
         val hasher = ClipHasher(ClipHashKey.load(root))
-        val authority = ClipAccessAuthority { System.currentTimeMillis() }
+        val clock: () -> Long = { System.currentTimeMillis() }
+        val authority = ClipAccessAuthority(clock)
         val vault = VaultManager.get(app)
+        val shareFiles = ShareFiles(File(app.cacheDir, ShareFiles.DIR_NAME), clock)
         if (vault.exists() && vault.currentSession() == null) {
             // بعد موت العملية تبدأ الخزنة مقفلة؛ لا نُبقي ملفات مشاركة صريحة من جلسة سابقة.
-            ShareFiles(File(app.cacheDir, ShareFiles.DIR_NAME)).deleteAll()
+            shareFiles.deleteAll()
         }
         ClipVaultLifecycleBinding(
             registerLock = vault::addLockListener,
@@ -45,13 +47,12 @@ internal object ClipRouterFactory {
             authority = authority,
             onVaultLocked = {
                 // تُسحب ملفات المشاركة المؤقتة حتى لو كانت شاشة المشاركة/خدمة IME قد أُغلقت.
-                ShareFiles(File(app.cacheDir, ShareFiles.DIR_NAME)).deleteAll()
+                shareFiles.deleteAll()
                 onVaultLocked()
             },
             onStateChanged = onVaultStateChanged
         ).attach()
         val hash: (String) -> String = { text -> hasher.hash(text) }
-        val clock: () -> Long = { System.currentTimeMillis() }
 
         val legacy = ClipRepository(storage, bodies, hash, clock, authority, enc)
         val secure = SecureClipRepository(storage, storage, bodies, enc, authority, hash, clock)

@@ -176,7 +176,7 @@ class ClipPanelStructureTest {
         assertTrue(share.contains("gate.cancelAll()"))
 
         val factory = File(root + "ClipRouterFactory.kt").readText(Charsets.UTF_8)
-        assertTrue(factory.contains("ShareFiles(File(app.cacheDir, ShareFiles.DIR_NAME)).deleteAll()"))
+        assertTrue(factory.contains("val shareFiles = ShareFiles(File(app.cacheDir, ShareFiles.DIR_NAME), clock)"))
 
         assertTrue(service.contains("clipManager.addVaultLockListener(vaultLockListener)"))
         assertTrue(service.contains("clipPaster.stop()"))
