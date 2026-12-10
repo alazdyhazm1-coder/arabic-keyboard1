@@ -22,6 +22,7 @@ import android.widget.Toast
 import android.window.OnBackInvokedCallback
 import android.window.OnBackInvokedDispatcher
 import com.arabicsmart.keyboard.clip.AfterSave
+import com.arabicsmart.keyboard.clip.ClipAccessDeniedException
 import com.arabicsmart.keyboard.clip.ClipDraftStore
 import com.arabicsmart.keyboard.clip.ClipEditLogic
 import com.arabicsmart.keyboard.clip.ClipEditMessages
@@ -70,6 +71,7 @@ class ClipEditActivity : Activity(), EditRequestTarget {
     private var clipId = NO_ID
     private var original = ""
     private var loaded = false
+    private var loadDenialReason: ClipAccessDeniedException.Reason? = null
     private var firstTapDone = false
     private var discardDialog: AlertDialog? = null
     private var backCallback: Any? = null
@@ -328,7 +330,8 @@ class ClipEditActivity : Activity(), EditRequestTarget {
             return
         }
 
-        manager.run<LoadResult>({ repo ->
+        loadDenialReason = null
+        manager.runWithDenial<LoadResult>({ repo ->
             val stored = repo.readText(id)
 
             if (stored == null) {
@@ -354,9 +357,20 @@ class ClipEditActivity : Activity(), EditRequestTarget {
 
                 LoadResult(stored, choice, draft)
             }
+        }, { reason ->
+            if (loadGate.isCurrent(token) && !isFinishing && !isDestroyed) {
+                loadDenialReason = reason
+            }
         }) { result ->
             if (loadGate.isCurrent(token) && !isFinishing && !isDestroyed) {
-                onLoaded(result)
+                val denied = loadDenialReason
+                loadDenialReason = null
+
+                if (denied != null) {
+                    closeWithMessage(ClipMessages.accessDenied(denied))
+                } else {
+                    onLoaded(result)
+                }
             }
         }
     }

@@ -18,7 +18,7 @@ internal class VaultClipGate(private val vault: VaultManager) : ClipVaultGate {
  */
 internal object ClipRouterFactory {
 
-    fun create(context: Context): ClipOperations {
+    fun create(context: Context, onVaultStateChanged: () -> Unit = {}): ClipOperations {
         val app = context.applicationContext
         val root = ClipPaths.root(app)
 
@@ -29,12 +29,19 @@ internal object ClipRouterFactory {
         val enc = EncryptedBodyFiles(root)
         val hasher = ClipHasher(ClipHashKey.load(root))
         val authority = ClipAccessAuthority { System.currentTimeMillis() }
+        val vault = VaultManager.get(app)
+        ClipVaultLifecycleBinding(
+            registerLock = vault::addLockListener,
+            registerState = vault::addStateListener,
+            authority = authority,
+            onStateChanged = onVaultStateChanged
+        ).attach()
         val hash: (String) -> String = { text -> hasher.hash(text) }
         val clock: () -> Long = { System.currentTimeMillis() }
 
         val legacy = ClipRepository(storage, bodies, hash, clock, authority, enc)
         val secure = SecureClipRepository(storage, storage, bodies, enc, authority, hash, clock)
 
-        return ClipOperationRouter(storage, legacy, secure, bodies, VaultClipGate(VaultManager.get(app)))
+        return ClipOperationRouter(storage, legacy, secure, bodies, VaultClipGate(vault))
     }
 }

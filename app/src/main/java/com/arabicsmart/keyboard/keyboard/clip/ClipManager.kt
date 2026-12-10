@@ -74,7 +74,7 @@ class ClipManager private constructor(context: Context) {
     private fun operations(): ClipOperations {
         ops?.let { return it }
 
-        val created = ClipRouterFactory.create(appContext)
+        val created = ClipRouterFactory.create(appContext, ::notifyChanged)
 
         ops = created
 
@@ -170,14 +170,22 @@ class ClipManager private constructor(context: Context) {
      * ينفذ [work] في خيط الحافظة ثم يستدعي [done] في الخيط الرئيسي.
      * [done] تتلقى null إن فشلت العملية بخطأ.
      */
-    fun <T> run(work: (ClipOperations) -> T, done: (T?) -> Unit) {
+    fun <T> run(work: (ClipOperations) -> T, done: (T?) -> Unit) =
+        runWithDenial(work, {}, done)
+
+    /** نسخة تسمح للمستدعي بمعالجة الرفض الأمني دون الخلط بينه وبين غياب المقطع أو فشل العملية. */
+    fun <T> runWithDenial(
+        work: (ClipOperations) -> T,
+        onDenied: (ClipAccessDeniedException.Reason) -> Unit,
+        done: (T?) -> Unit
+    ) {
         executor.execute {
             var denial: ClipAccessDeniedException.Reason? = null
 
             val result: T? = try {
                 work(operations())
             } catch (e: ClipAccessDeniedException) {
-                // رفض مغلق: النتيجة null ولا تسريب؛ ويُبلَّغ المراقبون بالسبب ليعرض أحدهم رسالة حالة مفهومة.
+                // رفض مغلق: لا تسريب، ويظل السبب متميزًا عن «المقطع غير موجود».
                 denial = e.reason
                 null
             } catch (e: Exception) {
@@ -189,7 +197,16 @@ class ClipManager private constructor(context: Context) {
             main.post {
                 if (reason != null) {
                     for (listener in denialListeners) {
-                        listener(reason)
+                        try {
+                            listener(reason)
+                        } catch (e: Exception) {
+                            // فشل مراقب واحد لا يمنع بقية المراقبين أو callback العملية.
+                        }
+                    }
+                    try {
+                        onDenied(reason)
+                    } catch (e: Exception) {
+                        // callback الرفض لا يغيّر نتيجة العملية ولا يمنع استدعاء done.
                     }
                 }
 

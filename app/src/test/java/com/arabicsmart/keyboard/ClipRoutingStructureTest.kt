@@ -100,7 +100,8 @@ class ClipRoutingStructureTest {
         val manager = code("clip/ClipManager.kt")
 
         assertTrue(manager.contains("fun <T> run(work: (ClipOperations) -> T"))
-        assertTrue(manager.contains("ClipRouterFactory.create(appContext)"))
+        assertTrue(manager.contains("fun <T> runWithDenial("))
+        assertTrue(manager.contains("ClipRouterFactory.create(appContext, ::notifyChanged)"))
         assertEquals(1, Regex("Executors\\.newSingleThreadExecutor").findAll(manager).count())
         assertFalse(manager.contains("SqliteClipStorage"))
         assertFalse(manager.contains("VaultManager"))

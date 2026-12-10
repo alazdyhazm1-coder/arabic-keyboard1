@@ -66,3 +66,20 @@ interface ClipVaultGate {
     /** الجلسة المفتوحة فقط، وإلا null. */
     fun session(): VaultSession?
 }
+
+/** يربط دورة حياة الخزنة بالحافظة: سحب التصاريح فور القفل وتحديث العرض عند تغير الحالة. */
+internal class ClipVaultLifecycleBinding(
+    private val registerLock: ((() -> Unit) -> Unit),
+    private val registerState: ((() -> Unit) -> Unit),
+    private val authority: ClipAccessAuthority,
+    private val onStateChanged: () -> Unit
+) {
+
+    fun attach() {
+        registerLock {
+            authority.revokeAll()
+            onStateChanged()
+        }
+        registerState(onStateChanged)
+    }
+}
