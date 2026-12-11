@@ -36,6 +36,12 @@ class ClipManager private constructor(context: Context) {
     private val vaultLockListeners = CopyOnWriteArrayList<() -> Unit>()
     private val notifyPending = AtomicBoolean(false)
 
+    // منسق واحد فوق منفذ clip-io الموجود؛ callbacks المتقاربة تُدمج ولا تنشئ منفذًا موازيًا.
+    private val maintenanceQueued = AtomicBoolean(false)
+    private val maintenanceRequested = AtomicBoolean(false)
+    private val initialStartRequested = AtomicBoolean(false)
+    private val initialCleanupPending = AtomicBoolean(false)
+
     fun addChangeListener(listener: () -> Unit) {
         changeListeners.add(listener)
     }
@@ -104,25 +110,80 @@ class ClipManager private constructor(context: Context) {
     private fun operations(): ClipOperations {
         ops?.let { return it }
 
-        val created = ClipRouterFactory.create(appContext, ::notifyChanged, ::notifyVaultLocked)
+        val created = ClipRouterFactory.create(
+            appContext,
+            onVaultStateChanged = {
+                notifyChanged()
+                requestMaintenance()
+            },
+            onVaultLocked = ::notifyVaultLocked
+        )
 
         ops = created
 
         return created
     }
 
-    /** يُنشئ القاعدة إن لزم ويصالح الملفات اليتيمة (في الخلفية). */
+    /** يبدأ المصالحة الآمنة، ثم الترحيل فقط إن كانت الخزنة مفتوحة بجلسة صالحة. */
     fun start() {
+        if (initialStartRequested.compareAndSet(false, true)) {
+            initialCleanupPending.set(true)
+        }
+        requestMaintenance()
+    }
+
+    /**
+     * يجمع طلبات البدء وفتح/قفل الخزنة في مهمة واحدة على executor الحافظة الموجود.
+     * لا تُحفظ الجلسة ولا قائمة معرّفات بين المهمات أو عمليات تشغيل التطبيق.
+     */
+    private fun requestMaintenance() {
+        maintenanceRequested.set(true)
+        if (!maintenanceQueued.compareAndSet(false, true)) {
+            return
+        }
+
         executor.execute {
             try {
-                val operations = operations()
-                operations.reconcile()
-                cleanOrphanDrafts(operations.rowIds())
-            } catch (e: Exception) {
-                // لا تسجيل: يُعاد المحاولة عند أول عملية.
-            }
+                while (maintenanceRequested.getAndSet(false)) {
+                    val current = operations()
+                    val reconciled = try {
+                        // مع الخزنة المفتوحة تنفذ هذه الخطوة deep reconcile قبل أي ترحيل.
+                        current.reconcile()
+                        true
+                    } catch (e: Exception) {
+                        false
+                    }
 
-            backfillPreviewTails()
+                    if (!reconciled) {
+                        // فشل المصالحة يمنع بدء ترحيل جديد في هذا المرور.
+                        continue
+                    }
+
+                    if (initialCleanupPending.compareAndSet(true, false)) {
+                        try {
+                            cleanOrphanDrafts(current.rowIds())
+                        } catch (e: Exception) {
+                            // تعاد محاولة تنظيف المسودات في تشغيل لاحق.
+                        }
+                        backfillPreviewTails()
+                    }
+
+                    if (current.migrationSessionOpen()) {
+                        val report = ClipMigrationBatchRunner.run(current)
+                        if (report.migratedCount > 0) {
+                            notifyChanged()
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                // رفض مغلق: لا يُستكمل الترحيل بعد خطأ غير متوقع في المنسق.
+            } finally {
+                maintenanceQueued.set(false)
+                // يغلق السباق بين وصول callback وانتهاء المهمة الحالية.
+                if (maintenanceRequested.get()) {
+                    requestMaintenance()
+                }
+            }
         }
     }
 

@@ -10,7 +10,7 @@ import org.junit.Test
 class ClipVaultLifecycleBindingTest {
 
     @Test
-    fun lockingRevokesEveryClipGrantBeforeRefreshingTheClipboard() {
+    fun lockingRevokesEveryClipGrantAndUsesOnlyTheStateCallbackForRefresh() {
         val authority = ClipAccessAuthority { 1_000L }
         val dek = ByteArray(32) { it.toByte() }
         authority.grantLocked(41L, dek, 60_000L)
@@ -39,9 +39,9 @@ class ClipVaultLifecycleBindingTest {
 
         assertFalse(authority.hasGrant(41L))
         assertEquals(1, lockNotifications)
-        assertEquals(1, refreshes)
+        assertEquals(0, refreshes)
         stateListener!!.invoke()
-        assertEquals(2, refreshes)
+        assertEquals(1, refreshes)
         assertTrue(dek.any { it != 0.toByte() })
     }
 }

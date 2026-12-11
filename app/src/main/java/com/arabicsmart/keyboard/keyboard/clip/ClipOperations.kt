@@ -10,7 +10,7 @@ import com.arabicsmart.keyboard.vault.VaultSession
  * [ClipAccessDeniedException]، لا تعيد null؛ فلا يُظنّ المقطع مفقودًا ولا تُحذف مسوداته بسبب «غيابه».
  * نتائج الحفظ والتعديل تحمل Denied صريحة. لا رجوع إلى plaintext في أي حال.
  */
-interface ClipOperations {
+interface ClipOperations : ClipMigrationOperations {
 
     /** لقطة العرض: LEGACY من أعمدته، وACTIVE من بياناتها الوصفية المشفرة بجلسة صالحة، وتُخفى بلا جلسة. */
     fun snapshot(): ClipSnapshot
@@ -81,7 +81,8 @@ internal class ClipVaultLifecycleBinding(
             // سحب المفاتيح المؤقتة أولًا، ثم إبطال واجهات العرض والعمليات المعلقة.
             authority.revokeAll()
             onVaultLocked()
-            onStateChanged()
+            // تحديث الحالة سيصل عبر registerState بعد اكتمال عملية VaultManager؛ لا نطلق طلب
+            // مصالحة ثانياً من callback القفل نفسه.
         }
         registerState(onStateChanged)
     }

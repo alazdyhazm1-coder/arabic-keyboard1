@@ -64,6 +64,7 @@ sealed class MigrateResult {
     object Migrated : MigrateResult()
     object NotMigratable : MigrateResult()
     object Failed : MigrateResult()
+    data class Rejected(val violation: ClipLimits.Violation) : MigrateResult()
     data class Denied(val reason: ClipAccessDeniedException.Reason) : MigrateResult()
 }
 
@@ -108,7 +109,8 @@ class SecureClipRepository(
     private val legacyHasher: (String) -> String,
     private val clock: () -> Long,
     private val random: SecureRandom = SecureRandom(),
-    private val hook: StepHook = StepHook.NONE
+    private val hook: StepHook = StepHook.NONE,
+    private val migrationMaintenance: ClipMigrationMaintenance? = storage as? ClipMigrationMaintenance
 ) {
 
     // ---------------- الإنشاء (D3) ----------------
@@ -641,17 +643,15 @@ class SecureClipRepository(
     // ---------------- ترحيل مقطع واحد (أساس B2) ----------------
 
     /**
-     * ترحيل مقطع قديم واحد: PENDING/ترحيل ← كتابة وتحقق ← ACTIVE ← حذف المصدر القديم بعد الاعتماد فقط.
-     * أي فشل قبل الاعتماد يُرجع المقطع إلى LEGACY ويترك المصدر القديم سليمًا. ليس ترحيلًا جماعيًا.
+     * ترحيل مقطع قديم واحد: PENDING/ترحيل ← كتابة وتحقق كامل ← ACTIVE ← حذف المصدر القديم بعد الاعتماد فقط.
+     * أي فشل قبل الاعتماد يُرجع المقطع إلى LEGACY ويترك المصدر القديم سليمًا؛ يدير B2-3 التتابع خارجيًا.
      */
     fun migrateOne(id: Long, session: VaultSession?): MigrateResult {
+        // إعادة فحص الصف عند التنفيذ لا عند تكوين قائمة المرشحين؛ لا نرحّل حالة معلّقة أو مقفلة.
         val meta = storage.get(id) ?: return MigrateResult.NotMigratable
-
         if (meta.storageState != StorageState.LEGACY_PLAINTEXT || meta.locked) {
             return MigrateResult.NotMigratable
         }
-
-        val text = legacyBodies.readText(meta.bodyFile) ?: return MigrateResult.Failed
 
         val keys = try {
             authority.keysForNew(id, session, null)
@@ -660,70 +660,147 @@ class SecureClipRepository(
         }
 
         keys.use { k ->
-            val stats = ClipLimits.statsOf(text)
-            val bytes = text.toByteArray(Charsets.UTF_8)
-            val fileId = randomBytes(16)
-            val dest = enc.newFileName()
-            val source = meta.bodyFile
-            var activated = false
+            // يجب تمكين secure_delete وقراءة journal_mode من اتصال SQLite نفسه قبل تعديل صف LEGACY.
+            val databaseState = try {
+                migrationMaintenance?.prepareForLegacyMigration()
+            } catch (e: Exception) {
+                null
+            } ?: return MigrateResult.Failed
+            if (!databaseState.safeForMigration) {
+                return MigrateResult.Failed
+            }
 
-            val begun = storage.inTransaction { rows.beginMigration(id, fileId, source, dest) }
+            // اقرأ مقطعًا واحدًا فقط، عبر المصدر النطاقي، وارفض UTF-8 التالف بدل تحويله بصمت
+            // إلى محارف بديلة؛ تُعاد كتابة البايتات الأصلية نفسها داخل A1 بعد فكها الصارم.
+            val source = try {
+                legacyBodies.openSource(meta.bodyFile)
+            } catch (e: Exception) {
+                null
+            } ?: return MigrateResult.Failed
+            // UTF-8 صالح لا يحتاج أكثر من أربعة بايتات لكل نقطة Unicode؛ هذا الحد يمنع
+            // تخصيص مصفوفة ضخمة لمصدر تالف قبل أن نتمكن من رفضه وفق حد المليون نقطة.
+            if (source.length > ClipLimits.MAX_CODE_POINTS.toLong() * 4L || source.length > Int.MAX_VALUE.toLong()) {
+                ClipReconcileExecutor.quietly { source.close() }
+                return MigrateResult.Rejected(ClipLimits.Violation.TOO_LONG)
+            }
 
-            if (!begun) {
+            val bytes = try {
+                source.use { input ->
+                    ClipStreams.readRange(input, 0L, input.length) { false }
+                        ?: throw IOException("legacy source read cancelled")
+                }
+            } catch (e: Exception) {
                 return MigrateResult.Failed
             }
 
             try {
-                hook.at(SecurePoints.MIG_AFTER_BEGIN)
+                val text = try {
+                    Utf8.decodeStrict(bytes, 0, bytes.size)
+                } catch (e: Exception) {
+                    return MigrateResult.Failed
+                }
 
-                enc.writeTemp(dest, id, fileId, bytes, k.wrapper)
-                hook.at(SecurePoints.MIG_AFTER_TEMP_WRITE)
+                // حماية إضافية من أي تبديل غير متكافئ أثناء فك/إعادة ترميز UTF-8، ومن عدم اتساق
+                // byte_count الذي يدخل في حساب السعة الإجمالية قبل استبدال هذا الصف.
+                if (!text.toByteArray(Charsets.UTF_8).contentEquals(bytes) ||
+                    bytes.size.toLong() != meta.byteCount || !legacySourceMatchesHash(id, text)
+                ) {
+                    // لا نعتمد مقطعًا قديمًا إذا كان جسمه لا يطابق بصمة HMAC المسجلة له.
+                    return MigrateResult.Failed
+                }
 
-                enc.commit(dest)
-                hook.at(SecurePoints.MIG_AFTER_COMMIT)
+                val stats = ClipLimits.statsOf(text)
+                ClipLimits.checkPerClip(stats)?.let { return MigrateResult.Rejected(it) }
 
-                verifyFile(dest, id, k.wrapper, bytes)
-                hook.at(SecurePoints.MIG_AFTER_VERIFY)
+                // الترحيل لا يزيد عدد المقاطع ولا يقتطع المحتوى. نتحقق من السعة المنطقية بعد استبدال
+                // حجم الصف القديم بالحجم الفعلي المقروء، ونبقي المصدر كما هو عند تجاوز الحد.
+                ClipLimits.checkCapacity(
+                    stats = stats,
+                    clipCount = storage.count(),
+                    usedBytes = usedBytes(),
+                    isNew = false,
+                    replacingBytes = meta.byteCount
+                )?.let { return MigrateResult.Rejected(it) }
 
                 if (!k.isValid()) {
-                    throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NO_SESSION)
+                    return MigrateResult.Denied(ClipAccessDeniedException.Reason.NO_SESSION)
                 }
 
-                val hash = SecureContentHasher.hash(k.hashKey, text)
-                val blob = ClipMetaCodec.seal(metaOf(text, stats, hash), k.metaKey, id, fileId, random)
-                val current = session
-                    ?: throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NO_SESSION)
-                val ok = current.withOpen {
-                    storage.inTransaction { rows.activateMigration(id, blob) }
+                val fileId = randomBytes(16)
+                val dest = enc.newFileName()
+                val sourceName = meta.bodyFile
+
+                val begun = try {
+                    storage.inTransaction { rows.beginMigration(id, fileId, sourceName, dest) }
+                } catch (e: Exception) {
+                    false
+                }
+                if (!begun) {
+                    return MigrateResult.NotMigratable
                 }
 
-                if (!ok) {
-                    throw IllegalStateException("activation rejected")
-                }
+                var activated = false
+                try {
+                    hook.at(SecurePoints.MIG_AFTER_BEGIN)
 
-                activated = true
-                hook.at(SecurePoints.MIG_AFTER_ACTIVATE)
-            } catch (e: Exception) {
-                if (!activated) {
-                    ClipReconcileExecutor.quietly { storage.inTransaction { rows.abortMigration(id) } }
-                    ClipReconcileExecutor.quietly { enc.deleteTemp(dest) }
-                    ClipReconcileExecutor.quietly { enc.delete(dest) }
+                    enc.writeTemp(dest, id, fileId, bytes, k.wrapper)
+                    hook.at(SecurePoints.MIG_AFTER_TEMP_WRITE)
 
-                    return if (!k.isValid()) {
-                        MigrateResult.Denied(ClipAccessDeniedException.Reason.NO_SESSION)
-                    } else {
-                        MigrateResult.Failed
+                    enc.commit(dest)
+                    hook.at(SecurePoints.MIG_AFTER_COMMIT)
+
+                    verifyFile(dest, id, k.wrapper, bytes)
+                    hook.at(SecurePoints.MIG_AFTER_VERIFY)
+
+                    if (!k.isValid()) {
+                        throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NO_SESSION)
                     }
+
+                    val hash = SecureContentHasher.hash(k.hashKey, text)
+                    val blob = ClipMetaCodec.seal(metaOf(text, stats, hash), k.metaKey, id, fileId, random)
+                    val current = session
+                        ?: throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NO_SESSION)
+                    val ok = current.withOpen {
+                        storage.inTransaction { rows.activateMigration(id, blob) }
+                    }
+
+                    if (!ok) {
+                        throw IllegalStateException("activation rejected")
+                    }
+
+                    activated = true
+                    hook.at(SecurePoints.MIG_AFTER_ACTIVATE)
+                } catch (e: Exception) {
+                    if (!activated) {
+                        // لا حذف للمصدر القديم؛ إنه المرجع الوحيد الموثوق حتى اعتماد ACTIVE.
+                        ClipReconcileExecutor.quietly { storage.inTransaction { rows.abortMigration(id) } }
+                        ClipReconcileExecutor.quietly { enc.deleteTemp(dest) }
+                        ClipReconcileExecutor.quietly { enc.delete(dest) }
+
+                        return if (!k.isValid()) {
+                            MigrateResult.Denied(ClipAccessDeniedException.Reason.NO_SESSION)
+                        } else {
+                            MigrateResult.Failed
+                        }
+                    }
+                    // فشل بعد اعتماد ACTIVE: لا نتراجع عن الصف المعتمد، ونواصل حذف المصدر القديم.
                 }
+
+                // المصدر القديم لا يُحذف إلا بعد اعتماد النسخة المشفرة.
+                ClipReconcileExecutor.quietly { legacyBodies.deleteBody(sourceName) }
+                hook.at(SecurePoints.MIG_AFTER_SOURCE_DELETE)
+
+                return MigrateResult.Migrated
+            } finally {
+                // إزالة النسخة المؤقتة من بايتات النص بعد معالجة مقطع واحد.
+                bytes.fill(0)
             }
-
-            // المصدر القديم لا يُحذف إلا بعد اعتماد النسخة المشفرة.
-            ClipReconcileExecutor.quietly { legacyBodies.deleteBody(source) }
-            hook.at(SecurePoints.MIG_AFTER_SOURCE_DELETE)
-
-            return MigrateResult.Migrated
         }
     }
+
+    /** ضغط القاعدة بعد اكتمال دفعة الترحيل، وليس أثناء ترحيل أي مقطع. */
+    fun compactAfterMigration(): ClipMigrationCompactionReport? =
+        migrationMaintenance?.compactAfterMigration()
 
     // ---------------- المصالحة العميقة ----------------
 
@@ -736,7 +813,16 @@ class SecureClipRepository(
         val legacyFiles = legacyBodies.listFiles() ?: return null
         val encFiles = enc.list() ?: return null
 
-        val plan = ClipReconcilerV3.plan(
+        // المصالحة قد تُجهض PENDING/MIGRATE أو تعتمد ACTIVE وتفرّغ أعمدة plaintext؛ لذلك
+        // لا تنفذ أي كتابة قبل تفعيل secure_delete والتحقق منه على اتصال SQLite الحالي.
+        val databaseState = try {
+            migrationMaintenance?.prepareForLegacyMigration()
+        } catch (e: Exception) {
+            null
+        } ?: return null
+        if (!databaseState.safeForMigration) return null
+
+        val initialPlan = ClipReconcilerV3.plan(
             storage.allIncludingHidden(),
             legacyFiles,
             encFiles,
@@ -744,12 +830,58 @@ class SecureClipRepository(
             clock()
         )
 
+        // لا يُجهَض PENDING/MIGRATE لمجرد وجود ملف مصدر؛ نتحقق من بصمة المصدر المسجلة أولًا.
+        // المقطع المقفل فرديًا يبقى PENDING ولا يُمس عبر مسار المصالحة عديم المفاتيح.
+        val verifiedAborts = ArrayList<Long>()
+        val deferredBeforeKeys = ArrayList<Long>()
+        val findings = ArrayList<ClipReconcilerV3.Finding>(initialPlan.findings)
+        for (id in initialPlan.abortMigrations) {
+            val pending = storage.getIncludingHidden(id) ?: continue
+            if (pending.locked) {
+                deferredBeforeKeys.add(id)
+                continue
+            }
+
+            val sourceBytes = readLegacyBodyBytes(pending.pendingSource ?: pending.bodyFile)
+            val sourceText = sourceBytes?.let {
+                try { Utf8.decodeStrict(it, 0, it.size) } catch (e: Exception) { null }
+            }
+            val sourceVerified = sourceText != null && legacySourceMatchesHash(id, sourceText)
+            sourceBytes?.fill(0)
+
+            if (sourceVerified) {
+                verifiedAborts.add(id)
+            } else {
+                findings.add(ClipReconcilerV3.Finding(
+                    ClipReconcilerV3.Finding.Kind.PENDING_CORRUPT,
+                    id,
+                    pending.pendingSource ?: pending.bodyFile
+                ))
+            }
+        }
+
+        val plan = ClipReconcilerV3.Plan(
+            legacyRowsToDelete = initialPlan.legacyRowsToDelete,
+            legacyFilesToDelete = initialPlan.legacyFilesToDelete,
+            legacyTempsToDelete = initialPlan.legacyTempsToDelete,
+            abortMigrations = verifiedAborts,
+            deletePendingCreates = initialPlan.deletePendingCreates,
+            encFilesToDelete = initialPlan.encFilesToDelete,
+            encTempsToDelete = initialPlan.encTempsToDelete,
+            needsKey = initialPlan.needsKey,
+            findings = findings
+        )
+
         ClipReconcileExecutor.executeKeyless(plan, storage, rows, legacyBodies, enc)
 
         val activated = ArrayList<Long>()
         val aborted = ArrayList<Long>(plan.abortMigrations)
-        val deferred = ArrayList<Long>()
+        val deferred = ArrayList<Long>(deferredBeforeKeys)
+        // أدرج الأعطال البنيوية ومصادر الترحيل غير الموثوقة التي اكتشفتها الخطة.
         val corrupt = ArrayList<Long>()
+        for (finding in plan.findings) {
+            finding.id?.let { if (it !in corrupt) corrupt.add(it) }
+        }
 
         for (id in plan.needsKey) {
             val meta = storage.getIncludingHidden(id) ?: continue
@@ -770,7 +902,7 @@ class SecureClipRepository(
                 when (completePending(meta, k, session)) {
                     Outcome.ACTIVATED -> activated.add(id)
                     Outcome.ABORTED -> aborted.add(id)
-                    Outcome.CORRUPT -> corrupt.add(id)
+                    Outcome.CORRUPT -> if (id !in corrupt) corrupt.add(id)
                     Outcome.DEFERRED -> deferred.add(id)
                 }
             }
@@ -786,9 +918,8 @@ class SecureClipRepository(
         val dest = meta.pendingDest ?: meta.bodyFile
         val fileId = rows.readSecure(id)?.fileId ?: return Outcome.CORRUPT
 
-        val destText = decodeDestination(id, dest, meta.fileIdHex, k)
-
         if (meta.pendingKind == PendingKind.CREATE) {
+            val destText = decodeDestination(id, dest, meta.fileIdHex, k)
             if (destText == null) {
                 return Outcome.CORRUPT
             }
@@ -799,67 +930,121 @@ class SecureClipRepository(
             return if (k.isValid()) Outcome.CORRUPT else Outcome.DEFERRED
         }
 
-        val sourceText = ClipReconcileExecutor.run { legacyBodies.readText(meta.pendingSource ?: meta.bodyFile) }
+        val sourceName = meta.pendingSource ?: meta.bodyFile
+        val sourceBytes = readLegacyBodyBytes(sourceName)
+        val destBytes = decodeDestinationBytes(id, dest, meta.fileIdHex, k)
 
-        if (destText != null && (sourceText == null || sourceText == destText)) {
-            val ok = activate(id, destText, fileId, k, migrate = true, session = session)
+        try {
+            // أولًا نثبت أن المصدر يطابق HMAC القديم المسجل، ثم نطلب تطابق البايتات كاملةً
+            // بين المصدر والوجهة؛ التجزئة وحدها لا تسمح باعتماد الوجهة.
+            val sourceText = sourceBytes?.let {
+                try { Utf8.decodeStrict(it, 0, it.size) } catch (e: Exception) { null }
+            }
+            val sourceVerified = sourceText != null && legacySourceMatchesHash(id, sourceText)
 
-            if (ok) {
-                ClipReconcileExecutor.quietly { legacyBodies.deleteBody(meta.pendingSource ?: meta.bodyFile) }
+            if (sourceVerified && sourceBytes != null && destBytes != null && sourceBytes.contentEquals(destBytes)) {
+                val destText = try {
+                    Utf8.decodeStrict(destBytes, 0, destBytes.size)
+                } catch (e: Exception) {
+                    null
+                }
+
+                if (destText != null) {
+                    val ok = activate(id, destText, fileId, k, migrate = true, session = session)
+
+                    if (ok) {
+                        ClipReconcileExecutor.quietly { legacyBodies.deleteBody(sourceName) }
+                    }
+
+                    return if (ok) Outcome.ACTIVATED else if (k.isValid()) Outcome.CORRUPT else Outcome.DEFERRED
+                }
             }
 
-            return if (ok) Outcome.ACTIVATED else if (k.isValid()) Outcome.CORRUPT else Outcome.DEFERRED
+            if (sourceVerified) {
+                // المصدر القديم موثوق وفق بصمته؛ الوجهة مفقودة أو مختلفة، فالرجوع إلى LEGACY آمن.
+                ClipReconcileExecutor.quietly { storage.inTransaction { rows.abortMigration(id) } }
+                ClipReconcileExecutor.quietly { enc.deleteTemp(dest) }
+                ClipReconcileExecutor.quietly { enc.delete(dest) }
+
+                return Outcome.ABORTED
+            }
+
+            // لا يمكن إثبات سلامة المصدر؛ لا نعتمد وجهة مختلفة ولا نحذف أي نسخة قابلة للاسترداد.
+            return Outcome.CORRUPT
+        } finally {
+            sourceBytes?.fill(0)
+            destBytes?.fill(0)
         }
-
-        if (sourceText != null) {
-            // المصدر القديم سليم والوجهة غير صالحة/مختلفة: إجهاض آمن إلى LEGACY.
-            ClipReconcileExecutor.quietly { storage.inTransaction { rows.abortMigration(id) } }
-            ClipReconcileExecutor.quietly { enc.deleteTemp(dest) }
-            ClipReconcileExecutor.quietly { enc.delete(dest) }
-
-            return Outcome.ABORTED
-        }
-
-        // لا مصدر ولا وجهة صالحة: لا حذف ولا إجهاض (قد تكون آخر نسخة).
-        return Outcome.CORRUPT
     }
 
-    /** يفك الوجهة (أو المؤقت فيُنقل بعد التحقق) ويعيد نصها، أو null إن لم تكن صالحة لهذا السجل. */
-    private fun decodeDestination(id: Long, dest: String, fileIdHex: String?, k: ClipKeys): String? {
-        try {
-            if (!enc.exists(dest)) {
-                if (!enc.tempExists(dest)) {
+    /** يتحقق من HMAC القديم المسجل دون استخدام VMK أو أي تصريح DEK. */
+    private fun legacySourceMatchesHash(id: Long, text: String): Boolean = try {
+        storage.findAllByHash(legacyHasher(text)).any { it.id == id }
+    } catch (e: Exception) {
+        false
+    }
+
+    /** قراءة المصدر القديم كاملًا لمقطع واحد، مع رفض أي جسم يتجاوز حد نقاط Unicode الممكنة. */
+    private fun readLegacyBodyBytes(name: String): ByteArray? {
+        return try {
+            val source = legacyBodies.openSource(name) ?: return null
+            source.use {
+                if (it.length < 0L || it.length > ClipLimits.MAX_CODE_POINTS.toLong() * 4L || it.length > Int.MAX_VALUE.toLong()) {
                     return null
                 }
+                ClipStreams.readRange(it, 0L, it.length) { false }
+            }
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    /** يفك الوجهة (أو المؤقت بعد نقله ذريًا) إلى بايتاتها الأصلية للتحقق الكامل. */
+    private fun decodeDestinationBytes(id: Long, dest: String, fileIdHex: String?, k: ClipKeys): ByteArray? {
+        return try {
+            if (!enc.exists(dest)) {
+                if (!enc.tempExists(dest)) return null
 
                 val tempHeader = enc.peekHeader(dest, true)
+                if (tempHeader == null || tempHeader.clipId != id || tempHeader.fileIdHex != fileIdHex ||
+                    !tempHeader.sizeConsistent || tempHeader.plainLength > ClipLimits.MAX_CODE_POINTS.toLong() * 4L
+                ) return null
 
-                if (tempHeader == null || tempHeader.clipId != id || tempHeader.fileIdHex != fileIdHex) {
-                    return null
+                val bytes = enc.openTemp(dest, id, k.wrapper).use { source ->
+                    if (source.length < 0L || source.length > ClipLimits.MAX_CODE_POINTS.toLong() * 4L || source.length > Int.MAX_VALUE.toLong()) {
+                        return null
+                    }
+                    ClipStreams.readRange(source, 0L, source.length) { false } ?: return null
                 }
-
-                val tempText = enc.openTemp(dest, id, k.wrapper).use { source ->
-                    val bytes = ClipStreams.readRange(source, 0L, source.length) { false } ?: return null
-                    String(bytes, Charsets.UTF_8)
-                }
-
                 enc.commit(dest)
+                bytes
+            } else {
+                val header = enc.peekHeader(dest)
+                if (header == null || header.clipId != id || header.fileIdHex != fileIdHex ||
+                    !header.sizeConsistent || header.plainLength > ClipLimits.MAX_CODE_POINTS.toLong() * 4L
+                ) return null
 
-                return tempText
+                enc.open(dest, id, k.wrapper).use { source ->
+                    if (source.length < 0L || source.length > ClipLimits.MAX_CODE_POINTS.toLong() * 4L || source.length > Int.MAX_VALUE.toLong()) {
+                        return null
+                    }
+                    ClipStreams.readRange(source, 0L, source.length) { false }
+                }
             }
+        } catch (e: Exception) {
+            null
+        }
+    }
 
-            val header = enc.peekHeader(dest)
-
-            if (header == null || header.clipId != id || header.fileIdHex != fileIdHex || !header.sizeConsistent) {
-                return null
-            }
-
-            return enc.open(dest, id, k.wrapper).use { source ->
-                val bytes = ClipStreams.readRange(source, 0L, source.length) { false } ?: return null
-                String(bytes, Charsets.UTF_8)
-            }
-        } catch (e: IOException) {
-            return null
+    /** تحويل بيانات الوجهة الصارمة إلى نص لعمليات PENDING/CREATE. */
+    private fun decodeDestination(id: Long, dest: String, fileIdHex: String?, k: ClipKeys): String? {
+        val bytes = decodeDestinationBytes(id, dest, fileIdHex, k) ?: return null
+        return try {
+            Utf8.decodeStrict(bytes, 0, bytes.size)
+        } catch (e: Exception) {
+            null
+        } finally {
+            bytes.fill(0)
         }
     }
 

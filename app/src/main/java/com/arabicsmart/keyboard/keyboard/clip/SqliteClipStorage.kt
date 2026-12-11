@@ -11,9 +11,10 @@ import java.io.File
  * (SQLiteDatabase.openOrCreateDatabase(File)) فتبقى هي وملف journal بجوارها خارج
  * مجلد databases الافتراضي، وتُدار user_version يدويًا.
  */
-class SqliteClipStorage(dbFile: File) : ClipStorage, SecureRowStorage {
+class SqliteClipStorage(dbFile: File) : ClipStorage, SecureRowStorage, ClipMigrationMaintenance {
 
-    private val db: SQLiteDatabase = open(dbFile)
+    private val databaseFile = dbFile.absoluteFile
+    private val db: SQLiteDatabase = open(databaseFile)
 
     private fun open(file: File): SQLiteDatabase {
         file.parentFile?.mkdirs()
@@ -190,7 +191,20 @@ class SqliteClipStorage(dbFile: File) : ClipStorage, SecureRowStorage {
     }
 
     override fun delete(id: Long) {
-        db.delete("clips", "id = ?", arrayOf(id.toString()))
+        if (db.inTransaction) {
+            if (!enableAndVerifySecureDeleteOnCurrentTransaction()) {
+                throw IllegalStateException("secure_delete is unavailable on the active SQLite connection")
+            }
+            db.delete("clips", "id = ?", arrayOf(id.toString()))
+            return
+        }
+
+        inTransaction {
+            if (!enableAndVerifySecureDeleteOnCurrentTransaction()) {
+                throw IllegalStateException("secure_delete is unavailable on the active SQLite connection")
+            }
+            db.delete("clips", "id = ?", arrayOf(id.toString()))
+        }
     }
 
     override fun deleteAll() {
@@ -238,6 +252,155 @@ class SqliteClipStorage(dbFile: File) : ClipStorage, SecureRowStorage {
         }
     }
 
+
+    // ---------------- صيانة ترحيل B2-3 ----------------
+
+    /**
+     * تُنفَّذ قبل أي تحديث لصف LEGACY_PLAINTEXT. نفعّل secure_delete على هذا الاتصال فقط، ثم
+     * نتحقق من القيمة المقروءة وjournal_mode دون تغييره أو تفعيل WAL.
+     */
+    override fun prepareForLegacyMigration(): ClipMigrationDatabaseState? =
+        inspectMigrationDatabaseState(enableSecureDelete = true)
+
+    /**
+     * يجبر الفحص والقراءة على اتصال SQLite الأساسي نفسه: معاملة قصيرة تحجز الاتصال، ثم تُغلق
+     * قبل أي كتابة ملفات أو عملية VACUUM/checkpoint. لا نغيّر journal_mode في أي مسار.
+     */
+    private fun inspectMigrationDatabaseState(enableSecureDelete: Boolean): ClipMigrationDatabaseState? {
+        if (db.inTransaction) return null
+        return try {
+            db.beginTransaction()
+            try {
+                if (enableSecureDelete) db.execSQL("PRAGMA secure_delete=ON")
+                val secureDelete = db.rawQuery("PRAGMA secure_delete", null).use { cursor ->
+                    cursor.moveToFirst() && cursor.getInt(0) == 1
+                }
+                val journalMode = db.rawQuery("PRAGMA journal_mode", null).use { cursor ->
+                    if (cursor.moveToFirst()) cursor.getString(0).orEmpty().lowercase() else ""
+                }
+                db.setTransactionSuccessful()
+                ClipMigrationDatabaseState(secureDelete, journalMode)
+            } finally {
+                db.endTransaction()
+            }
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    /**
+     * يُستدعى بعد توقف المرور كله. لا يبدّل نمط السجل؛ وفي WAL لا ينفذ VACUUM إن كان checkpoint
+     * مشغولًا. كل الاستعلامات تغلق cursors قبل بدء VACUUM.
+     */
+    override fun compactAfterMigration(): ClipMigrationCompactionReport? {
+        if (db.inTransaction) return compactionReport(
+            journalMode = readJournalMode(),
+            vacuumAttempted = false,
+            vacuumSucceeded = false,
+            checkpointBeforeSucceeded = null,
+            checkpointAfterSucceeded = null,
+            blockedByTransaction = true,
+            secureDeleteEnabled = readSecureDelete()
+        )
+        val databaseState = inspectMigrationDatabaseState(enableSecureDelete = false) ?: return null
+        val mode = databaseState.journalMode
+        val secureDelete = databaseState.secureDeleteEnabled
+
+        if (!secureDelete || mode !in setOf("delete", "truncate", "persist", "wal")) {
+            return compactionReport(
+                mode, false, false, null, null, false, secureDelete
+            )
+        }
+
+        var checkpointBefore: Boolean? = null
+        if (mode == "wal") {
+            checkpointBefore = try {
+                checkpointTruncate()
+            } catch (e: Exception) {
+                false
+            }
+            if (checkpointBefore != true) {
+                return compactionReport(
+                    mode, false, false, checkpointBefore, null, false, secureDelete
+                )
+            }
+        }
+
+        val vacuumSucceeded = try {
+            if (db.inTransaction) false else {
+                db.execSQL("VACUUM")
+                true
+            }
+        } catch (e: Exception) {
+            false
+        }
+
+        var checkpointAfter: Boolean? = null
+        if (mode == "wal" && vacuumSucceeded) {
+            checkpointAfter = try {
+                checkpointTruncate()
+            } catch (e: Exception) {
+                false
+            }
+        }
+
+        return compactionReport(
+            mode,
+            vacuumAttempted = true,
+            vacuumSucceeded = vacuumSucceeded,
+            checkpointBeforeSucceeded = checkpointBefore,
+            checkpointAfterSucceeded = checkpointAfter,
+            blockedByTransaction = false,
+            secureDeleteEnabled = secureDelete
+        )
+    }
+
+    /** يثبت الحذف الآمن على اتصال الكتابة نفسه، ويُستدعى داخل معاملة التعديل فقط. */
+    private fun enableAndVerifySecureDeleteOnCurrentTransaction(): Boolean {
+        if (!db.inTransaction) return false
+        return try {
+            db.execSQL("PRAGMA secure_delete=ON")
+            db.rawQuery("PRAGMA secure_delete", null).use { cursor ->
+                cursor.moveToFirst() && cursor.getInt(0) == 1
+            }
+        } catch (e: Exception) {
+            false
+        }
+    }
+
+    private fun readSecureDelete(): Boolean = db.rawQuery("PRAGMA secure_delete", null).use { cursor ->
+        cursor.moveToFirst() && cursor.getInt(0) == 1
+    }
+
+    private fun readJournalMode(): String = db.rawQuery("PRAGMA journal_mode", null).use { cursor ->
+        if (cursor.moveToFirst()) cursor.getString(0).orEmpty().lowercase() else ""
+    }
+
+    private fun checkpointTruncate(): Boolean = db.rawQuery("PRAGMA wal_checkpoint(TRUNCATE)", null).use { cursor ->
+        cursor.moveToFirst() && cursor.getInt(0) == 0
+    }
+
+    private fun compactionReport(
+        journalMode: String,
+        vacuumAttempted: Boolean,
+        vacuumSucceeded: Boolean,
+        checkpointBeforeSucceeded: Boolean?,
+        checkpointAfterSucceeded: Boolean?,
+        blockedByTransaction: Boolean,
+        secureDeleteEnabled: Boolean
+    ): ClipMigrationCompactionReport = ClipMigrationCompactionReport(
+        journalMode = journalMode,
+        vacuumAttempted = vacuumAttempted,
+        vacuumSucceeded = vacuumSucceeded,
+        checkpointBeforeSucceeded = checkpointBeforeSucceeded,
+        checkpointAfterSucceeded = checkpointAfterSucceeded,
+        blockedByTransaction = blockedByTransaction,
+        secureDeleteEnabled = secureDeleteEnabled,
+        databaseBytes = databaseFile.length(),
+        journalBytes = File(databaseFile.path + "-journal").length(),
+        walBytes = File(databaseFile.path + "-wal").length(),
+        shmBytes = File(databaseFile.path + "-shm").length()
+    )
 
     // ---------------- SecureRowStorage (المخطط 3) ----------------
 
@@ -299,6 +462,10 @@ class SqliteClipStorage(dbFile: File) : ClipStorage, SecureRowStorage {
     }
 
     override fun beginMigration(id: Long, fileId: ByteArray, srcName: String, destName: String): Boolean {
+        if (!db.inTransaction) {
+            return inTransaction { beginMigration(id, fileId, srcName, destName) }
+        }
+        if (!enableAndVerifySecureDeleteOnCurrentTransaction()) return false
         val values = ContentValues()
         values.put("storage_state", StorageState.PENDING)
         values.put("pending_kind", PendingKind.MIGRATE)
@@ -309,17 +476,21 @@ class SqliteClipStorage(dbFile: File) : ClipStorage, SecureRowStorage {
         return db.update(
             "clips",
             values,
-            "id = ? AND storage_state = ?",
+            "id = ? AND storage_state = ? AND locked = 0",
             arrayOf(id.toString(), StorageState.LEGACY_PLAINTEXT.toString())
         ) > 0
     }
 
     override fun activateMigration(id: Long, metaBlob: ByteArray): Boolean {
+        if (!db.inTransaction) {
+            return inTransaction { activateMigration(id, metaBlob) }
+        }
+        if (!enableAndVerifySecureDeleteOnCurrentTransaction()) return false
         // body_file ← pending_dest قبل تفريغ pending_* (كل التعيينات تقرأ القيم القديمة للصف).
         val sql = "UPDATE clips SET storage_state = 2, pending_kind = 0, format_version = 1, " +
             "body_file = pending_dest, meta_blob = ?, line_count = 0, char_count = 0, byte_count = 0, " +
             "content_hash = '', preview = '', preview_tail = '', pending_src = NULL, pending_dest = NULL " +
-            "WHERE id = ? AND storage_state = 1 AND pending_kind = 2 AND pending_dest IS NOT NULL"
+            "WHERE id = ? AND storage_state = 1 AND pending_kind = 2 AND pending_dest IS NOT NULL AND locked = 0"
 
         db.compileStatement(sql).use { statement ->
             statement.bindBlob(1, metaBlob)

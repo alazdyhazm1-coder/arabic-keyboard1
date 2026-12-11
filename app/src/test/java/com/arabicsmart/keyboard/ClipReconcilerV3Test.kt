@@ -122,6 +122,26 @@ class ClipReconcilerV3Test {
     }
 
     @Test
+    fun aPendingMigrationWithoutItsLegacySourceIsNeverAbortedEvenWhenNoDestinationExists() {
+        val pending = row(
+            41,
+            StorageState.PENDING,
+            PendingKind.MIGRATE,
+            body = "c41.txt",
+            src = "c41.txt",
+            dest = "e41.enc",
+            fileId = "ab"
+        )
+
+        val result = plan(listOf(pending), legacyFiles = emptyList(), encFiles = emptyList())
+
+        assertTrue(result.abortMigrations.isEmpty())
+        assertTrue(result.needsKey.isEmpty())
+        assertEquals(ClipReconcilerV3.Finding.Kind.PENDING_CORRUPT, result.findings.single().kind)
+        assertEquals("c41.txt", result.findings.single().name)
+    }
+
+    @Test
     fun aPendingMigrationKeepsItsLegacySourceAndAbortsOnlyWithoutAnyDestination() {
         val r = row(1, StorageState.PENDING, PendingKind.MIGRATE, body = "c1.txt", src = "c1.txt", dest = "e1.enc", fileId = "aa")
         val withSource = listOf(legacy("c1.txt"))

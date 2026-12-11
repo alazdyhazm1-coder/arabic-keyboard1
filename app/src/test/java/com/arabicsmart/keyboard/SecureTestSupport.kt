@@ -3,6 +3,9 @@ package com.arabicsmart.keyboard
 import com.arabicsmart.keyboard.clip.BodyFormat
 import com.arabicsmart.keyboard.clip.ClipAction
 import com.arabicsmart.keyboard.clip.ClipMeta
+import com.arabicsmart.keyboard.clip.ClipMigrationCompactionReport
+import com.arabicsmart.keyboard.clip.ClipMigrationDatabaseState
+import com.arabicsmart.keyboard.clip.ClipMigrationMaintenance
 import com.arabicsmart.keyboard.clip.ClipStorage
 import com.arabicsmart.keyboard.clip.ContentUpdate
 import com.arabicsmart.keyboard.clip.NewRow
@@ -13,7 +16,7 @@ import com.arabicsmart.keyboard.clip.StorageState
 import java.io.File
 
 /** تخزين وهمي في الذاكرة يحاكي دلالات SQLite للمخطط 3 (إخفاء PENDING/إنشاء وشروط الانتقال). */
-class MemorySecureStorage : ClipStorage, SecureRowStorage {
+class MemorySecureStorage : ClipStorage, SecureRowStorage, ClipMigrationMaintenance {
 
     private class Row(
         var meta: ClipMeta,
@@ -25,6 +28,7 @@ class MemorySecureStorage : ClipStorage, SecureRowStorage {
 
     private val rows = LinkedHashMap<Long, Row>()
     private var nextId = 1L
+    var migrationDatabaseState = ClipMigrationDatabaseState(secureDeleteEnabled = true, journalMode = "delete")
 
     private fun hidden(m: ClipMeta) = m.storageState == StorageState.PENDING && m.pendingKind == PendingKind.CREATE
 
@@ -136,6 +140,23 @@ class MemorySecureStorage : ClipStorage, SecureRowStorage {
 
     override fun <T> inTransaction(block: () -> T): T = block()
 
+    override fun prepareForLegacyMigration(): ClipMigrationDatabaseState = migrationDatabaseState
+
+    override fun compactAfterMigration(): ClipMigrationCompactionReport =
+        ClipMigrationCompactionReport(
+            journalMode = "delete",
+            vacuumAttempted = true,
+            vacuumSucceeded = true,
+            checkpointBeforeSucceeded = null,
+            checkpointAfterSucceeded = null,
+            blockedByTransaction = false,
+            secureDeleteEnabled = true,
+            databaseBytes = 0L,
+            journalBytes = 0L,
+            walBytes = 0L,
+            shmBytes = 0L
+        )
+
     // ---------------- SecureRowStorage ----------------
 
     override fun reserveCreate(now: Long, fileId: ByteArray, destName: String, locked: Boolean): Long {
@@ -190,7 +211,7 @@ class MemorySecureStorage : ClipStorage, SecureRowStorage {
     override fun beginMigration(id: Long, fileId: ByteArray, srcName: String, destName: String): Boolean {
         val row = rows[id] ?: return false
 
-        if (row.meta.storageState != StorageState.LEGACY_PLAINTEXT) {
+        if (row.meta.storageState != StorageState.LEGACY_PLAINTEXT || row.meta.locked) {
             return false
         }
 
@@ -210,7 +231,7 @@ class MemorySecureStorage : ClipStorage, SecureRowStorage {
         val row = rows[id] ?: return false
         val dest = row.meta.pendingDest
 
-        if (row.meta.storageState != StorageState.PENDING || row.meta.pendingKind != PendingKind.MIGRATE || dest == null) {
+        if (row.meta.storageState != StorageState.PENDING || row.meta.pendingKind != PendingKind.MIGRATE || dest == null || row.meta.locked) {
             return false
         }
 

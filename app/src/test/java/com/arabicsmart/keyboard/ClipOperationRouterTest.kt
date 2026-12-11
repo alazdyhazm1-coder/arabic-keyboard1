@@ -531,6 +531,23 @@ class ClipOperationRouterTest {
     }
 
     @Test
+    fun migrationCandidatesIncludePinnedLegacyAndExcludeLockedOrNonLegacyRows() {
+        val f = Fixture()
+        val pinned = f.legacyClip("pinned legacy")
+        val ordinary = f.legacyClip("ordinary legacy")
+        val locked = f.legacyClip("locked legacy")
+
+        f.storage.setPinned(pinned, true, 2)
+        f.storage.setLockedAndWrap(locked, true, null)
+        f.start()
+        val active = saved(f.router.saveFromEditor("active row"))
+
+        assertEquals(listOf(pinned, ordinary), f.router.legacyMigrationCandidates())
+        assertFalse(f.router.legacyMigrationCandidates().contains(locked))
+        assertFalse(f.router.legacyMigrationCandidates().contains(active))
+    }
+
+    @Test
     fun editingALegacyClipAfterTheVaultStartsMigratesOnlyThatClip() {
         val f = Fixture()
         val one = f.legacyClip("one")

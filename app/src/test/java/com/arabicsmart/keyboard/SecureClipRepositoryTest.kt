@@ -1,5 +1,8 @@
 package com.arabicsmart.keyboard
 
+import com.arabicsmart.keyboard.clip.UnicodeText
+import com.arabicsmart.keyboard.clip.NewRow
+import com.arabicsmart.keyboard.clip.ClipLimits
 import com.arabicsmart.keyboard.clip.BodyFormat
 import com.arabicsmart.keyboard.clip.ClipAccessAuthority
 import com.arabicsmart.keyboard.clip.ClipAccessDeniedException
@@ -615,6 +618,58 @@ class SecureClipRepositoryTest {
     }
 
     @Test
+    fun migrationFailsClosedWhenSecureDeleteCannotBeVerified() {
+        val f = Fixture()
+        val id = f.legacyClip("do not modify without secure_delete")
+        val oldName = f.storage.get(id)!!.bodyFile
+        f.storage.migrationDatabaseState = com.arabicsmart.keyboard.clip.ClipMigrationDatabaseState(
+            secureDeleteEnabled = false,
+            journalMode = "delete"
+        )
+
+        assertEquals(MigrateResult.Failed, f.secure().migrateOne(id, session))
+        assertEquals(StorageState.LEGACY_PLAINTEXT, f.storage.get(id)!!.storageState)
+        assertEquals("do not modify without secure_delete", f.legacyBodies.readText(oldName))
+        assertTrue(f.encFiles().isEmpty())
+    }
+
+    @Test
+    fun migrationFailsClosedForAnUnsupportedJournalModeWithoutChangingIt() {
+        val f = Fixture()
+        val id = f.legacyClip("unsupported journal mode")
+        val oldName = f.storage.get(id)!!.bodyFile
+        f.storage.migrationDatabaseState = com.arabicsmart.keyboard.clip.ClipMigrationDatabaseState(
+            secureDeleteEnabled = true,
+            journalMode = "off"
+        )
+
+        assertEquals(MigrateResult.Failed, f.secure().migrateOne(id, session))
+        assertEquals(StorageState.LEGACY_PLAINTEXT, f.storage.get(id)!!.storageState)
+        assertEquals("unsupported journal mode", f.legacyBodies.readText(oldName))
+        assertTrue(f.encFiles().isEmpty())
+    }
+
+    @Test
+    fun lockingDuringOneClipAbortsThatClipAndPreservesTheLegacySource() {
+        val f = Fixture()
+        val liveSession = newSession()
+        val id = f.legacyClip("preserve while locking")
+        val oldName = f.storage.get(id)!!.bodyFile
+        val repo = f.secure(StepHook { point ->
+            if (point == SecurePoints.MIG_AFTER_VERIFY) liveSession.close()
+        })
+
+        assertEquals(
+            MigrateResult.Denied(ClipAccessDeniedException.Reason.NO_SESSION),
+            repo.migrateOne(id, liveSession)
+        )
+        assertEquals(StorageState.LEGACY_PLAINTEXT, f.storage.get(id)!!.storageState)
+        assertEquals("preserve while locking", f.legacyBodies.readText(oldName))
+        assertTrue(f.encFiles().isEmpty())
+        assertTrue(f.tmpFiles().isEmpty())
+    }
+
+    @Test
     fun migrationRefusesWithoutASessionAndForNonLegacyRows() {
         val f = Fixture()
         val id = f.legacyClip("legacy")
@@ -705,6 +760,158 @@ class SecureClipRepositoryTest {
         assertEquals(StorageState.LEGACY_PLAINTEXT, f.storage.get(id)!!.storageState)
         assertEquals(text, f.legacyRepo.readText(id))
         assertTrue(f.encFiles().isEmpty())
+    }
+
+    @Test
+    fun aPendingMigrationWithMissingSourceIsNotPromotedEvenWhenDestinationDecrypts() {
+        val f = Fixture()
+        val text = "source must be present for complete comparison"
+        val id = f.legacyClip(text)
+        val oldName = f.storage.get(id)!!.bodyFile
+
+        crashDuring { f.secure(crashAt(SecurePoints.MIG_AFTER_COMMIT)).migrateOne(id, session) }
+        f.legacyBodies.deleteBody(oldName)
+        f.now += 120_000L
+
+        val report = f.secure().reconcile(session)!!
+        val pending = f.storage.getIncludingHidden(id)!!
+
+        assertTrue(report.corrupt.contains(id))
+        assertEquals(StorageState.PENDING, pending.storageState)
+        assertEquals(PendingKind.MIGRATE, pending.pendingKind)
+        assertTrue(f.encFiles().isNotEmpty())
+        assertNull(f.legacyBodies.readText(oldName))
+    }
+
+    @Test
+    fun aLockedPendingMigrationIsDeferredWithoutAbortingOrDeletingItsSource() {
+        val f = Fixture()
+        val id = f.legacyClip("locked pending source")
+        val oldName = f.storage.get(id)!!.bodyFile
+        val fileId = ByteArray(16) { (it + 3).toByte() }
+        val destination = f.enc.newFileName()
+
+        assertTrue(f.storage.inTransaction {
+            f.storage.beginMigration(id, fileId, oldName, destination)
+        })
+        assertTrue(f.storage.setLockedAndWrap(id, true, ByteArray(48) { 7 }))
+        f.now += 120_000L
+
+        val report = f.secure().reconcile(session)!!
+        val pending = f.storage.getIncludingHidden(id)!!
+
+        assertTrue(report.deferred.contains(id))
+        assertTrue(report.aborted.isEmpty())
+        assertEquals(StorageState.PENDING, pending.storageState)
+        assertEquals(PendingKind.MIGRATE, pending.pendingKind)
+        assertEquals("locked pending source", f.legacyBodies.readText(oldName))
+        assertTrue(f.encFiles().isEmpty())
+    }
+
+    @Test
+    fun pendingMigrationComparesExactBytesInsteadOfReplacementDecodedText() {
+        val f = Fixture()
+        val id = f.legacyClip("temporary source")
+        val oldName = f.storage.get(id)!!.bodyFile
+        val sourceBytes = byteArrayOf(0xFF.toByte(), 0x28)
+        val destinationBytes = byteArrayOf(0xC3.toByte(), 0x28)
+        val fileId = ByteArray(16) { (it + 1).toByte() }
+        val destination = f.enc.newFileName()
+
+        // هذان التسلسلان غير صالحين UTF-8 لكن فكهما الاعتيادي قد ينتج النص البديل نفسه.
+        // نضع السجل في PENDING يدويًا لمحاكاة انقطاع قديم بين الكتابة والمصالحة.
+        assertTrue(f.storage.inTransaction {
+            f.storage.beginMigration(id, fileId, oldName, destination)
+        })
+        f.legacyBodies.openSource(oldName)!!.close()
+        File(f.root, "bodies/$oldName").writeBytes(sourceBytes)
+
+        f.authority.keysForNew(id, session, null).use { keys ->
+            f.enc.writeTemp(destination, id, fileId, destinationBytes, keys.wrapper)
+            f.enc.commit(destination)
+        }
+
+        f.now += 120_000L
+        val report = f.secure().reconcile(session)!!
+
+        // فك UTF-8 الاعتيادي قد يساوي النص البديل نفسه، لكن HMAC المصدر لم يعد صالحًا؛
+        // لذلك لا يجوز إجهاض PENDING أو حذف الوجهة أو إعلان LEGACY بالاستناد إلى نص تالف.
+        assertTrue(report.corrupt.contains(id))
+        assertTrue(report.aborted.isEmpty())
+        assertEquals(StorageState.PENDING, f.storage.getIncludingHidden(id)!!.storageState)
+        assertEquals(PendingKind.MIGRATE, f.storage.getIncludingHidden(id)!!.pendingKind)
+        assertTrue(File(f.root, "bodies/$oldName").readBytes().contentEquals(sourceBytes))
+        assertEquals(1, f.encFiles().size)
+    }
+
+    @Test
+    fun migrationRejectsReadableLegacyBodyWhoseStoredHashDoesNotMatch() {
+        val f = Fixture()
+        val id = f.legacyClip("original trusted body")
+        val oldName = f.storage.get(id)!!.bodyFile
+        // نفس عدد البايتات حتى يصل الاختبار إلى فحص HMAC لا إلى فحص byte_count فقط.
+        val corrupted = "X".repeat("original trusted body".length).toByteArray(Charsets.UTF_8)
+        File(f.root, "bodies/$oldName").writeBytes(corrupted)
+
+        assertEquals(MigrateResult.Failed, f.secure().migrateOne(id, session))
+        assertEquals(StorageState.LEGACY_PLAINTEXT, f.storage.get(id)!!.storageState)
+        assertTrue(File(f.root, "bodies/$oldName").readBytes().contentEquals(corrupted))
+        assertTrue(f.encFiles().isEmpty())
+        assertTrue(f.tmpFiles().isEmpty())
+    }
+
+    @Test
+    fun migrationPreservesAllUserMetadataAndArabicUnicodeExactly() {
+        val f = Fixture()
+        val text = "العَرَبِيَّة\nسطر ثانٍ 👨‍👩‍👧‍👦 🌍‍🚀 — علاماتٌ وتشكيل"
+        val id = f.legacyClip(text)
+        f.storage.setPinned(id, true, 3)
+        f.storage.recordAction(id, ClipAction.COPY, 77_777L)
+        f.storage.touch(id, 88_888L)
+        val before = f.storage.get(id)!!
+
+        assertEquals(MigrateResult.Migrated, f.secure().migrateOne(id, session))
+        val after = f.storage.get(id)!!
+
+        assertEquals(StorageState.ACTIVE, after.storageState)
+        assertEquals(before.id, after.id)
+        assertEquals(before.createdAt, after.createdAt)
+        assertEquals(before.updatedAt, after.updatedAt)
+        assertEquals(before.pinned, after.pinned)
+        assertEquals(before.pinPos, after.pinPos)
+        assertEquals(before.lastAction, after.lastAction)
+        assertEquals(before.lastActionAt, after.lastActionAt)
+        assertEquals(text, f.secure().readText(id, session))
+    }
+
+    @Test
+    fun migrationRejectsAnOversizedLegacyClipWithoutChangingItsSource() {
+        val f = Fixture()
+        val text = "x\n".repeat(ClipLimits.MAX_LINES + 1)
+        val stats = ClipLimits.statsOf(text)
+        val temp = f.legacyBodies.writeTemp(text)
+        val body = f.legacyBodies.newFinalName()
+        f.legacyBodies.commitTemp(temp, body)
+        val hash = ClipHasher(ByteArray(32) { 3 }).hash(text)
+        val id = f.storage.insert(
+            NewRow(
+                createdAt = f.now,
+                updatedAt = f.now,
+                lineCount = stats.lines,
+                charCount = stats.codePoints,
+                byteCount = stats.bytes,
+                hash = hash,
+                preview = UnicodeText.preview(text),
+                bodyFile = body,
+                previewTail = null
+            )
+        )
+
+        assertEquals(MigrateResult.Rejected(ClipLimits.Violation.TOO_MANY_LINES), f.secure().migrateOne(id, session))
+        assertEquals(StorageState.LEGACY_PLAINTEXT, f.storage.get(id)!!.storageState)
+        assertEquals(text, f.legacyBodies.readText(body))
+        assertTrue(f.encFiles().isEmpty())
+        assertTrue(f.tmpFiles().isEmpty())
     }
 
     // ---------------- سلامة المصالحة ----------------

@@ -8,7 +8,7 @@ import java.io.IOException
  *
  *  - LEGACY_PLAINTEXT قبل تهيئة الخزنة: ClipRepository كما كان تمامًا.
  *  - LEGACY_PLAINTEXT بعد التهيئة: القراءة من المصدر القديم؛ لا كتابة نصية جديدة؛ تعديل جسم قديم = ترحيل ذلك
- *    المقطع وحده (SecureClipRepository.migrateOne) ثم تعديل مشفر. لا مسح جماعي (B2-3).
+ *    المقطع وحده (SecureClipRepository.migrateOne) ثم تعديل مشفر؛ ينسق B2-3 الترحيل المتسلسل من ClipManager.
  *  - ACTIVE: كل قراءة/فتح/تحديث جسم عبر SecureClipRepository بجلسة صالحة حصريًا.
  *  - PENDING: مخفي عن العرض والعمليات العادية؛ تتولاه المصالحة وحدها (لا تحويل بالتخمين).
  *  - الخزنة مهيأة ولا جلسة: رفض مغلق (Denied/استثناء) دون رجوع إلى plaintext.
@@ -187,6 +187,7 @@ class ClipOperationRouter(
 
         when (val migrated = secure.migrateOne(id, gate.session())) {
             is MigrateResult.Migrated -> Unit
+            is MigrateResult.Rejected -> return UpdateResult.Rejected(migrated.violation)
             is MigrateResult.Denied -> return UpdateResult.Denied(migrated.reason)
             is MigrateResult.NotMigratable -> return UpdateResult.Failed
             is MigrateResult.Failed -> return UpdateResult.Failed
@@ -295,14 +296,47 @@ class ClipOperationRouter(
     override fun rowIds(): Set<Long> = legacy.rowIds()
 
     override fun reconcile() {
-        if (legacyOnly()) {
+        // قبل تهيئة الخزنة لا توجد حالات V3: نحافظ على المصالحة القديمة حرفيًا.
+        // بعد التهيئة نستخدم deep reconcile حتى لو كانت كل الصفوف ما تزال LEGACY.
+        if (!gate.encryptionStarted() && legacyOnly()) {
             legacy.reconcile()
-
             return
         }
 
-        secure.reconcile(gate.session())
+        if (secure.reconcile(gate.session()) == null) {
+            throw IOException("secure clipboard reconciliation could not be completed")
+        }
     }
+
+    // ---------------- ترحيل B2-3 ----------------
+
+    override fun migrationSessionOpen(): Boolean {
+        if (!gate.encryptionStarted()) return false
+        return gate.session()?.isOpen == true
+    }
+
+    override fun legacyMigrationCandidates(): List<Long> =
+        storage.allIncludingHidden()
+            .asSequence()
+            .filter {
+                it.storageState == StorageState.LEGACY_PLAINTEXT &&
+                    it.formatVersion == BodyFormat.LEGACY_UTF8 &&
+                    !it.locked
+            }
+            .map { it.id }
+            .sorted()
+            .toList()
+
+    override fun migrateLegacyOne(id: Long): MigrateResult {
+        if (!migrationSessionOpen()) {
+            return MigrateResult.Denied(ClipAccessDeniedException.Reason.NO_SESSION)
+        }
+        // session() تؤخذ من VaultManager عند التنفيذ، ولا تُحفظ في المنسق أو بين المقاطع.
+        return secure.migrateOne(id, gate.session())
+    }
+
+    override fun compactAfterMigration(): ClipMigrationCompactionReport? =
+        secure.compactAfterMigration()
 
     override fun backfillPreviewTails(): Int = legacy.backfillPreviewTails()
 }

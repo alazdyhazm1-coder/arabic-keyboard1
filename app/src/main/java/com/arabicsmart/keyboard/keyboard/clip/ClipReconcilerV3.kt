@@ -10,8 +10,9 @@ package com.arabicsmart.keyboard.clip
  *  - ACTIVE: لا يُحذف سجله ولا ملفه المشفر أبدًا؛ المفقود/التالف يُبلَّغ فقط.
  *  - PENDING/إنشاء: بلا ملف وبلا مؤقت وبعد مهلة ⇒ يُحذف السجل المعلق فقط؛ وبوجود ملف أو مؤقت ⇒
  *    يحتاج تحققًا بمفتاح ([Plan.needsKey]) ولا يُحذف.
- *  - PENDING/ترحيل: المصدر القديم يبقى دائمًا؛ بلا وجهة ولا مؤقت وبعد مهلة ⇒ إجهاض آمن إلى LEGACY؛
- *    وبوجودهما ⇒ يحتاج مفتاحًا.
+ *  - PENDING/ترحيل: المصدر القديم يبقى دائمًا؛ بلا وجهة ولا مؤقت وبعد مهلة ⇒ إجهاض آمن إلى LEGACY
+ *    فقط إذا كان المصدر الأصلي موجودًا؛ إذا غاب المصدر يُسجَّل فساد وتبقى PENDING دون تخمين؛
+ *    وبوجود الوجهة أو المؤقت ⇒ يحتاج مفتاحًا.
  *  - الملفات اليتيمة: ملف مشفر بترويسة صالحة لا يشير إليه أي سجل (ولا وجهة معلقة) وبعد مهلة ⇒ يُحذف؛
  *    ملف غير معروف/ترويسته غير صالحة لا يُحذف ويُبلَّغ. المؤقتات التي لا يملكها سجل معلق وبعد مهلة تُحذف.
  */
@@ -109,9 +110,15 @@ object ClipReconcilerV3 {
                             needsKey.add(row.id)
                         }
                     } else if (row.pendingKind == PendingKind.MIGRATE) {
+                        val sourceName = row.pendingSource ?: row.bodyFile
+                        val sourcePresent = sourceName in legacyBodies
                         if (!destPresent && !tempPresent) {
-                            if (old) {
+                            if (old && sourcePresent) {
+                                // لا نرجع إلى LEGACY إلا إذا كان الملف الأصلي ما زال موجودًا.
                                 abortMigrations.add(row.id)
+                            } else if (!sourcePresent) {
+                                // غياب المصدر يمنع التخمين أو إسقاط سجل قد يحمل آخر نسخة.
+                                findings.add(Finding(Finding.Kind.PENDING_CORRUPT, row.id, sourceName))
                             }
                         } else {
                             needsKey.add(row.id)
