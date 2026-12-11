@@ -1,6 +1,8 @@
 package com.arabicsmart.keyboard.settings
 
 import android.app.Activity
+import android.graphics.Color
+import android.graphics.drawable.ColorDrawable
 import android.content.Intent
 import android.os.Build
 import android.os.Bundle
@@ -19,6 +21,7 @@ import com.arabicsmart.keyboard.vault.DeviceAuth
 import com.arabicsmart.keyboard.vault.PinKdf
 import com.arabicsmart.keyboard.vault.VaultError
 import com.arabicsmart.keyboard.vault.VaultManager
+import com.arabicsmart.keyboard.vault.VaultImeBridge
 import com.arabicsmart.keyboard.vault.VaultOutcome
 import com.arabicsmart.keyboard.vault.VaultPaths
 import com.arabicsmart.keyboard.vault.VaultPhase
@@ -44,20 +47,53 @@ class ProtectionActivity : Activity() {
     private var busy = false
     private var pending: PendingAuth? = null
     private var authSignal: CancellationSignal? = null
+    private var imeResetHost = false
+    private var imeResetStarted = false
+    private var imeResetCompleted = false
+    private var imeResetRequestId = 0L
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
         window.setFlags(WindowManager.LayoutParams.FLAG_SECURE, WindowManager.LayoutParams.FLAG_SECURE)
-        title = ProtectionMessages.TITLE
 
         manager = VaultManager.get(this)
+        imeResetHost = intent?.action == VaultImeBridge.ACTION_DEVICE_VERIFIED_RESET
+        if (imeResetHost) {
+            window.requestFeature(android.view.Window.FEATURE_NO_TITLE)
+        } else {
+            title = ProtectionMessages.TITLE
+        }
+        if (imeResetHost) {
+            imeResetRequestId = intent.getLongExtra(VaultImeBridge.EXTRA_REQUEST_ID, 0L)
+        }
 
         content = LinearLayout(this)
         content.orientation = LinearLayout.VERTICAL
 
         val pad = (20 * resources.displayMetrics.density).toInt()
         content.setPadding(pad, pad, pad, pad)
+
+        if (imeResetHost) {
+            content.gravity = Gravity.CENTER
+            val status = TextView(this).apply {
+                text = "جارٍ التحقق من قفل الجهاز…"
+                textSize = 14f
+                gravity = Gravity.CENTER
+            }
+            content.addView(status)
+            actionBar?.hide()
+            window.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+            window.addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
+            window.attributes = window.attributes.apply {
+                width = (300 * resources.displayMetrics.density).toInt()
+                height = WindowManager.LayoutParams.WRAP_CONTENT
+                gravity = Gravity.CENTER
+                dimAmount = 0.28f
+            }
+            setContentView(content)
+            return
+        }
 
         val scroll = ScrollView(this)
         scroll.addView(content)
@@ -67,18 +103,36 @@ class ProtectionActivity : Activity() {
     override fun onResume() {
         super.onResume()
 
+        if (imeResetHost) {
+            if (!imeResetStarted) {
+                imeResetStarted = true
+                if (VaultImeBridge.hasPendingReset(imeResetRequestId)) {
+                    startAuth("تأكيد قفل الجهاز لإعادة تعيين الرقم السري")
+                } else {
+                    completeImeReset(AuthOutcome.CANCELED)
+                }
+            }
+            return
+        }
+
         manager.refresh { outcome -> onState(outcome.state) }
     }
 
     override fun onStop() {
-        authSignal?.cancel()
-        authSignal = null
+        // مضيف مصادقة API 29 يحتاج البقاء حيًا حتى عودة نتيجة KeyguardManager.
+        if (!imeResetHost) {
+            authSignal?.cancel()
+            authSignal = null
+        }
 
         super.onStop()
     }
 
     override fun onDestroy() {
         wipePending()
+        if (imeResetHost && !imeResetCompleted && !isChangingConfigurations) {
+            completeImeReset(AuthOutcome.CANCELED)
+        }
 
         super.onDestroy()
     }
@@ -292,8 +346,20 @@ class ProtectionActivity : Activity() {
         startActivityForResult(intent, REQ_AUTH)
     }
 
+    private fun completeImeReset(outcome: AuthOutcome) {
+        if (imeResetCompleted) return
+        imeResetCompleted = true
+        VaultImeBridge.finishAuthentication(this, imeResetRequestId, outcome)
+        finish()
+    }
+
     private fun onAuthOutcome(outcome: AuthOutcome) {
         authSignal = null
+
+        if (imeResetHost) {
+            completeImeReset(outcome)
+            return
+        }
 
         val request = pending
 

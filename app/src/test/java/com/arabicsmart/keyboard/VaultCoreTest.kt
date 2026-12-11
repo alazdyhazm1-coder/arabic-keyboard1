@@ -324,15 +324,15 @@ class VaultCoreTest {
         val core = core()
         setupVault(core)
 
-        repeat(6) {
+        repeat(3) {
             try {
                 core.unlockWithPin(pin("000000"))
             } catch (e: VaultException) {
-                // متوقع.
+                // متوقع: المحاولة الثالثة تبدأ الحظر الزمني.
             }
         }
 
-        assertTrue(guard().snapshot().failures >= 5)
+        assertEquals(3, guard().snapshot().failures)
 
         core.resetPin(device, pin("999999"))
 
@@ -496,6 +496,10 @@ class VaultCoreTest {
         assertTrue(pepper.exists())
         assertArrayEquals(probe, pepper.hmac(ByteArray(4)))
         assertArrayEquals(snapshot, store.data)
+        assertEquals(VaultError.LOCKED_OUT, errorOf { core.unlockWithPin(pin("123456")) })
+
+        // المحاولة الثالثة تبدأ مهلة 30 ثانية؛ لا يُسمح بتجاوزها حتى بالرقم الصحيح.
+        clock.now += 30_000L
         assertTrue(sameVmk(original, core.unlockWithPin(pin("123456"))))
     }
 
@@ -506,11 +510,11 @@ class VaultCoreTest {
         val core = core()
         setupVault(core)
 
-        repeat(5) {
+        repeat(3) {
             assertEquals(VaultError.WRONG_PIN, errorOf { core.unlockWithPin(pin("000000")) })
         }
 
-        // الخامسة فاشلة ⇒ تأخير 30 ثانية؛ حتى الرقم الصحيح يُرفض أثناءه.
+        // الثالثة فاشلة ⇒ تأخير 30 ثانية؛ حتى الرقم الصحيح يُرفض أثناءه.
         val locked = try {
             core.unlockWithPin(pin("123456"))
             null

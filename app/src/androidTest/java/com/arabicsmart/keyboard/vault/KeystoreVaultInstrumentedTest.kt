@@ -243,7 +243,8 @@ class KeystoreVaultInstrumentedTest {
     fun wrongPinsNeverDeleteOrRegenerateRealKeystoreKeys() {
         val dir = tempDir()
         val core = realCore(dir)
-        val original = core.setup("123456".toCharArray(), SoftDevice())
+        val device = SoftDevice()
+        val original = core.setup("123456".toCharArray(), device)
         val pepperBefore = pepper().hmac("probe".toByteArray())
         val attemptsBefore = attempts().hmac("probe".toByteArray())
         val record = File(dir, "vault.bin").readBytes()
@@ -255,7 +256,8 @@ class KeystoreVaultInstrumentedTest {
         assertArrayEquals(pepperBefore, pepper().hmac("probe".toByteArray()))
         assertArrayEquals(attemptsBefore, attempts().hmac("probe".toByteArray()))
         assertArrayEquals(record, File(dir, "vault.bin").readBytes())
-        assertTrue(sameVmk(original, core.unlockWithPin("123456".toCharArray())))
+        assertEquals(VaultError.LOCKED_OUT, errorOf { core.unlockWithPin("123456".toCharArray()) })
+        assertTrue(sameVmk(original, core.unlockWithDevice(device)))
     }
 
     @Test
@@ -265,7 +267,7 @@ class KeystoreVaultInstrumentedTest {
 
         core.setup("123456".toCharArray(), SoftDevice())
 
-        repeat(5) {
+        repeat(3) {
             assertEquals(VaultError.WRONG_PIN, errorOf { core.unlockWithPin("000000".toCharArray()) })
         }
 

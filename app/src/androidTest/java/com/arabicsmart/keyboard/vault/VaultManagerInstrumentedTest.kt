@@ -204,7 +204,7 @@ class VaultManagerInstrumentedTest {
         assertEquals(VaultPhase.LOCKED, call { restarted.refresh(it) }.state.phase)
         assertNull(restarted.currentSession())
 
-        repeat(5) {
+        repeat(3) {
             assertEquals(VaultError.WRONG_PIN, call { restarted.unlock("000000".toCharArray(), it) }.error)
         }
 

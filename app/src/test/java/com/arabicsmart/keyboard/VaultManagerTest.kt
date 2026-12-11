@@ -310,7 +310,7 @@ class VaultManagerTest {
 
         val m = env.manager()
 
-        repeat(5) {
+        repeat(3) {
             val outcome = call { m.unlock(pin("000000"), it) }
 
             assertEquals(VaultError.WRONG_PIN, outcome.error)

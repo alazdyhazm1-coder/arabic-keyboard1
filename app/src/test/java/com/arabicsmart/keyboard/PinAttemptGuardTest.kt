@@ -112,7 +112,7 @@ class PinAttemptGuardTest {
     fun aCorrectPinResetsTheCounter() {
         val g = guard()
 
-        repeat(5) { wrong(g) }
+        repeat(3) { wrong(g) }
 
         assertEquals(VaultError.LOCKED_OUT, wrong(g).error)
 
@@ -215,7 +215,7 @@ class PinAttemptGuardTest {
     fun aModifiedRecordIsTreatedAsTheMaximumDelayNotAReset() {
         val g = guard()
 
-        repeat(5) { wrong(g) }
+        repeat(3) { wrong(g) }
 
         val tampered = storage.data!!.copyOf()
         // محاولة تصفير العداد بتحرير الحقل (بايتات 5..8) دون إعادة حساب HMAC.
@@ -292,7 +292,7 @@ class PinAttemptGuardTest {
     fun replacingTheFileWithAnOlderSignedRecordIsAKnownLimitation() {
         val g = guard()
 
-        repeat(6) { wrong(g) }
+        repeat(3) { wrong(g) }
 
         val before = storage.data!!.copyOf()
         val older = MemoryAttemptStorage()
