@@ -25,15 +25,14 @@ import com.arabicsmart.keyboard.vault.VaultPhase
 import com.arabicsmart.keyboard.vault.VaultState
 
 /**
- * شاشة الخزنة (8.2-B2-1): إعداد الرقم السري وتأكيده، الفتح، القفل، تغيير الرقم بطلب القديم، وإعادة
- * التعيين بمصادقة الجهاز. تعرض «حالة الخزنة» و«حماية محتويات الحافظة» في سطرين منفصلين؛ الثانية غير
- * مفعّلة في هذه الدفعة. لا تلمس ClipManager ولا المستودع.
+ * شاشة إدارة الخزنة: إعداد الرقم السري وتأكيده، القفل اليدوي، وتغيير الرقم أثناء فتح الجلسة.
+ * فتح الخزنة وإعادة تعيين الرقم المنسي من واجهة PIN المدمجة داخل لوحة المفاتيح. لا تلمس ClipManager ولا المستودع.
  *
  * الرقم السري يُقرأ إلى CharArray ويُمسح بعد الاستعمال (لا String)، ولا يدخل Bundle؛ والنافذة FLAG_SECURE.
  */
 class ProtectionActivity : Activity() {
 
-    private enum class AuthAction { SETUP, RESET }
+    private enum class AuthAction { SETUP }
 
     private class PendingAuth(val action: AuthAction, val pin: CharArray)
 
@@ -184,26 +183,10 @@ class ProtectionActivity : Activity() {
     }
 
     private fun renderLocked() {
-        addText("فتح الخزنة", 15f)
-
-        val pin = addPinField("الرقم السري")
-
-        addButton("فتح") {
-            if (busy) {
-                return@addButton
-            }
-
-            val entered = takePin(pin)
-
-            busy = true
-            message = ""
-            render()
-
-            manager.unlock(entered) { outcome -> done(outcome, "") }
-        }
-
-        renderChangePin()
-        renderReset(forgot = true)
+        addText(
+            "لفتح الحافظة، ارجع إلى لوحة المفاتيح واضغط أيقونة الحافظة. ستظهر واجهة الرقم السري داخل مساحة لوحة المفاتيح.",
+            14f
+        )
     }
 
     private fun renderUnlocked() {
@@ -213,14 +196,12 @@ class ProtectionActivity : Activity() {
         }
 
         renderChangePin()
-        renderReset(forgot = false)
     }
 
     private fun renderFault(current: VaultState) {
         addText(ProtectionMessages.faultText(current.fault), 14f)
-
         if (current.fault.recoverableByDeviceReset) {
-            renderReset(forgot = true)
+            addText("ابدأ استعادة الوصول من واجهة الحافظة داخل لوحة المفاتيح عبر «نسيت كلمة المرور؟».", 13f)
         }
     }
 
@@ -259,37 +240,6 @@ class ProtectionActivity : Activity() {
             render()
 
             manager.changePin(oldPin, first) { outcome -> done(outcome, ProtectionMessages.CHANGE_DONE) }
-        }
-    }
-
-    private fun renderReset(forgot: Boolean) {
-        val current = state
-
-        if (current != null && current.fault.deviceRecoveryUnavailable) {
-            return
-        }
-
-        addText(if (forgot) "نسيت الرقم؟ إعادة التعيين بقفل الجهاز" else "إعادة تعيين الرقم بقفل الجهاز", 15f)
-
-        val new1 = addPinField("الرقم الجديد")
-        val new2 = addPinField("تأكيد الرقم الجديد")
-
-        addButton("إعادة تعيين") {
-            if (busy) {
-                return@addButton
-            }
-
-            val first = takePin(new1)
-            val second = takePin(new2)
-
-            if (!validNew(first, second)) {
-                return@addButton
-            }
-
-            second.fill('\u0000')
-            message = ""
-            pending = PendingAuth(AuthAction.RESET, first)
-            startAuth("تأكيد قفل الجهاز لإعادة تعيين الرقم")
         }
     }
 
@@ -369,10 +319,6 @@ class ProtectionActivity : Activity() {
         when (request.action) {
             AuthAction.SETUP -> manager.completeSetup(request.pin) { result ->
                 done(result, ProtectionMessages.SETUP_DONE)
-            }
-
-            AuthAction.RESET -> manager.resetPin(request.pin) { result ->
-                done(result, ProtectionMessages.RESET_DONE)
             }
         }
     }

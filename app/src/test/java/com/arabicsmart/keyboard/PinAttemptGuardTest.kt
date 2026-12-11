@@ -45,9 +45,9 @@ class PinAttemptGuardTest {
     @Test
     fun theDelayTableMatchesTheApprovedPolicy() {
         val expected = mapOf(
-            0 to 0L, 1 to 0L, 2 to 0L, 3 to 0L, 4 to 0L,
-            5 to 30L, 6 to 60L, 7 to 120L, 8 to 240L, 9 to 480L,
-            10 to 900L, 11 to 900L, 50 to 900L, 1_000_000 to 900L
+            0 to 0L, 1 to 0L, 2 to 0L,
+            3 to 30L, 4 to 60L, 5 to 120L, 6 to 240L, 7 to 480L,
+            8 to 900L, 9 to 900L, 10 to 900L, 11 to 900L, 50 to 900L, 1_000_000 to 900L
         )
 
         for ((failures, seconds) in expected) {
@@ -59,8 +59,8 @@ class PinAttemptGuardTest {
     fun theFullEscalationSequenceIsEnforcedEndToEnd() {
         val g = guard()
 
-        // الإخفاقات الأربعة الأولى بلا تأخير.
-        repeat(4) {
+        // الإخفاقان الأول والثاني بلا تأخير؛ يبدأ الحظر عند الثالث.
+        repeat(2) {
             assertEquals(VaultError.WRONG_PIN, wrong(g).error)
         }
 
@@ -89,7 +89,7 @@ class PinAttemptGuardTest {
     fun theTenthAndLaterFailuresStayCappedAtNineHundredSeconds() {
         val g = guard()
 
-        repeat(4) { wrong(g) }
+        repeat(2) { wrong(g) }
 
         for (round in 0 until 12) {
             wrong(g)
@@ -121,10 +121,12 @@ class PinAttemptGuardTest {
         assertEquals("ok", g.guarded { "ok" })
         assertEquals(0, g.snapshot().failures)
 
-        // بعد التصفير تعود الإخفاقات الأربعة الأولى بلا تأخير.
-        repeat(4) {
+        // بعد التصفير يعود الإخفاقان الأول والثاني بلا تأخير.
+        repeat(2) {
             assertEquals(VaultError.WRONG_PIN, wrong(g).error)
         }
+        assertEquals(VaultError.WRONG_PIN, wrong(g).error) // الثالثة تُسجَّل وتبدأ المهلة.
+        assertEquals(30_000L, wrong(g).retryAfterMillis)
     }
 
     // ---------------- الاستمرار ----------------
@@ -135,7 +137,7 @@ class PinAttemptGuardTest {
 
         val first = guard(FileAttemptStorage(file))
 
-        repeat(5) { wrong(first) }
+        repeat(3) { wrong(first) }
 
         // «إعادة تشغيل التطبيق»: كائنات جديدة فوق الملف نفسه ومفتاح Keystore نفسه.
         val second = guard(FileAttemptStorage(File(tmp.root, "attempts.bin")))
@@ -143,7 +145,7 @@ class PinAttemptGuardTest {
 
         assertEquals(VaultError.LOCKED_OUT, blocked.error)
         assertEquals(30_000L, blocked.retryAfterMillis)
-        assertEquals(5, second.snapshot().failures)
+        assertEquals(3, second.snapshot().failures)
     }
 
     @Test
@@ -194,7 +196,7 @@ class PinAttemptGuardTest {
     fun aLockedOutAttemptDoesNotRunTheVerificationBlock() {
         val g = guard()
 
-        repeat(5) { wrong(g) }
+        repeat(3) { wrong(g) }
 
         var ran = false
 

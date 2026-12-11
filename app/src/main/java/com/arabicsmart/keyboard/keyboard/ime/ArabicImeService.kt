@@ -36,6 +36,14 @@ import com.arabicsmart.keyboard.clip.ClipPaster
 import com.arabicsmart.keyboard.clip.ClipboardPanel
 import com.arabicsmart.keyboard.clip.ClipUiMode
 import com.arabicsmart.keyboard.settings.ClipEditActivity
+import com.arabicsmart.keyboard.keyboard.KeyboardTheme
+import com.arabicsmart.keyboard.vault.AuthOutcome
+import com.arabicsmart.keyboard.vault.DeviceAuthActivity
+import com.arabicsmart.keyboard.vault.DeviceAuthBridge
+import com.arabicsmart.keyboard.vault.VaultManager
+import com.arabicsmart.keyboard.vault.VaultOutcome
+import com.arabicsmart.keyboard.vault.VaultPhase
+import com.arabicsmart.keyboard.vault.VaultPinPanel
 import com.arabicsmart.keyboard.clip.ClipUiTransitions
 import com.arabicsmart.keyboard.clip.ClipViewerPanel
 import com.arabicsmart.keyboard.clip.ViewerOverlay
@@ -70,6 +78,14 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
 
     // الحافظة: تُزاد قيمة الرمز مع كل جلسة إدخال، فيتوقف اللصق إن تغيّر الحقل.
     private lateinit var clipManager: ClipManager
+    private lateinit var vaultManager: VaultManager
+    private var vaultPinPanel: VaultPinPanel? = null
+    private var pendingResetPin: CharArray? = null
+    private var deviceAuthInProgress = false
+    private sealed class PendingVaultAction {
+        object OpenClipboard : PendingVaultAction()
+    }
+    private var pendingVaultAction: PendingVaultAction? = null
 
     // رفض الوصول إلى مقطع مشفر (خزنة مقفلة/لا جلسة): رسالة حالة مفهومة بدل «تعذر القراءة» العامة.
     private val clipDenialListener: (ClipAccessDeniedException.Reason) -> Unit = { reason ->
@@ -93,6 +109,13 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
         }
         shareFlow.reset()
         shareReturn.cancel()
+        vaultPinPanel?.dispose()
+        vaultPinPanel = null
+        pendingResetPin?.fill('\u0000')
+        pendingResetPin = null
+        pendingVaultAction = null
+        deviceAuthInProgress = false
+        DeviceAuthBridge.clear()
         keyboardView?.closeExclusive()
     }
     private var inputToken = 0
@@ -136,6 +159,7 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
         shortcuts = EditShortcuts { currentInputConnection }
 
         clipManager = ClipManager.get(this)
+        vaultManager = VaultManager.get(this)
         clipManager.addDenialListener(clipDenialListener)
         clipManager.addVaultLockListener(vaultLockListener)
         clipManager.start()
@@ -262,6 +286,16 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
                             ShareSource.VIEWER -> openViewer(returnState.clipId, returnState)
                         }
                     }
+                }
+            }
+        }
+
+        val activePinPanel = vaultPinPanel
+        if (activePinPanel != null) {
+            keyboardView?.post {
+                val currentView = keyboardView
+                if (vaultPinPanel === activePinPanel && currentView != null && !currentView.isExclusiveOpen()) {
+                    currentView.showExclusive(activePinPanel.view)
                 }
             }
         }
@@ -730,11 +764,29 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
         super.onFinishInputView(finishingInput)
         ctrlArmed = false
         inputToken++
+
+        // إغلاق لوحة المفاتيح لا يمس سجل المهلة الدائم؛ ينظف فقط الواجهة والعملية المعلقة.
+        if (!deviceAuthInProgress && vaultPinPanel != null) {
+            vaultPinPanel?.dispose()
+            vaultPinPanel = null
+            pendingVaultAction = null
+            pendingResetPin?.fill('\u0000')
+            pendingResetPin = null
+            DeviceAuthBridge.clear()
+            keyboardView?.closeExclusive()
+        }
     }
 
     override fun onDestroy() {
         clipManager.removeDenialListener(clipDenialListener)
         clipManager.removeVaultLockListener(vaultLockListener)
+        vaultPinPanel?.dispose()
+        vaultPinPanel = null
+        pendingResetPin?.fill('\u0000')
+        pendingResetPin = null
+        pendingVaultAction = null
+        deviceAuthInProgress = false
+        DeviceAuthBridge.clear()
         if (shareEngineDelegate.isInitialized()) {
             shareEngine.dispose()
         }
@@ -757,7 +809,132 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
             return
         }
 
-        showClipList()
+        requestClipboardAccess()
+    }
+
+    /** لا تظهر القائمة المشفرة قبل وجود جلسة خزنة مفتوحة. العملية المعلقة هنا هي فتح الحافظة فقط. */
+    private fun requestClipboardAccess() {
+        pendingVaultAction = PendingVaultAction.OpenClipboard
+        vaultManager.refresh { outcome ->
+            when (outcome.state.phase) {
+                VaultPhase.UNLOCKED, VaultPhase.UNINITIALIZED -> resumePendingVaultAction()
+                VaultPhase.LOCKED -> showVaultPin(outcome)
+                VaultPhase.FAULT -> {
+                    if (outcome.state.fault.recoverableByDeviceReset) {
+                        showVaultPin(outcome)
+                    } else {
+                        pendingVaultAction = null
+                        setStatus("تعذر فتح الحافظة المحمية. راجع إعدادات الحماية.", true)
+                    }
+                }
+            }
+        }
+    }
+
+    /** يستهلك الإجراء المعلّق قبل تنفيذه، فلا يُستأنف مرتين عند تكرار callbacks. */
+    private fun resumePendingVaultAction() {
+        val action = pendingVaultAction ?: return
+        pendingVaultAction = null
+        when (action) {
+            PendingVaultAction.OpenClipboard -> showClipList()
+        }
+    }
+
+    private fun showVaultPin(initial: VaultOutcome) {
+        val keyboard = keyboardView ?: return
+        vaultPinPanel?.dispose()
+
+        val panel = VaultPinPanel(
+            this,
+            { keyboardView?.currentTheme() ?: KeyboardTheme.DEFAULT },
+            object : VaultPinPanel.Callbacks {
+                override fun onUnlock(pin: CharArray) {
+                    vaultManager.unlock(pin) { outcome ->
+                        if (outcome.ok) {
+                            vaultPinPanel?.dispose()
+                            vaultPinPanel = null
+                            keyboardView?.closeExclusive()
+                            resumePendingVaultAction()
+                        } else {
+                            vaultPinPanel?.showOutcome(outcome)
+                        }
+                    }
+                }
+
+                override fun onReset(pin: CharArray) {
+                    beginDeviceVerifiedReset(pin)
+                }
+
+                override fun onBack() {
+                    vaultPinPanel?.dispose()
+                    vaultPinPanel = null
+                    pendingVaultAction = null
+                    keyboardView?.closeExclusive()
+                }
+
+                override fun onRetryWindowEnded() {
+                    vaultManager.refresh { latest -> vaultPinPanel?.showState(latest.state) }
+                }
+            }
+        )
+        vaultPinPanel = panel
+        keyboard.showExclusive(panel.view)
+        panel.showState(initial.state)
+    }
+
+    /** تُطلب مصادقة Android بعد إدخال PIN الجديد وتأكيده مباشرةً، لتبقى نافذة مفتاح الجهاز صالحة. */
+    private fun beginDeviceVerifiedReset(pin: CharArray) {
+        pendingResetPin?.fill('\u0000')
+        pendingResetPin = pin.copyOf()
+        pin.fill('\u0000')
+
+        if (!com.arabicsmart.keyboard.vault.DeviceAuth.isDeviceSecure(this)) {
+            pendingResetPin?.fill('\u0000')
+            pendingResetPin = null
+            vaultPinPanel?.showMessage("لا يوجد قفل شاشة آمن على الهاتف. فعّله أولًا ثم أعد المحاولة.", true)
+            return
+        }
+
+        deviceAuthInProgress = true
+        DeviceAuthBridge.register { auth ->
+            if (auth != AuthOutcome.SUCCESS) {
+                deviceAuthInProgress = false
+                pendingResetPin?.fill('\u0000')
+                pendingResetPin = null
+                vaultPinPanel?.showMessage(
+                    if (auth == AuthOutcome.CANCELED) "أُلغيت مصادقة الجهاز؛ لم يتغير الرقم السري."
+                    else "تعذرت مصادقة الجهاز؛ لم يتغير الرقم السري.",
+                    true
+                )
+                return@register
+            }
+
+            val newPin = pendingResetPin
+            pendingResetPin = null
+            if (newPin == null) {
+                deviceAuthInProgress = false
+                vaultPinPanel?.showMessage("انتهت عملية الاستعادة. أعد المحاولة.", true)
+                return@register
+            }
+
+            vaultManager.resetPin(newPin) { outcome ->
+                deviceAuthInProgress = false
+                if (outcome.ok) {
+                    vaultPinPanel?.dispose()
+                    vaultPinPanel = null
+                    keyboardView?.closeExclusive()
+                    resumePendingVaultAction()
+                } else {
+                    vaultPinPanel?.showOutcome(outcome)
+                }
+            }
+        }
+
+        try {
+            startActivity(Intent(this, DeviceAuthActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        } catch (e: Exception) {
+            DeviceAuthBridge.deliver(AuthOutcome.UNAVAILABLE)
+        }
     }
 
     private fun currentUiMode(view: KeyboardView): ClipUiMode = when {

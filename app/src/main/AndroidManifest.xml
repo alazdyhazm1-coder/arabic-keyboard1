@@ -32,6 +32,14 @@
             android:exported="false"
             android:screenOrientation="portrait" />
 
+        <!-- مضيف شفاف لمطالبة مصادقة قفل Android الرسمية عند استعادة PIN من لوحة المفاتيح. -->
+        <activity
+            android:name=".vault.DeviceAuthActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:finishOnTaskLaunch="true"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+
         <service
             android:name=".ime.ArabicImeService"
             android:label="Arabic Smart Keyboard"
