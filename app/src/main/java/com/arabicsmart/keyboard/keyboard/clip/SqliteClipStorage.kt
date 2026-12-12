@@ -191,7 +191,7 @@ class SqliteClipStorage(dbFile: File) : ClipStorage, SecureRowStorage, ClipMigra
     }
 
     override fun delete(id: Long) {
-        if (db.inTransaction) {
+        if (db.inTransaction()) {
             if (!enableAndVerifySecureDeleteOnCurrentTransaction()) {
                 throw IllegalStateException("secure_delete is unavailable on the active SQLite connection")
             }
@@ -267,7 +267,7 @@ class SqliteClipStorage(dbFile: File) : ClipStorage, SecureRowStorage, ClipMigra
      * قبل أي كتابة ملفات أو عملية VACUUM/checkpoint. لا نغيّر journal_mode في أي مسار.
      */
     private fun inspectMigrationDatabaseState(enableSecureDelete: Boolean): ClipMigrationDatabaseState? {
-        if (db.inTransaction) return null
+        if (db.inTransaction()) return null
         return try {
             db.beginTransaction()
             try {
@@ -293,7 +293,7 @@ class SqliteClipStorage(dbFile: File) : ClipStorage, SecureRowStorage, ClipMigra
      * مشغولًا. كل الاستعلامات تغلق cursors قبل بدء VACUUM.
      */
     override fun compactAfterMigration(): ClipMigrationCompactionReport? {
-        if (db.inTransaction) return compactionReport(
+        if (db.inTransaction()) return compactionReport(
             journalMode = readJournalMode(),
             vacuumAttempted = false,
             vacuumSucceeded = false,
@@ -327,7 +327,7 @@ class SqliteClipStorage(dbFile: File) : ClipStorage, SecureRowStorage, ClipMigra
         }
 
         val vacuumSucceeded = try {
-            if (db.inTransaction) false else {
+            if (db.inTransaction()) false else {
                 db.execSQL("VACUUM")
                 true
             }
@@ -357,7 +357,7 @@ class SqliteClipStorage(dbFile: File) : ClipStorage, SecureRowStorage, ClipMigra
 
     /** يثبت الحذف الآمن على اتصال الكتابة نفسه، ويُستدعى داخل معاملة التعديل فقط. */
     private fun enableAndVerifySecureDeleteOnCurrentTransaction(): Boolean {
-        if (!db.inTransaction) return false
+        if (!db.inTransaction()) return false
         return try {
             db.execSQL("PRAGMA secure_delete=ON")
             db.rawQuery("PRAGMA secure_delete", null).use { cursor ->
@@ -462,7 +462,7 @@ class SqliteClipStorage(dbFile: File) : ClipStorage, SecureRowStorage, ClipMigra
     }
 
     override fun beginMigration(id: Long, fileId: ByteArray, srcName: String, destName: String): Boolean {
-        if (!db.inTransaction) {
+        if (!db.inTransaction()) {
             return inTransaction { beginMigration(id, fileId, srcName, destName) }
         }
         if (!enableAndVerifySecureDeleteOnCurrentTransaction()) return false
@@ -482,7 +482,7 @@ class SqliteClipStorage(dbFile: File) : ClipStorage, SecureRowStorage, ClipMigra
     }
 
     override fun activateMigration(id: Long, metaBlob: ByteArray): Boolean {
-        if (!db.inTransaction) {
+        if (!db.inTransaction()) {
             return inTransaction { activateMigration(id, metaBlob) }
         }
         if (!enableAndVerifySecureDeleteOnCurrentTransaction()) return false
