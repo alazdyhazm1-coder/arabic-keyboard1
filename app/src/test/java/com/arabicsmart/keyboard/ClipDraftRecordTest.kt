@@ -53,11 +53,7 @@ class ClipDraftRecordTest {
             ClipDraftRecord(1L, 1L, "\uD800", "x", 0, 1, false)
         }
     }
-    @Test fun rejectsUnpairedSurrogates() {
-        assertThrows(IllegalArgumentException::class.java) {
-            ClipDraftRecord(1L, 1L, "\uD800", "x", 0, 1, false)
-        }
-    }
+
 
     @Test fun streamComparisonHandlesShortReadsAtHeaderAndTextBoundaries() {
         val original = "عربيّ\n".repeat(1800) + "header-boundary"
