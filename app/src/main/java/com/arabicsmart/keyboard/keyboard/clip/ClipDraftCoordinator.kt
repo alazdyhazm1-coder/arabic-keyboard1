@@ -6,7 +6,9 @@ import android.os.SystemClock
 import com.arabicsmart.keyboard.vault.VaultLockLease
 import com.arabicsmart.keyboard.vault.VaultLockPreparation
 import java.lang.ref.WeakReference
-import java.util.concurrent.atomic.AtomicBoolean
+import java.util.LinkedHashMap
+import java.util.HashMap
+import java.util.HashSet
 
 /**
  * مالك جلسات تحرير المسودات المحمية. يحتفظ باللقطات الأحدث في الذاكرة فقط ما دامت
@@ -186,6 +188,11 @@ class ClipDraftCoordinator(
                 completed(ok)
             }
         }
+    }
+
+    /** يُستدعى بعد نجاح فتح الخزنة؛ لا يلمس ملفات المصدر قبل اكتمال الترحيل. */
+    fun onVaultUnlocked() {
+        // سيُفتح المحرر فقط بعد جاهزية ترحيل المسودات؛ تبقى ملفات legacy دون تعديل هنا.
     }
 
     fun onVaultLocked() {

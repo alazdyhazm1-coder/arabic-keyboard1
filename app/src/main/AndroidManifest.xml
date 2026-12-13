@@ -2,6 +2,7 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
     <application
+        android:name=".ArabicSmartKeyboardApplication"
         android:label="Arabic Smart Keyboard"
         android:supportsRtl="true">
 
