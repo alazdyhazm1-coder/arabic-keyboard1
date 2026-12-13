@@ -53,10 +53,14 @@ class ClipDraftRecordTest {
             ClipDraftRecord(1L, 1L, "\uD800", "x", 0, 1, false)
         }
     }
-}
+    @Test fun rejectsUnpairedSurrogates() {
+        assertThrows(IllegalArgumentException::class.java) {
+            ClipDraftRecord(1L, 1L, "\uD800", "x", 0, 1, false)
+        }
+    }
 
     @Test fun streamComparisonHandlesShortReadsAtHeaderAndTextBoundaries() {
-        val original = "عربيّ\\n".repeat(1800) + "header-boundary"
+        val original = "عربيّ\n".repeat(1800) + "header-boundary"
         val current = "🙂‍👩‍👧‍👦".repeat(1200) + "modified-boundary"
         val record = ClipDraftRecord.fromSnapshot(
             EditSnapshot(71L, original, current, 11, current.length - 7, true), 14L
@@ -75,6 +79,7 @@ class ClipDraftRecordTest {
         override fun read(buffer: ByteArray, offset: Int, length: Int): Int =
             super.read(buffer, offset, minOf(length, maxChunk))
     }
+}
 
 class EncryptedClipDraftStoreTest {
     @Rule @JvmField val temp = TemporaryFolder()
