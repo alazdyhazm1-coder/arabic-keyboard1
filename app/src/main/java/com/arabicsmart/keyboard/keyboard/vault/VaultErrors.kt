@@ -19,7 +19,8 @@ enum class VaultError {
     INVALID_PARAMS,
     SESSION_CLOSED,
     STORE_FAILURE,
-    CRYPTO_FAILURE
+    CRYPTO_FAILURE,
+    LOCK_PREPARATION_FAILED
 }
 
 /** استثناء الخزنة. الرسائل لا تحمل رقمًا سريًا ولا مفتاحًا ولا نص حافظة. */

@@ -5,6 +5,7 @@ import com.arabicsmart.keyboard.crypto.CryptoException
 import com.arabicsmart.keyboard.crypto.KeyWrapper
 import java.io.Closeable
 import java.security.SecureRandom
+import java.security.MessageDigest
 
 /**
  * جلسة خزنة مفتوحة: VMK في الذاكرة فقط. ليست Singleton عامًا؛ يملكها من فتحها ويغلقها صراحةً.
@@ -34,6 +35,12 @@ class VaultSession internal constructor(
         val key = vmk ?: throw VaultException(VaultError.SESSION_CLOSED, "session closed")
 
         return block(key)
+    }
+
+    /** مقارنة هوية الخزنة ومادة VMK دون إرجاع المفتاح أو إنشاء نسخة منه. */
+    internal fun sameMaterialAs(other: VaultSession): Boolean {
+        if (!MessageDigest.isEqual(vaultId, other.vaultId)) return false
+        return withVmk { left -> other.withVmk { right -> MessageDigest.isEqual(left, right) } }
     }
 
     /** مغلِّف مفاتيح ملفات (A1) يستخدم VMK الجلسة ويفشل بعد إغلاقها. */

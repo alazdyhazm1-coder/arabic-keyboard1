@@ -5,6 +5,7 @@ import android.os.Handler
 import android.os.Looper
 import com.arabicsmart.keyboard.vault.VaultError
 import com.arabicsmart.keyboard.vault.VaultException
+import com.arabicsmart.keyboard.vault.VaultManager
 import java.io.File
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
@@ -187,7 +188,12 @@ class ClipManager private constructor(context: Context) {
         }
     }
 
-    /** مخزن المسودات (مجلد drafts) المشترك بين الخدمة وشاشة التعديل. */
+    /** يضيف كتابة المسودة إلى طابور clip-io نفسه. */
+    internal fun executeDraftIo(block: () -> Unit) { executor.execute(block) }
+
+    internal fun vaultManager(): VaultManager = VaultManager.get(appContext)
+
+    /** مخزن المسودات القديم، للاستخدام في الترحيل فقط. */
     fun draftStore(): ClipDraftStore = ClipDraftStore(File(ClipPaths.root(appContext), "drafts"))
 
     /**

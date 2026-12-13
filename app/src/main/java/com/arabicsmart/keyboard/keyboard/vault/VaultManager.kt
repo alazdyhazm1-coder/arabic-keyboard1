@@ -66,6 +66,9 @@ class VaultManager internal constructor(
 
     private val sessionLock = Any()
     private var session: VaultSession? = null
+    private var sessionEpoch: Long = 0L
+    private var operationState: VaultOperationState = VaultOperationState.IDLE
+    @Volatile private var lockPreparation: VaultLockPreparation? = null
 
     @Volatile
     private var deviceKeyInvalidated = false
@@ -99,7 +102,22 @@ class VaultManager internal constructor(
     // ---------------- الجلسة ----------------
 
     /** الجلسة المفتوحة الآن أو null. لا تُحفظ المرجعية خارج العملية الجارية؛ تُغلق بالقفل. */
-    fun currentSession(): VaultSession? = synchronized(sessionLock) { session?.takeIf { it.isOpen } }
+    fun currentSession(): VaultSession? = synchronized(sessionLock) {
+        if (operationState != VaultOperationState.IDLE) null else session?.takeIf { it.isOpen }
+    }
+
+    fun registerLockPreparation(preparation: VaultLockPreparation) {
+        lockPreparation = preparation
+    }
+
+    internal fun commitDraftIfCurrent(expected: VaultSession, commit: () -> Unit): Boolean =
+        synchronized(sessionLock) {
+            if (operationState != VaultOperationState.IDLE || session !== expected || !expected.isOpen) {
+                return@synchronized false
+            }
+            commit()
+            true
+        }
 
     fun isUnlocked(): Boolean = currentSession() != null
 
@@ -120,10 +138,84 @@ class VaultManager internal constructor(
         }
     }
 
-    /** يغلق الجلسة فورًا على الخيط المستدعي (يمسح VMK ويسحب المرجع) ثم يُبلّغ مراقبي القفل. */
+    /**
+     * القفل الطبيعي ينتظر تحضير المسودات المشفرة. أثناء التحضير تُحجب الجلسة العامة،
+     * ويظل استخدامها محصورًا في lease مؤقتة.
+     */
     fun lock(callback: ((VaultOutcome) -> Unit)? = null) {
-        closeSession()
-        submit(callback) { }
+        val prep = lockPreparation
+        val captured: VaultSession
+        val epoch: Long
+        synchronized(sessionLock) {
+            if (operationState != VaultOperationState.IDLE) {
+                postLockOutcome(callback, VaultError.LOCK_PREPARATION_FAILED)
+                return
+            }
+            val current = session
+            if (current == null || !current.isOpen) {
+                postLockOutcome(callback, null)
+                return
+            }
+            if (prep == null) {
+                postLockOutcome(callback, VaultError.LOCK_PREPARATION_FAILED)
+                return
+            }
+            operationState = VaultOperationState.PREPARING_LOCK
+            captured = current
+            epoch = sessionEpoch
+        }
+        val lease = object : VaultLockLease {
+            override val epoch: Long = epoch
+            override fun keyWrapper() = captured.keyWrapper()
+            override fun isValid(): Boolean = synchronized(sessionLock) {
+                operationState == VaultOperationState.PREPARING_LOCK &&
+                    session === captured && sessionEpoch == epoch && captured.isOpen
+            }
+            override fun commitVerifiedFile(commit: () -> Unit): Boolean = synchronized(sessionLock) {
+                if (operationState != VaultOperationState.PREPARING_LOCK ||
+                    session !== captured || sessionEpoch != epoch || !captured.isOpen
+                ) return@synchronized false
+                commit()
+                true
+            }
+        }
+        try {
+            prep.prepareLock(lease) { prepared ->
+                val closed = synchronized(sessionLock) {
+                    if (operationState != VaultOperationState.PREPARING_LOCK ||
+                        session !== captured || sessionEpoch != epoch
+                    ) false
+                    else if (prepared && lease.isValid()) {
+                        session = null
+                        sessionEpoch++
+                        operationState = VaultOperationState.IDLE
+                        captured.close()
+                        true
+                    } else {
+                        operationState = VaultOperationState.IDLE
+                        false
+                    }
+                }
+                if (closed) notifyLocked()
+                postLockOutcome(callback, if (closed) null else VaultError.LOCK_PREPARATION_FAILED)
+            }
+        } catch (_: Exception) {
+            synchronized(sessionLock) {
+                if (session === captured && sessionEpoch == epoch) operationState = VaultOperationState.IDLE
+            }
+            postLockOutcome(callback, VaultError.LOCK_PREPARATION_FAILED)
+        }
+    }
+
+    private fun postLockOutcome(callback: ((VaultOutcome) -> Unit)?, error: VaultError?) {
+        if (callback == null) return
+        poster(Runnable {
+            val state = try { computeState() } catch (_: Exception) {
+                VaultState(VaultPhase.FAULT, VaultFault.ENVELOPE_CORRUPT)
+            }
+            callback(VaultOutcome(error, 0L, state))
+            stateListeners.forEach { listener -> try { listener() } catch (_: Exception) { } }
+        })
     }
 
     // ---------------- العمليات (غير متزامنة) ----------------
@@ -238,8 +330,18 @@ class VaultManager internal constructor(
                     throw refusalFor(state, VaultError.ENVELOPE_CORRUPT)
                 }
 
+                synchronized(sessionLock) {
+                    if (operationState != VaultOperationState.IDLE) {
+                        throw VaultException(VaultError.LOCK_PREPARATION_FAILED, "vault lock preparation active")
+                    }
+                }
                 val opened = core.resetPin(device.cipher(), newPin)
-
+                val current = synchronized(sessionLock) { session }
+                if (current != null && current.isOpen && !current.sameMaterialAs(opened)) {
+                    opened.close()
+                    closeSession()
+                    throw VaultException(VaultError.CRYPTO_FAILURE, "reset returned a different vault key")
+                }
                 installSession(opened)
                 deviceKeyInvalidated = false
             } finally {
@@ -356,13 +458,18 @@ class VaultManager internal constructor(
 
     private fun installSession(opened: VaultSession) {
         synchronized(sessionLock) {
-            val old = session
-
-            session = opened
-
-            if (old != null && old !== opened) {
-                old.close()
+            if (operationState != VaultOperationState.IDLE) {
+                opened.close()
+                throw VaultException(VaultError.LOCK_PREPARATION_FAILED, "vault lock preparation active")
             }
+            val old = session
+            if (old != null && old !== opened && old.sameMaterialAs(opened)) {
+                opened.close()
+                return
+            }
+            if (old != null && old !== opened) old.close()
+            session = opened
+            sessionEpoch++
         }
     }
 
@@ -371,7 +478,11 @@ class VaultManager internal constructor(
             val old = session
 
             session = null
-            old?.close()
+            if (old != null) {
+                sessionEpoch++
+                operationState = VaultOperationState.IDLE
+                old.close()
+            }
 
             old != null
         }
