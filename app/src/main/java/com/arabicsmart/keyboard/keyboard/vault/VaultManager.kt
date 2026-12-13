@@ -180,7 +180,7 @@ class VaultManager internal constructor(
             }
         }
         try {
-            prep.prepareLock(lease) { prepared ->
+            (prep ?: throw IllegalStateException("lock preparation unavailable")).prepareLock(lease) { prepared ->
                 val closed = synchronized(sessionLock) {
                     if (operationState != VaultOperationState.PREPARING_LOCK ||
                         session !== captured || sessionEpoch != epoch

@@ -65,6 +65,7 @@ object ProtectionMessages {
         VaultError.SESSION_CLOSED -> "الجلسة مغلقة."
         VaultError.STORE_FAILURE -> "تعذرت قراءة ملف الخزنة أو كتابته. لم يُغيَّر شيء."
         VaultError.CRYPTO_FAILURE -> "فشلت عملية تشفير. لم يُغيَّر شيء."
+        VaultError.LOCK_PREPARATION_FAILED -> "تعذر حفظ المسودات المشفّرة بأمان؛ بقيت الخزنة مفتوحة ولم يُمسح مفتاحها."
     }
 
     /** نتيجة مصادقة الجهاز غير الناجحة؛ منفصلة عن الرقم الخاطئ. */
