@@ -3,6 +3,8 @@ package com.arabicsmart.keyboard
 import android.app.Application
 import com.arabicsmart.keyboard.clip.ClipDraftCoordinator
 import com.arabicsmart.keyboard.clip.ClipManager
+import com.arabicsmart.keyboard.clip.ClipPaths
+import java.io.File
 import com.arabicsmart.keyboard.clip.EncryptedClipDraftStore
 import com.arabicsmart.keyboard.vault.VaultManager
 
@@ -21,9 +23,12 @@ class ArabicSmartKeyboardApplication : Application() {
         super.onCreate()
         vaultManager = VaultManager.get(this)
         clipManager = ClipManager.get(this)
+        val clipRoot = ClipPaths.root(this)
+        File(clipRoot, "drafts").mkdirs()
         draftCoordinator = ClipDraftCoordinator(
             clipManager,
-            EncryptedClipDraftStore(filesDir)
+            EncryptedClipDraftStore(clipRoot),
+            vaultManager
         )
         vaultManager.registerLockPreparation(draftCoordinator)
         vaultManager.addLockListener { draftCoordinator.onVaultLocked() }

@@ -5,6 +5,8 @@ import com.arabicsmart.keyboard.clip.EditSnapshot
 import com.arabicsmart.keyboard.clip.EncryptedClipDraftStore
 import com.arabicsmart.keyboard.crypto.AesGcm
 import com.arabicsmart.keyboard.crypto.AesGcmKeyWrapper
+import com.arabicsmart.keyboard.crypto.KeyWrapper
+import com.arabicsmart.keyboard.clip.encryptedDraftStreamsEqual
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
@@ -12,6 +14,7 @@ import org.junit.rules.TemporaryFolder
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.IOException
+import java.io.InputStream
 import java.security.SecureRandom
 
 class ClipDraftRecordTest {
@@ -52,6 +55,27 @@ class ClipDraftRecordTest {
     }
 }
 
+    @Test fun streamComparisonHandlesShortReadsAtHeaderAndTextBoundaries() {
+        val original = "عربيّ\\n".repeat(1800) + "header-boundary"
+        val current = "🙂‍👩‍👧‍👦".repeat(1200) + "modified-boundary"
+        val record = ClipDraftRecord.fromSnapshot(
+            EditSnapshot(71L, original, current, 11, current.length - 7, true), 14L
+        )
+        val bytes = ByteArrayOutputStream().also { out ->
+            record.openInputStream().use { it.copyTo(out, 257) }
+        }.toByteArray()
+
+        assertTrue(encryptedDraftStreamsEqual(ByteArrayInputStream(bytes), ShortReadInputStream(bytes, 1)))
+        assertTrue(encryptedDraftStreamsEqual(ShortReadInputStream(bytes, 3), ShortReadInputStream(bytes, 29)))
+        assertTrue(encryptedDraftStreamsEqual(ShortReadInputStream(bytes, 8191), ByteArrayInputStream(bytes)))
+        assertFalse(encryptedDraftStreamsEqual(ByteArrayInputStream(bytes), ByteArrayInputStream(bytes + byteArrayOf(1))))
+    }
+
+    private class ShortReadInputStream(bytes: ByteArray, private val maxChunk: Int) : ByteArrayInputStream(bytes) {
+        override fun read(buffer: ByteArray, offset: Int, length: Int): Int =
+            super.read(buffer, offset, minOf(length, maxChunk))
+    }
+
 class EncryptedClipDraftStoreTest {
     @Rule @JvmField val temp = TemporaryFolder()
 
@@ -71,6 +95,25 @@ class EncryptedClipDraftStoreTest {
         }
         val bytes = store.listFinalFiles().single().readBytes()
         assertFalse(bytes.toString(Charsets.ISO_8859_1).contains("النص الأصلي"))
+    }
+
+    @Test fun failedVerificationPreservesPreviousFinal() {
+        val store = EncryptedClipDraftStore(temp.root)
+        val wrapper = AesGcmKeyWrapper(key())
+        val old = ClipDraftRecord.fromSnapshot(EditSnapshot(6L, "stable", "stable edit", 0, 6, false), 1L)
+        val candidate = ClipDraftRecord.fromSnapshot(EditSnapshot(6L, "stable", "candidate", 0, 9, true), 2L)
+
+        store.write(old, wrapper) { commit -> commit(); true }
+        assertThrows(IOException::class.java) {
+            store.write(candidate, FailingUnwrapKeyWrapper(wrapper)) { commit -> commit(); true }
+        }
+        assertEquals(old, store.read(6L, wrapper))
+    }
+
+    private class FailingUnwrapKeyWrapper(private val delegate: KeyWrapper) : KeyWrapper {
+        override fun wrap(fileKey: ByteArray, aad: ByteArray): ByteArray = delegate.wrap(fileKey, aad)
+        override fun unwrap(wrapped: ByteArray, aad: ByteArray): ByteArray =
+            throw IOException("simulated verification failure")
     }
 
     @Test fun failedCommitPreservesPreviousFinal() {

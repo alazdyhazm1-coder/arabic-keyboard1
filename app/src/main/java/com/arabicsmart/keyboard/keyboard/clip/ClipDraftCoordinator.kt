@@ -5,6 +5,7 @@ import android.os.Looper
 import android.os.SystemClock
 import com.arabicsmart.keyboard.vault.VaultLockLease
 import com.arabicsmart.keyboard.vault.VaultLockPreparation
+import com.arabicsmart.keyboard.vault.VaultManager
 import java.lang.ref.WeakReference
 import java.util.LinkedHashMap
 import java.util.HashMap
@@ -16,7 +17,8 @@ import java.util.HashSet
  */
 class ClipDraftCoordinator(
     private val manager: ClipManager,
-    private val store: EncryptedClipDraftStore
+    private val store: EncryptedClipDraftStore,
+    private val vaultManager: VaultManager
 ) : VaultLockPreparation {
 
     interface EditorController {
@@ -114,7 +116,7 @@ class ClipDraftCoordinator(
         manager.executeDraftIo {
             var success = false
             try {
-                val vault = manager.vaultManager()
+                val vault = vaultManager
                 val activeLease = lease
                 val session = if (activeLease == null) vault.currentSession() else null
                 val wrapper = activeLease?.keyWrapper() ?: session?.keyWrapper()

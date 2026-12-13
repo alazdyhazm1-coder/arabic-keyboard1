@@ -121,20 +121,28 @@ class VaultManagerInstrumentedTest {
 
     private fun tempDir(): File = File(context.cacheDir, "vault-mgr-${System.nanoTime()}").also { it.mkdirs() }
 
-    private fun manager(dir: File, device: DeviceKeyProvider, secure: () -> Boolean = { true }): VaultManager = VaultManager(
-        dir,
-        FileVaultStore(File(dir, "vault.bin")),
-        FileAttemptStorage(File(dir, "attempts.bin")),
-        pepper(),
-        attempts(),
-        device,
-        secure,
-        Executor { it.run() },
-        { it.run() },
-        SystemWallClock,
-        100_000,
-        random
-    )
+    private fun manager(dir: File, device: DeviceKeyProvider, secure: () -> Boolean = { true }): VaultManager {
+        val manager = VaultManager(
+            dir,
+            FileVaultStore(File(dir, "vault.bin")),
+            FileAttemptStorage(File(dir, "attempts.bin")),
+            pepper(),
+            attempts(),
+            device,
+            secure,
+            Executor { it.run() },
+            { it.run() },
+            SystemWallClock,
+            100_000,
+            random
+        )
+        manager.registerLockPreparation(object : VaultLockPreparation {
+            override fun prepareLock(lease: VaultLockLease, completed: (Boolean) -> Unit) {
+                completed(lease.isValid())
+            }
+        })
+        return manager
+    }
 
     private fun call(op: ((VaultOutcome) -> Unit) -> Unit): VaultOutcome {
         var result: VaultOutcome? = null

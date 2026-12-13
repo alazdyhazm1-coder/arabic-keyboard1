@@ -8,6 +8,8 @@ import com.arabicsmart.keyboard.vault.VaultError
 import com.arabicsmart.keyboard.vault.VaultException
 import com.arabicsmart.keyboard.vault.VaultFault
 import com.arabicsmart.keyboard.vault.VaultManager
+import com.arabicsmart.keyboard.vault.VaultLockLease
+import com.arabicsmart.keyboard.vault.VaultLockPreparation
 import com.arabicsmart.keyboard.vault.VaultOutcome
 import com.arabicsmart.keyboard.vault.VaultPhase
 import com.arabicsmart.keyboard.vault.VaultSession
@@ -21,6 +23,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Rule
@@ -97,19 +100,33 @@ class VaultManagerTest {
         val vaultFile get() = File(dir, "vault.bin")
         val attemptsFile get() = File(dir, "attempts.bin")
 
-        fun manager(executor: Executor = Executor { it.run() }): VaultManager = VaultManager(
-            dir,
-            FileVaultStore(vaultFile),
-            FileAttemptStorage(attemptsFile),
-            pepper,
-            attemptsKey,
-            device,
-            { secure },
-            executor,
-            { it.run() },
-            clock,
-            100_000
-        )
+        fun manager(
+            executor: Executor = Executor { it.run() },
+            registerPreparation: Boolean = true,
+            preparationSucceeds: Boolean = true
+        ): VaultManager {
+            val manager = VaultManager(
+                dir,
+                FileVaultStore(vaultFile),
+                FileAttemptStorage(attemptsFile),
+                pepper,
+                attemptsKey,
+                device,
+                { secure },
+                executor,
+                { it.run() },
+                clock,
+                100_000
+            )
+            if (registerPreparation) {
+                manager.registerLockPreparation(object : VaultLockPreparation {
+                    override fun prepareLock(lease: VaultLockLease, completed: (Boolean) -> Unit) {
+                        completed(preparationSucceeds && lease.isValid())
+                    }
+                })
+            }
+            return manager
+        }
 
         fun setup(m: VaultManager, pin: String = PIN): VaultOutcome {
             val begun = call { m.beginSetup(it) }
@@ -361,6 +378,69 @@ class VaultManagerTest {
     }
 
     // ---------------- القفل ----------------
+
+    @Test
+    fun lockingWithoutCoordinatorIsRejectedAndKeepsSessionOpen() {
+        val env = Env()
+        val m = env.manager(registerPreparation = false)
+        env.setup(m)
+        val session = m.currentSession()!!
+        var result: VaultOutcome? = null
+
+        m.lock { result = it }
+
+        assertEquals(VaultError.LOCK_PREPARATION_FAILED, result?.error)
+        assertTrue(session.isOpen)
+        assertSame(session, m.currentSession())
+        val wrapped = session.keyWrapper().wrap(ByteArray(32) { 7 }, "probe".toByteArray())
+        assertArrayEquals(ByteArray(32) { 7 }, session.keyWrapper().unwrap(wrapped, "probe".toByteArray()))
+    }
+
+    @Test
+    fun failedLockPreparationLeavesSessionAndVmkUsable() {
+        val env = Env()
+        val m = env.manager(preparationSucceeds = false)
+        env.setup(m)
+        val session = m.currentSession()!!
+        val before = vmk(session)
+
+        val outcome = call { m.lock(it) }
+
+        assertEquals(VaultError.LOCK_PREPARATION_FAILED, outcome.error)
+        assertTrue(session.isOpen)
+        assertSame(session, m.currentSession())
+        assertArrayEquals(before, vmk(session))
+    }
+
+    @Test
+    fun duplicateLockDuringPreparationDoesNotDuplicateLockNotification() {
+        val env = Env()
+        val m = env.manager(registerPreparation = false)
+        var finishPreparation: ((Boolean) -> Unit)? = null
+        m.registerLockPreparation(object : VaultLockPreparation {
+            override fun prepareLock(lease: VaultLockLease, completed: (Boolean) -> Unit) {
+                finishPreparation = completed
+            }
+        })
+        env.setup(m)
+        val session = m.currentSession()!!
+        var notifications = 0
+        m.addLockListener { notifications++ }
+
+        m.lock()
+        assertTrue(session.isOpen)
+        assertNull(m.currentSession())
+
+        var repeated: VaultOutcome? = null
+        m.lock { repeated = it }
+        assertEquals(VaultError.LOCK_PREPARATION_FAILED, repeated?.error)
+        assertEquals(0, notifications)
+
+        finishPreparation!!(true)
+        assertFalse(session.isOpen)
+        assertNull(m.currentSession())
+        assertEquals(1, notifications)
+    }
 
     @Test
     fun lockingClosesTheSessionAndRejectsFurtherUse() {

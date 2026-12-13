@@ -131,21 +131,8 @@ class EncryptedClipDraftStore(
         EncryptedBlockByteSource.open(FileByteSource(file), wrapper, record.clipId, 1).use { decrypted ->
             record.openInputStream().use { expected ->
                 SourceInputStream(decrypted).use { actual ->
-                    val a = ByteArray(8192)
-                    val b = ByteArray(8192)
-                    try {
-                        while (true) {
-                            val na = expected.read(a)
-                            val nb = actual.read(b)
-                            if (na != nb) throw CryptoException("encrypted draft length mismatch")
-                            if (na < 0) break
-                            for (i in 0 until na) {
-                                if (a[i] != b[i]) throw CryptoException("encrypted draft content mismatch")
-                            }
-                        }
-                    } finally {
-                        a.fill(0)
-                        b.fill(0)
+                    if (!encryptedDraftStreamsEqual(expected, actual)) {
+                        throw CryptoException("encrypted draft content or length mismatch")
                     }
                 }
             }
@@ -164,4 +151,50 @@ class EncryptedClipDraftStore(
             private val DOMAIN = "ASKDRAFT-KEY-V1".toByteArray(StandardCharsets.US_ASCII)
         }
     }
+}
+
+
+/**
+ * Compares two independent streams without assuming that a read call fills the requested range.
+ * Each side is filled independently up to the buffer size or EOF. Reading the decrypted side to EOF
+ * also forces EncryptedBlockByteSource to authenticate every GCM block.
+ */
+internal fun encryptedDraftStreamsEqual(
+    expected: InputStream,
+    actual: InputStream,
+    bufferSize: Int = 8192
+): Boolean {
+    require(bufferSize > 0)
+    val left = ByteArray(bufferSize)
+    val right = ByteArray(bufferSize)
+    try {
+        while (true) {
+            val leftCount = readDraftChunk(expected, left)
+            val rightCount = readDraftChunk(actual, right)
+            if (leftCount != rightCount) return false
+            if (leftCount < 0) return true
+            for (index in 0 until leftCount) {
+                if (left[index] != right[index]) return false
+            }
+        }
+    } finally {
+        left.fill(0)
+        right.fill(0)
+    }
+}
+
+private fun readDraftChunk(input: InputStream, buffer: ByteArray): Int {
+    var count = 0
+    while (count < buffer.size) {
+        val read = input.read(buffer, count, buffer.size - count)
+        if (read < 0) return if (count == 0) -1 else count
+        if (read == 0) {
+            val next = input.read()
+            if (next < 0) return if (count == 0) -1 else count
+            buffer[count++] = next.toByte()
+        } else {
+            count += read
+        }
+    }
+    return count
 }
