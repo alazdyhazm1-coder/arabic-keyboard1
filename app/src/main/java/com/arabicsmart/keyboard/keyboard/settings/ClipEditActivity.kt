@@ -83,6 +83,7 @@ class ClipEditActivity : Activity(), EditRequestTarget, ClipDraftCoordinator.Edi
     private var suppressDraftUpdates = false
     private var draftFrozenForLock = false
     private var vaultLockInvalidated = false
+    private var draftReadinessPending = false
     private var loadDenialReason: ClipAccessDeniedException.Reason? = null
     private var firstTapDone = false
     private var discardDialog: AlertDialog? = null
@@ -157,6 +158,30 @@ class ClipEditActivity : Activity(), EditRequestTarget, ClipDraftCoordinator.Edi
 
         val retained = if (retainedSession != null) session.snapshot else null
 
+        if (protectedDraftSession) {
+            val coordinator = (application as ArabicSmartKeyboardApplication).draftCoordinator
+            draftCoordinator = coordinator
+            draftReadinessPending = true
+            setEditable(false)
+            coordinator.awaitMigrationReady { ready ->
+                draftReadinessPending = false
+                if (!ready || isFinishing || isDestroyed) {
+                    if (!isFinishing) {
+                        toast("تعذر تجهيز مسودات الخزنة بأمان.")
+                        finish()
+                    }
+                    return@awaitMigrationReady
+                }
+                continueEditorLoad(retained, savedInstanceState)
+            }
+        } else {
+            continueEditorLoad(retained, savedInstanceState)
+        }
+    }
+
+    private fun continueEditorLoad(retained: EditSnapshot?, savedInstanceState: Bundle?) {
+        if (isFinishing || isDestroyed) return
+
         @Suppress("DEPRECATION")
         val fromBundle = if (!protectedDraftSession && retained == null && savedInstanceState != null) {
             EditStateCodec.decode({ key -> savedInstanceState.get(key) }, clipId)
@@ -165,23 +190,17 @@ class ClipEditActivity : Activity(), EditRequestTarget, ClipDraftCoordinator.Edi
         }
 
         val snapshot = ClipEditLogic.startSnapshot(retained, fromBundle)
-
         if (snapshot != null) {
             if (retained == null) {
-                // استعادة من Bundle (جلسة جديدة بعد موت العملية): ما على القرص من مسودة كتبته الجلسة
-                // السابقة، فيُعدّ مكتوبًا بها كي يمحوه «تجاهل التعديلات».
                 session.sessionWroteDraft = true
                 session.olderDraft = null
             }
-
-            // استعادة: لا يُعاد التحميل من التخزين فوق النص الجاري تعديله.
             restore(snapshot)
         } else {
             loadFromStorage()
         }
 
         restorePendingDialog()
-
         // آخر خطوة: قد تصل هنا نتيجة حفظ انتهى أثناء غياب الشاشة (تدوير أثناء الحفظ).
         session.attach { result -> onSaveResult(result) }
     }
