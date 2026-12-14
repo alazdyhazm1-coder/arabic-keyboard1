@@ -124,7 +124,7 @@ class ClipDraftCoordinator(
     /** Flush غير حاجب؛ يُستدعى من onStop أو قبل إنهاء جلسة التحرير. */
     fun flush(sessionId: String, completed: ((Boolean) -> Unit)? = null) {
         autosave.removeCallbacksAndMessages(sessionId)
-        saveLatest(sessionId, lease = null, force = true, completed = completed)
+        saveLatest(sessionId, lease = null, force = false, completed = completed)
     }
 
     private fun schedule(sessionId: String, generation: Long) {
@@ -278,7 +278,7 @@ class ClipDraftCoordinator(
             var freezeOk = true
             for ((sessionId, reference, previous) in targets) {
                 val controller = reference?.get()
-                val latest = controller?.freezeForVaultLock() ?: previous
+                val latest = if (controller != null) controller.freezeForVaultLock() else previous
                 if (latest == null || latest.clipId != synchronized(lock) { records[sessionId]?.clipId }) {
                     freezeOk = false
                     break
@@ -378,7 +378,7 @@ class ClipDraftCoordinator(
         val clear = {
             controllers.forEach { it.get()?.clearSensitiveEditorState() }
         }
-        if (Looper.myLooper() == Looper.getMainLooper()) clear() else main.post(clear)
+        if (Looper.myLooper() == Looper.getMainLooper()) clear() else main.post { clear() }
     }
 
     companion object {
