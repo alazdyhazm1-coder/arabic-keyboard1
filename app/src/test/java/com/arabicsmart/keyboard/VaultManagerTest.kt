@@ -638,6 +638,60 @@ class VaultManagerTest {
     }
 
     @Test
+    fun vaultSessionMaterialComparisonRejectsDifferentVmkOrVaultId() {
+        val expected = VaultSession(ByteArray(32) { 7 }, ByteArray(16) { 3 })
+        val sameMaterial = VaultSession(ByteArray(32) { 7 }, ByteArray(16) { 3 })
+        val differentVmk = VaultSession(ByteArray(32) { 8 }, ByteArray(16) { 3 })
+        val differentVaultId = VaultSession(ByteArray(32) { 7 }, ByteArray(16) { 4 })
+
+        try {
+            assertTrue(expected.sameMaterialAs(sameMaterial))
+            assertFalse(expected.sameMaterialAs(differentVmk))
+            assertFalse(expected.sameMaterialAs(differentVaultId))
+        } finally {
+            expected.close()
+            sameMaterial.close()
+            differentVmk.close()
+            differentVaultId.close()
+        }
+    }
+
+    @Test
+    fun resetPinRequestedDuringNaturalLockCannotReplaceSessionOrInvalidateItsLease() {
+        val env = Env()
+        val manager = env.manager(registerPreparation = false)
+        var activeLease: VaultLockLease? = null
+        var completePreparation: ((Boolean) -> Unit)? = null
+        manager.registerLockPreparation(object : VaultLockPreparation {
+            override fun prepareLock(lease: VaultLockLease, completed: (Boolean) -> Unit) {
+                activeLease = lease
+                completePreparation = completed
+            }
+        })
+        assertTrue(env.setup(manager).ok)
+        val session = manager.currentSession()!!
+
+        manager.lock()
+        val lease = activeLease!!
+        assertTrue(lease.isValid())
+        assertTrue(lease.isBoundTo(session))
+        assertNull(manager.currentSession())
+        assertTrue(session.isOpen)
+
+        val reset = call { manager.resetPin(pin("864209"), it) }
+
+        assertEquals(VaultError.LOCK_PREPARATION_FAILED, reset.error)
+        assertTrue("rejected resetPin must not close the authenticated session", session.isOpen)
+        assertTrue("rejected resetPin must not invalidate the active natural-lock lease", lease.isValid())
+        assertTrue(lease.isBoundTo(session))
+
+        completePreparation!!(true)
+        assertFalse(session.isOpen)
+        assertNull(manager.currentSession())
+        assertFalse(lease.isValid())
+    }
+
+    @Test
     fun resetPinKeepsAutosaveCommitsAvailableAndRejectsNaturalLockUntilDone() {
         val env = Env()
         val resetEntered = CountDownLatch(1)
