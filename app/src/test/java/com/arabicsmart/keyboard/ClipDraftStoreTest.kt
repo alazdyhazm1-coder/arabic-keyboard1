@@ -55,9 +55,9 @@ class ClipDraftStoreTest {
 
     @Test
     fun largeTextIsNotLimitedByBundleSize() {
-        val big = "\u0645x\uD83D\uDE00".repeat(700_000) // ≈ 2.1 مليون حرف و ≈ 5.6 MB
+        val big = "\u0645x\uD83D\uDE00".repeat(300_000) // 900,000 code points; UTF-8 payload remains above 2 MB
 
-        store().write(snap(original = "o", current = big))
+        store().write(snap(original = "o", current = big, start = 0, end = 0))
 
         val read = valid(store().read(7L))
 
@@ -118,6 +118,7 @@ class ClipDraftStoreTest {
         outside.writeText("not managed")
         assertFalse(s.deleteSource(outside, 7L))
 
+        assertTrue(dir().mkdirs())
         val wrongId = File(dir(), "draft_8.tmp")
         wrongId.writeText("not managed")
         assertFalse(s.deleteSource(wrongId, 7L))
@@ -190,8 +191,8 @@ class ClipDraftStoreTest {
     @Test
     fun draftsOfDifferentItemsAreIndependent() {
         val s = store()
-        s.write(snap(id = 1L, current = "one"))
-        s.write(snap(id = 2L, current = "two"))
+        s.write(snap(id = 1L, current = "one", start = 0, end = 3))
+        s.write(snap(id = 2L, current = "two", start = 0, end = 3))
 
         s.delete(1L)
 
