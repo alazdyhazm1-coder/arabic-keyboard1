@@ -77,6 +77,54 @@ class ClipDraftStoreTest {
     }
 
     @Test
+    fun legacySourcesListPublishedBinBeforeTmpRegardlessOfModificationTime() {
+        val s = store()
+        s.write(snap(id = 27L, original = "bin original", current = "bin current"))
+        val bin = File(dir(), "draft_27.bin")
+        val tmpFile = File(dir(), "draft_27.tmp")
+        bin.copyTo(tmpFile, overwrite = true)
+
+        assertTrue(bin.setLastModified(1_000L))
+        assertTrue(tmpFile.setLastModified(System.currentTimeMillis()))
+
+        val sources = s.listLegacySources()
+        assertEquals(2, sources.size)
+        assertEquals(listOf(true, false), sources.map { it.isPublished })
+        assertEquals(listOf("draft_27.bin", "draft_27.tmp"), sources.map { it.file.name })
+        assertEquals("bin current", valid(s.readFile(sources[0].file, 27L)).current)
+        assertEquals("bin current", valid(s.readFile(sources[1].file, 27L)).current)
+    }
+
+    @Test
+    fun validTmpIsAvailableAsTheOnlyLegacyRecoveryCandidate() {
+        val s = store()
+        s.write(snap(id = 28L, original = "tmp original", current = "tmp only"))
+        val bin = File(dir(), "draft_28.bin")
+        val tmpFile = File(dir(), "draft_28.tmp")
+        bin.copyTo(tmpFile, overwrite = true)
+        assertTrue(bin.delete())
+
+        val sources = s.listLegacySources()
+        assertEquals(1, sources.size)
+        assertFalse(sources.single().isPublished)
+        assertEquals("draft_28.tmp", sources.single().file.name)
+        assertEquals("tmp only", valid(s.readFile(sources.single().file, 28L)).current)
+    }
+
+    @Test
+    fun rejectsLegacySourceOutsideDraftDirectoryOrWithDifferentId() {
+        val s = store()
+        val outside = File(tmp.root, "draft_7.bin")
+        outside.writeText("not managed")
+        assertFalse(s.deleteSource(outside, 7L))
+
+        val wrongId = File(dir(), "draft_8.tmp")
+        wrongId.writeText("not managed")
+        assertFalse(s.deleteSource(wrongId, 7L))
+        assertTrue(wrongId.exists())
+    }
+
+    @Test
     fun missingDraftIsReportedAsMissing() {
         assertTrue(store().read(1L) is ClipDraftStore.ReadResult.Missing)
     }
