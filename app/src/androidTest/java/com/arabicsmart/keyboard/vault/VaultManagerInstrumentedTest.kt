@@ -18,6 +18,7 @@ import com.arabicsmart.keyboard.clip.EncryptedClipDraftStore
 import com.arabicsmart.keyboard.clip.EditSnapshot
 import com.arabicsmart.keyboard.clip.ClipManager
 import com.arabicsmart.keyboard.clip.ClipEditLogic
+import com.arabicsmart.keyboard.crypto.KeyWrapper
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.io.File
@@ -1300,6 +1301,278 @@ class VaultManagerInstrumentedTest {
         } finally {
             releaseIo.countDown()
             encryptedRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun naturalLockWaitsForClipIoAndRejectsEditorRegistrationDuringPreparation() {
+        val vaultDir = tempDir()
+        val device = SoftDeviceProvider()
+        val vault = manager(vaultDir, device)
+        assertTrue(setup(vault).ok)
+        val encryptedRoot = tempDir()
+        val store = EncryptedClipDraftStore(encryptedRoot)
+        val clipManager = ClipManager.get(context)
+        val coordinator = ClipDraftCoordinator(clipManager, store, vault)
+        assertTrue(awaitMigrationReady(coordinator))
+
+        val clipId = uniqueMigrationClipId()
+        val latest = EditSnapshot(clipId, "before", "latest frozen editor value", 2, 10, true)
+        val freezeStarted = CountDownLatch(1)
+        val controller = RecordingEditorController(latest, duringFreeze = { freezeStarted.countDown() })
+        assertTrue(coordinator.register("w3-lock-race", clipId, controller))
+        assertTrue(coordinator.update("w3-lock-race", latest))
+        vault.registerLockPreparation(coordinator)
+        vault.addLockListener { coordinator.onVaultLocked() }
+        val originalSession = vault.currentSession()!!
+
+        // احجز clip-io أولًا، ثم ضع Flush عاديًا قبل عمل تحضير القفل في الطابور نفسه.
+        val ioEntered = CountDownLatch(1)
+        val releaseIo = CountDownLatch(1)
+        clipManager.executeDraftIo {
+            ioEntered.countDown()
+            assertTrue("clip-io blocker timed out", releaseIo.await(20, TimeUnit.SECONDS))
+        }
+        assertTrue("clip-io blocker did not start", ioEntered.await(5, TimeUnit.SECONDS))
+        coordinator.flush("w3-lock-race")
+
+        val lockDone = CountDownLatch(1)
+        var outcome: VaultOutcome? = null
+        vault.lock {
+            outcome = it
+            lockDone.countDown()
+        }
+
+        try {
+            assertTrue("editor was not frozen on Main", freezeStarted.await(10, TimeUnit.SECONDS))
+            assertEquals(1, controller.freezeCalls.get())
+            assertFalse(
+                "a second editor must not register after the lock snapshot has been captured",
+                coordinator.register("w3-late-editor", uniqueMigrationClipId(), noOpEditorController())
+            )
+            assertFalse(
+                "updates must be rejected while the editor set is frozen for lock",
+                coordinator.update("w3-lock-race", latest.copy(current = "late update", selStart = 0, selEnd = 4))
+            )
+            assertNull("public session is hidden during preparation", vault.currentSession())
+            assertTrue("VMK/session must remain open until clip-io verification finishes", originalSession.isOpen)
+            assertFalse("natural lock completed while clip-io was deliberately blocked", lockDone.await(150, TimeUnit.MILLISECONDS))
+        } finally {
+            releaseIo.countDown()
+        }
+
+        try {
+            assertTrue("natural lock did not finish after clip-io drained", lockDone.await(30, TimeUnit.SECONDS))
+            assertTrue("natural lock failed: ${outcome?.error}", outcome!!.ok)
+            assertFalse(originalSession.isOpen)
+            assertTrue(call { vault.unlock("123456".toCharArray(), it) }.ok)
+            val restored = store.read(clipId, vault.currentSession()!!.keyWrapper())
+            assertNotNull(restored)
+            assertEquals("latest frozen editor value", restored!!.current)
+            assertEquals(2, restored.selStart)
+            assertEquals(10, restored.selEnd)
+            assertFalse(store.hasPendingTemps())
+        } finally {
+            releaseIo.countDown()
+            encryptedRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun encryptedDraftGcmReadbackFailureDoesNotCommitOrReplaceLastVerifiedDraft() {
+        val vaultDir = tempDir()
+        val vault = manager(vaultDir, SoftDeviceProvider())
+        assertTrue(setup(vault).ok)
+        val root = tempDir()
+        val store = EncryptedClipDraftStore(root)
+        val session = vault.currentSession()!!
+        val clipId = uniqueMigrationClipId()
+        val original = ClipDraftRecord.fromSnapshot(
+            EditSnapshot(clipId, "original", "trusted final", 0, 12, false), 1L
+        )
+        val replacement = ClipDraftRecord.fromSnapshot(
+            EditSnapshot(clipId, "original", "must fail GCM verification", 1, 25, true), 2L
+        )
+        val delegate = session.keyWrapper()
+        store.write(original, delegate) { commit -> vault.commitDraftIfCurrent(session, commit) }
+
+        val corruptedWrapper = object : KeyWrapper {
+            override fun wrap(fileKey: ByteArray, aad: ByteArray): ByteArray =
+                delegate.wrap(fileKey, aad)
+
+            override fun unwrap(wrapped: ByteArray, aad: ByteArray): ByteArray =
+                delegate.unwrap(wrapped, aad).also { key ->
+                    key[0] = (key[0].toInt() xor 0x01).toByte()
+                }
+        }
+        val commitReached = AtomicBoolean(false)
+        var failed = false
+        try {
+            try {
+                store.write(replacement, corruptedWrapper) {
+                    commitReached.set(true)
+                    true
+                }
+            } catch (_: Exception) {
+                failed = true
+            }
+            assertTrue("corrupted key must fail authenticated read-back", failed)
+            assertFalse("commit gate must not run before GCM verification succeeds", commitReached.get())
+            assertEquals(original, store.read(clipId, session.keyWrapper()))
+            assertFalse("failed verification left an unresolved temp file", store.hasPendingTemps())
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun emergencyCloseDuringEncryptedWriteRejectsCommitAndPreservesPreviousFinal() {
+        val vaultDir = tempDir()
+        val device = SoftDeviceProvider()
+        val vault = manager(vaultDir, device)
+        assertTrue(setup(vault).ok)
+        val root = tempDir()
+        val store = EncryptedClipDraftStore(root)
+        val session = vault.currentSession()!!
+        val clipId = uniqueMigrationClipId()
+        val trusted = ClipDraftRecord.fromSnapshot(
+            EditSnapshot(clipId, "original", "last committed value", 0, 19, false), 1L
+        )
+        val pending = ClipDraftRecord.fromSnapshot(
+            EditSnapshot(clipId, "original", "late encrypted write", 1, 21, true), 2L
+        )
+        store.write(trusted, session.keyWrapper()) { commit -> vault.commitDraftIfCurrent(session, commit) }
+
+        val delegate = session.keyWrapper()
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val writeDone = CountDownLatch(1)
+        val writeSucceeded = AtomicBoolean(false)
+        val commitAccepted = AtomicBoolean(false)
+        var cachedKey: ByteArray? = null
+        var cachedWrapped: ByteArray? = null
+        var cachedAad: ByteArray? = null
+        val inFlightWrapper = object : KeyWrapper {
+            override fun wrap(fileKey: ByteArray, aad: ByteArray): ByteArray {
+                val wrapped = delegate.wrap(fileKey, aad)
+                cachedKey = fileKey.copyOf()
+                cachedWrapped = wrapped.copyOf()
+                cachedAad = aad.copyOf()
+                entered.countDown()
+                if (!release.await(20, TimeUnit.SECONDS)) {
+                    throw java.io.IOException("test encryption gate timed out")
+                }
+                return wrapped
+            }
+
+            override fun unwrap(wrapped: ByteArray, aad: ByteArray): ByteArray {
+                val key = cachedKey
+                if (key != null && cachedWrapped?.contentEquals(wrapped) == true &&
+                    cachedAad?.contentEquals(aad) == true
+                ) {
+                    return key.copyOf()
+                }
+                return delegate.unwrap(wrapped, aad)
+            }
+        }
+
+        try {
+            ClipManager.get(context).executeDraftIo {
+                try {
+                    store.write(pending, inFlightWrapper) { commit ->
+                        val accepted = vault.commitDraftIfCurrent(session, commit)
+                        commitAccepted.set(accepted)
+                        accepted
+                    }
+                    writeSucceeded.set(true)
+                } catch (_: Exception) {
+                    writeSucceeded.set(false)
+                } finally {
+                    writeDone.countDown()
+                }
+            }
+
+            assertTrue("encrypted write never entered its key-wrap phase", entered.await(10, TimeUnit.SECONDS))
+            vault.emergencyClose()
+            assertNull(vault.currentSession())
+            assertFalse("emergency close must wipe the active session immediately", session.isOpen)
+            release.countDown()
+            assertTrue("in-flight encrypted write did not complete", writeDone.await(20, TimeUnit.SECONDS))
+            assertFalse("a pre-emergency write must not finish as a committed draft", writeSucceeded.get())
+            assertFalse("a pre-emergency commit must be denied by the session guard", commitAccepted.get())
+            assertFalse("failed in-flight write left an active temp file", store.hasPendingTemps())
+
+            assertTrue(call { vault.unlock("123456".toCharArray(), it) }.ok)
+            assertEquals(
+                "emergency close must preserve the last authenticated final",
+                trusted,
+                store.read(clipId, vault.currentSession()!!.keyWrapper())
+            )
+        } finally {
+            release.countDown()
+            cachedKey?.fill(0)
+            cachedWrapped?.fill(0)
+            cachedAad?.fill(0)
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun encryptedRestoreQueuedBeforeNaturalLockCannotReturnAStaleFoundResult() {
+        val vaultDir = tempDir()
+        val vault = manager(vaultDir, SoftDeviceProvider())
+        assertTrue(setup(vault).ok)
+        val root = tempDir()
+        val store = EncryptedClipDraftStore(root)
+        val clipManager = ClipManager.get(context)
+        val coordinator = ClipDraftCoordinator(clipManager, store, vault)
+        assertTrue(awaitMigrationReady(coordinator))
+        val session = vault.currentSession()!!
+        val clipId = uniqueMigrationClipId()
+        val record = ClipDraftRecord.fromSnapshot(
+            EditSnapshot(clipId, "before", "do not resurrect after lock", 0, 30, true), 1L
+        )
+        store.write(record, session.keyWrapper()) { commit ->
+            vault.commitDraftIfCurrent(session, commit)
+        }
+
+        val ioEntered = CountDownLatch(1)
+        val releaseIo = CountDownLatch(1)
+        clipManager.executeDraftIo {
+            ioEntered.countDown()
+            assertTrue("restore test clip-io blocker timed out", releaseIo.await(20, TimeUnit.SECONDS))
+        }
+        assertTrue("restore test blocker did not start", ioEntered.await(5, TimeUnit.SECONDS))
+
+        val restoreDone = CountDownLatch(1)
+        var restoreResult: ClipDraftCoordinator.RestoreResult? = null
+        coordinator.restoreEncryptedDraft(clipId) {
+            restoreResult = it
+            restoreDone.countDown()
+        }
+        vault.registerLockPreparation(coordinator)
+        vault.addLockListener { coordinator.onVaultLocked() }
+        val lockDone = CountDownLatch(1)
+        var lockOutcome: VaultOutcome? = null
+        vault.lock {
+            lockOutcome = it
+            lockDone.countDown()
+        }
+
+        try {
+            releaseIo.countDown()
+            assertTrue("stale restore callback timed out", restoreDone.await(20, TimeUnit.SECONDS))
+            assertTrue("natural lock callback timed out", lockDone.await(30, TimeUnit.SECONDS))
+            assertTrue("natural lock failed: ${lockOutcome?.error}", lockOutcome!!.ok)
+            assertTrue(
+                "restore started under the old session must be rejected after lock preparation begins",
+                restoreResult === ClipDraftCoordinator.RestoreResult.Failed
+            )
+            assertFalse(session.isOpen)
+            assertNull(vault.currentSession())
+        } finally {
+            releaseIo.countDown()
+            root.deleteRecursively()
         }
     }
 
