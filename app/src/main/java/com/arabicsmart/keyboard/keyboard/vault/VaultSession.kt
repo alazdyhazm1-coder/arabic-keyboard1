@@ -37,10 +37,27 @@ class VaultSession internal constructor(
         return block(key)
     }
 
-    /** مقارنة هوية الخزنة ومادة VMK دون إرجاع المفتاح أو إنشاء نسخة منه. */
+    /**
+     * مقارنة هوية الخزنة ومادة VMK داخل الجلسة. تُنسخ المادتان مؤقتًا تحت قفل كل جلسة على حدة
+     * ثم تُمحى النسختان؛ لا نحتفظ بقفلي الجلستين معًا كي لا يحدث deadlock عند المقارنة المتعاكسة.
+     * تُجرى المقارنتان constant-time ولا يخرج VMK من هذا الكائن.
+     */
     internal fun sameMaterialAs(other: VaultSession): Boolean {
-        if (!MessageDigest.isEqual(vaultId, other.vaultId)) return false
-        return withVmk { left -> other.withVmk { right -> MessageDigest.isEqual(left, right) } }
+        val sameVault = MessageDigest.isEqual(vaultId, other.vaultId)
+        val left = withVmk { it.copyOf() }
+        val right = try {
+            other.withVmk { it.copyOf() }
+        } catch (error: Exception) {
+            left.fill(0)
+            throw error
+        }
+        return try {
+            val sameKey = MessageDigest.isEqual(left, right)
+            sameVault && sameKey
+        } finally {
+            left.fill(0)
+            right.fill(0)
+        }
     }
 
     /** مغلِّف مفاتيح ملفات (A1) يستخدم VMK الجلسة ويفشل بعد إغلاقها. */
