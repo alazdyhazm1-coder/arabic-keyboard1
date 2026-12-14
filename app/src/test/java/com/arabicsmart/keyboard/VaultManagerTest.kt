@@ -522,6 +522,93 @@ class VaultManagerTest {
     }
 
     @Test
+    fun vaultSessionMaterialComparisonRequiresMatchingVaultIdAndVmk() {
+        val vmk = ByteArray(32) { (it + 1).toByte() }
+        val vaultId = ByteArray(16) { (it + 11).toByte() }
+        val sameMaterial = VaultSession(vmk.copyOf(), vaultId.copyOf())
+        val sameKeyDifferentVault = VaultSession(vmk.copyOf(), ByteArray(16) { (it + 12).toByte() })
+        val differentKeySameVault = VaultSession(ByteArray(32) { (it + 2).toByte() }, vaultId.copyOf())
+
+        val sameMaterialPeer = VaultSession(vmk.copyOf(), vaultId.copyOf())
+        try {
+            assertTrue(sameMaterial.sameMaterialAs(sameMaterialPeer))
+            assertFalse(sameMaterial.sameMaterialAs(sameKeyDifferentVault))
+            assertFalse(sameMaterial.sameMaterialAs(differentKeySameVault))
+        } finally {
+            sameMaterialPeer.close()
+            sameMaterial.close()
+            sameKeyDifferentVault.close()
+            differentKeySameVault.close()
+            vmk.fill(0)
+            vaultId.fill(0)
+        }
+    }
+
+    @Test
+    fun resetPinRejectsDifferentVmkAndNeverInstallsTheTemporarySession() {
+        val env = Env()
+        val alterNextOpen = AtomicBoolean(false)
+        val mismatchingDevice = object : DeviceKeyProvider {
+            override fun exists(): Boolean = env.device.exists()
+            override fun create() = env.device.create()
+            override fun delete() = env.device.delete()
+
+            override fun cipher(): EnvelopeCipher {
+                val delegate = env.device.cipher()
+                return object : EnvelopeCipher {
+                    override fun seal(aad: ByteArray, plain: ByteArray): ByteArray =
+                        delegate.seal(aad, plain)
+
+                    override fun open(aad: ByteArray, sealed: ByteArray): ByteArray =
+                        delegate.open(aad, sealed).also { plaintext ->
+                            if (alterNextOpen.compareAndSet(true, false)) {
+                                plaintext[0] = (plaintext[0].toInt() xor 0x01).toByte()
+                            }
+                        }
+                }
+            }
+        }
+        val manager = env.manager(deviceProvider = mismatchingDevice)
+        assertTrue(env.setup(manager).ok)
+        val activeSession = manager.currentSession()!!
+        var lockNotifications = 0
+        manager.addLockListener { lockNotifications++ }
+
+        alterNextOpen.set(true)
+        val outcome = call { manager.resetPin(pin("975310"), it) }
+
+        assertEquals(VaultError.CRYPTO_FAILURE, outcome.error)
+        assertFalse("mismatched VMK must close the previous active session safely", activeSession.isOpen)
+        assertNull("temporary mismatched session must never replace the active session", manager.currentSession())
+        assertEquals(1, lockNotifications)
+    }
+
+    @Test
+    fun resetPinIsRejectedWhileNaturalLockLeaseIsPendingAndKeepsTheOriginalSession() {
+        val env = Env()
+        val manager = env.manager(registerPreparation = false)
+        var finishPreparation: ((Boolean) -> Unit)? = null
+        manager.registerLockPreparation(object : VaultLockPreparation {
+            override fun prepareLock(lease: VaultLockLease, completed: (Boolean) -> Unit) {
+                finishPreparation = completed
+            }
+        })
+        assertTrue(env.setup(manager).ok)
+        val originalSession = manager.currentSession()!!
+
+        manager.lock()
+        assertTrue(originalSession.isOpen)
+        assertNull(manager.currentSession())
+        val reset = call { manager.resetPin(pin("975310"), it) }
+        assertEquals(VaultError.LOCK_PREPARATION_FAILED, reset.error)
+        assertTrue(originalSession.isOpen)
+
+        finishPreparation!!(false)
+        assertSame(originalSession, manager.currentSession())
+        assertTrue(originalSession.isOpen)
+    }
+
+    @Test
     fun emergencyCloseInvalidatesSessionAndRejectsEveryLaterDraftCommit() {
         val env = Env()
         val manager = env.manager()
