@@ -140,7 +140,12 @@ class VaultManagerInstrumentedTest {
 
     private fun tempDir(): File = File(context.cacheDir, "vault-mgr-${System.nanoTime()}").also { it.mkdirs() }
 
-    private fun manager(dir: File, device: DeviceKeyProvider, secure: () -> Boolean = { true }): VaultManager {
+    private fun manager(
+        dir: File,
+        device: DeviceKeyProvider,
+        secure: () -> Boolean = { true },
+        executor: Executor = Executor { it.run() }
+    ): VaultManager {
         val manager = VaultManager(
             dir,
             FileVaultStore(File(dir, "vault.bin")),
@@ -149,7 +154,7 @@ class VaultManagerInstrumentedTest {
             attempts(),
             device,
             secure,
-            Executor { it.run() },
+            executor,
             { it.run() },
             SystemWallClock,
             100_000,
@@ -1767,6 +1772,143 @@ class VaultManagerInstrumentedTest {
                 value.third.fill(0)
             }
             root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun resetPinDuringEncryptedCoordinatorAutosaveKeepsSessionAndLatestGeneration() {
+        val dir = tempDir()
+        val device = SoftDeviceProvider()
+        val blockNextDeviceOpen = AtomicBoolean(false)
+        val resetEnteredDeviceOpen = CountDownLatch(1)
+        val releaseDeviceOpen = CountDownLatch(1)
+        val blockingDevice = object : DeviceKeyProvider {
+            override fun exists(): Boolean = device.exists()
+            override fun create() = device.create()
+            override fun delete() = device.delete()
+
+            override fun cipher(): EnvelopeCipher {
+                val delegate = device.cipher()
+                return object : EnvelopeCipher {
+                    override fun seal(aad: ByteArray, plain: ByteArray): ByteArray =
+                        delegate.seal(aad, plain)
+
+                    override fun open(aad: ByteArray, sealed: ByteArray): ByteArray {
+                        if (blockNextDeviceOpen.compareAndSet(true, false)) {
+                            resetEnteredDeviceOpen.countDown()
+                            if (!releaseDeviceOpen.await(20, TimeUnit.SECONDS)) {
+                                throw java.io.IOException("resetPin test device-open gate timed out")
+                            }
+                        }
+                        return delegate.open(aad, sealed)
+                    }
+                }
+            }
+        }
+        val runVaultOperationsAsync = AtomicBoolean(false)
+        val executor = Executor { command ->
+            if (runVaultOperationsAsync.get()) {
+                Thread(command, "w3-reset-pin-test").start()
+            } else {
+                command.run()
+            }
+        }
+        val vault = manager(dir, blockingDevice, executor = executor)
+        assertTrue(setup(vault).ok)
+        val activeSession = vault.currentSession()!!
+        val clipManager = ClipManager.get(context)
+        val store = EncryptedClipDraftStore(File(dir, "clips"))
+        val coordinator = ClipDraftCoordinator(clipManager, store, vault)
+        assertTrue(awaitMigrationReady(coordinator))
+
+        val clipId = uniqueMigrationClipId()
+        val editorId = "w3-reset-autosave-$clipId"
+        val firstText = "before reset autosave"
+        val firstSnapshot = EditSnapshot(
+            clipId, "original", firstText, 0, firstText.length, true
+        )
+        val latestText = "new generation during reset"
+        val latestSnapshot = EditSnapshot(
+            clipId, "original", latestText, 2, latestText.length, true
+        )
+        val controller = RecordingEditorController(firstSnapshot)
+        assertTrue(coordinator.register(editorId, clipId, controller, initialGeneration = 10L))
+        assertTrue(coordinator.update(editorId, firstSnapshot))
+
+        val firstFlushDone = CountDownLatch(1)
+        val firstFlushSucceeded = AtomicBoolean(false)
+        coordinator.flush(editorId) {
+            firstFlushSucceeded.set(it)
+            firstFlushDone.countDown()
+        }
+        assertTrue("initial encrypted generation did not flush", firstFlushDone.await(15, TimeUnit.SECONDS))
+        assertTrue(firstFlushSucceeded.get())
+        val firstRecord = store.read(clipId, activeSession.keyWrapper())
+        assertNotNull(firstRecord)
+        assertEquals(11L, firstRecord!!.generation)
+        assertEquals(firstText, firstRecord.current)
+
+        blockNextDeviceOpen.set(true)
+        runVaultOperationsAsync.set(true)
+        val resetDone = CountDownLatch(1)
+        var resetOutcome: VaultOutcome? = null
+        val releaseReset = {
+            releaseDeviceOpen.countDown()
+        }
+        try {
+            vault.resetPin("864209".toCharArray()) {
+                resetOutcome = it
+                resetDone.countDown()
+            }
+            assertTrue(
+                "resetPin did not reach its device-envelope operation",
+                resetEnteredDeviceOpen.await(10, TimeUnit.SECONDS)
+            )
+            assertSame(
+                "same-material reset must keep the current session visible while rewrapping",
+                activeSession,
+                vault.currentSession()
+            )
+
+            controller.frozenSnapshot = latestSnapshot
+            assertTrue("latest editor generation was rejected during resetPin", coordinator.update(editorId, latestSnapshot))
+
+            // The coordinator's one-second quiet-period autosave is allowed to run while resetPin
+            // is held at the device-envelope boundary. Enqueue a clip-io barrier after that
+            // deadline so this assertion observes the actual autosave write, not a manual flush.
+            val autosaveQueueDrained = CountDownLatch(1)
+            Handler(Looper.getMainLooper()).postDelayed(
+                { clipManager.executeDraftIo { autosaveQueueDrained.countDown() } },
+                1_500L
+            )
+            assertTrue(
+                "scheduled encrypted autosave did not finish while resetPin was in progress",
+                autosaveQueueDrained.await(15, TimeUnit.SECONDS)
+            )
+
+            val savedDuringReset = store.read(clipId, activeSession.keyWrapper())
+            assertNotNull(savedDuringReset)
+            assertEquals("autosave should advance exactly one generation", 12L, savedDuringReset!!.generation)
+            assertEquals(latestText, savedDuringReset.current)
+            assertSame("autosave must not replace the active session during resetPin", activeSession, vault.currentSession())
+            assertTrue(activeSession.isOpen)
+        } finally {
+            releaseReset()
+        }
+
+        try {
+            assertTrue("resetPin completion timed out", resetDone.await(15, TimeUnit.SECONDS))
+            assertTrue("resetPin failed: ${resetOutcome?.error}", resetOutcome!!.ok)
+            assertSame("matching resetPin must retain the exact session object", activeSession, vault.currentSession())
+            assertTrue(activeSession.isOpen)
+
+            val finalRecord = store.read(clipId, activeSession.keyWrapper())
+            assertNotNull(finalRecord)
+            assertEquals("resetPin must not reorder or roll back draft generations", 12L, finalRecord!!.generation)
+            assertEquals(latestText, finalRecord.current)
+        } finally {
+            releaseReset()
+            dir.deleteRecursively()
         }
     }
 
