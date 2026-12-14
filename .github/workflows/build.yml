@@ -322,7 +322,7 @@ jobs:
     name: Build and verify permanent-signed release APK
     # Secrets are exposed only to a push or manual dispatch on this trusted branch.
     # Pull-request events and all other branches cannot enter this job.
-    if: github.ref == 'refs/heads/phase8_3-b2-4-drafts-session' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    if: github.ref == 'refs/heads/phase8_3-b2-4-drafts-session' && github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     permissions:
       contents: read
