@@ -393,16 +393,31 @@ class ClipDraftCoordinator(
 
     /** ينتظر بوابة الترحيل على Main Thread؛ لا يُتاح المحرر المحمي قبل نجاحها. */
     fun awaitMigrationReady(completed: (Boolean) -> Unit) {
-        if (isMigrationReady()) {
-            main.post { completed(true) }
-            return
-        }
+        // حتى لو اكتمل الترحيل في عملية سابقة، لا تُعرض المسودة إلا بعد مصادقة هذه الجلسة.
         if (vaultManager.currentSession() == null) {
             main.post { completed(false) }
             return
         }
-        synchronized(lock) { migrationWaiters.add(completed) }
-        onVaultUnlocked()
+
+        var alreadyReady = false
+        var shouldStart = false
+        synchronized(lock) {
+            if (migrationState == MigrationState.READY || migrationState == MigrationState.NOT_REQUIRED) {
+                alreadyReady = true
+            } else {
+                // إعادة الفحص تحت القفل تمنع ضياع callback إذا اكتمل الترحيل بين الفحص والتسجيل.
+                migrationWaiters.add(completed)
+                shouldStart = migrationState != MigrationState.RUNNING
+            }
+        }
+
+        if (alreadyReady) {
+            main.post {
+                completed(vaultManager.currentSession() != null && isMigrationReady())
+            }
+        } else if (shouldStart) {
+            onVaultUnlocked()
+        }
     }
 
     /**
