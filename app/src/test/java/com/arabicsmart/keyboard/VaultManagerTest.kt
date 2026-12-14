@@ -1014,6 +1014,20 @@ class VaultManagerTest {
     }
 
     @Test
+    fun throwingStateListenerDoesNotBlockOtherListenersOrOperationCallback() {
+        val env = Env()
+        val manager = env.manager()
+        var successfulListenerCalls = 0
+        manager.addStateListener { throw IllegalStateException("injected state listener failure") }
+        manager.addStateListener { successfulListenerCalls++ }
+
+        val result = call { manager.refresh(it) }
+
+        assertTrue("state listener exception must not turn refresh into an operation failure", result.ok)
+        assertEquals("later listeners must still be notified", 1, successfulListenerCalls)
+    }
+
+    @Test
     fun stateListenersAreNotifiedAfterEachOperation() {
         val env = Env()
         val m = env.manager()
