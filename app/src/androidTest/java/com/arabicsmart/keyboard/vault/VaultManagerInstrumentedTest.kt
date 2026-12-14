@@ -6,6 +6,13 @@ import android.os.ParcelFileDescriptor
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.arabicsmart.keyboard.settings.ProtectionActivity
+import com.arabicsmart.keyboard.clip.ClipDraftCoordinator
+import com.arabicsmart.keyboard.clip.ClipDraftRecord
+import com.arabicsmart.keyboard.clip.EncryptedClipDraftStore
+import com.arabicsmart.keyboard.clip.EditSnapshot
+import com.arabicsmart.keyboard.clip.ClipManager
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.io.File
 import java.security.KeyStore
 import java.security.SecureRandom
@@ -170,6 +177,42 @@ class VaultManagerInstrumentedTest {
     }
 
     private fun androidKeyStore(): KeyStore = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+
+    @Test
+    fun coordinatorRestoresEncryptedDraftOnlyWithTheAuthenticatedSession() {
+        val dir = tempDir()
+        val device = SoftDeviceProvider()
+        val m = manager(dir, device)
+        assertTrue(setup(m).ok)
+        val session = m.currentSession()!!
+        val store = EncryptedClipDraftStore(File(dir, "clips"))
+        val snapshot = EditSnapshot(77L, "original", "edited 🙂", 2, 8, true)
+        val record = ClipDraftRecord.fromSnapshot(snapshot, 6L)
+
+        store.write(record, session.keyWrapper()) { commit ->
+            m.commitDraftIfCurrent(session, commit)
+        }
+
+        val coordinator = ClipDraftCoordinator(ClipManager.get(context), store, m)
+        val latch = CountDownLatch(1)
+        var restored: ClipDraftCoordinator.RestoreResult? = null
+        coordinator.restoreEncryptedDraft(77L) {
+            restored = it
+            latch.countDown()
+        }
+
+        assertTrue("encrypted draft restore callback timed out", latch.await(10, TimeUnit.SECONDS))
+        val found = restored as? ClipDraftCoordinator.RestoreResult.Found
+        assertNotNull(found)
+        assertEquals(6L, found!!.generation)
+        assertEquals(snapshot.original, found.snapshot.original)
+        assertEquals(snapshot.current, found.snapshot.current)
+        assertEquals(snapshot.selStart, found.snapshot.selStart)
+        assertEquals(snapshot.selEnd, found.snapshot.selEnd)
+        assertTrue(found.snapshot.firstTapDone)
+        assertFalse(found.snapshot.hadFocus)
+        assertFalse(found.snapshot.imeShown)
+    }
 
     // ---------------- مفاتيح Keystore الحقيقية + ملفات حقيقية (بلا قفل شاشة) ----------------
 
