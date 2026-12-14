@@ -341,6 +341,18 @@ class ClipDraftCoordinator(
         }
     }
 
+    private fun resumeAfterRejectedLock(
+        targets: List<Triple<String, WeakReference<EditorController>?, EditSnapshot?>>
+    ) {
+        targets.forEach { target ->
+            try {
+                target.second?.get()?.resumeAfterVaultLockRejected()
+            } catch (_: Exception) {
+                // تعطل محرر واحد لا يمنع استئناف بقية المحررات أو إكمال رفض القفل.
+            }
+        }
+    }
+
     override fun prepareLock(lease: VaultLockLease, completed: (Boolean) -> Unit) {
         // لا يمكن قفل الخزنة بينما مصادر المسودات القديمة غير مرحّلة أو الترحيل قيد التنفيذ.
         if (!isMigrationReady()) {
@@ -359,7 +371,11 @@ class ClipDraftCoordinator(
             var freezeOk = true
             for ((sessionId, reference, previous) in targets) {
                 val controller = reference?.get()
-                val latest = if (controller != null) controller.freezeForVaultLock() else previous
+                val latest = try {
+                    if (controller != null) controller.freezeForVaultLock() else previous
+                } catch (_: Exception) {
+                    null
+                }
                 if (latest == null || latest.clipId != synchronized(lock) { records[sessionId]?.clipId }) {
                     freezeOk = false
                     break
@@ -368,8 +384,7 @@ class ClipDraftCoordinator(
             }
 
             if (!freezeOk) {
-                targets.mapNotNull { it.second?.get() }
-                    .forEach { it.resumeAfterVaultLockRejected() }
+                resumeAfterRejectedLock(targets)
                 completed(false)
                 return@post
             }
@@ -396,8 +411,7 @@ class ClipDraftCoordinator(
             }
 
             if (toSave == null) {
-                targets.mapNotNull { it.second?.get() }
-                    .forEach { it.resumeAfterVaultLockRejected() }
+                resumeAfterRejectedLock(targets)
                 completed(false)
                 return@post
             }
@@ -432,8 +446,7 @@ class ClipDraftCoordinator(
                 if (!ok) {
                     synchronized(lock) { records.values.forEach { it.frozen = false } }
                     main.post {
-                        targets.mapNotNull { it.second?.get() }
-                            .forEach { it.resumeAfterVaultLockRejected() }
+                        resumeAfterRejectedLock(targets)
                         completed(false)
                     }
                 } else {
@@ -682,7 +695,9 @@ class ClipDraftCoordinator(
             refs
         }
         val clear = {
-            controllers.forEach { it.get()?.clearSensitiveEditorState() }
+            controllers.forEach { reference ->
+                try { reference.get()?.clearSensitiveEditorState() } catch (_: Exception) { }
+            }
         }
         if (Looper.myLooper() == Looper.getMainLooper()) clear() else main.post { clear() }
     }
