@@ -291,7 +291,8 @@ class VaultManagerInstrumentedTest {
         @Volatile var frozenSnapshot: EditSnapshot?,
         private val throwOnFreeze: Boolean = false,
         private val throwOnResume: Boolean = false,
-        private val throwOnClear: Boolean = false
+        private val throwOnClear: Boolean = false,
+        private val duringFreeze: (() -> Unit)? = null
     ) : ClipDraftCoordinator.EditorController {
         val freezeCalls = AtomicInteger()
         val resumeCalls = AtomicInteger()
@@ -307,6 +308,7 @@ class VaultManagerInstrumentedTest {
             checkMainThread()
             freezeCalls.incrementAndGet()
             if (throwOnFreeze) throw IllegalStateException("injected editor freeze failure")
+            duringFreeze?.invoke()
             return frozenSnapshot
         }
 
@@ -1033,6 +1035,225 @@ class VaultManagerInstrumentedTest {
         }
     }
 
+
+    @Test
+    fun naturalLockClosesRegistrationAndUpdateGateBeforeFreezingEditors() {
+        val vaultDir = tempDir()
+        val vault = manager(vaultDir, SoftDeviceProvider())
+        assertTrue(setup(vault).ok)
+        val root = tempDir()
+        val store = EncryptedClipDraftStore(root)
+        val coordinator = ClipDraftCoordinator(ClipManager.get(context), store, vault)
+        assertTrue(awaitMigrationReady(coordinator))
+
+        val clipId = uniqueMigrationClipId()
+        val lateClipId = uniqueMigrationClipId()
+        val snapshot = EditSnapshot(clipId, "original", "captured before freeze", 2, 8, true)
+        val attemptedRegistration = AtomicBoolean(true)
+        val attemptedUpdate = AtomicBoolean(true)
+        val lateController = RecordingEditorController(
+            EditSnapshot(lateClipId, "late original", "must not register", 0, 4, false)
+        )
+        val controller = RecordingEditorController(snapshot, duringFreeze = {
+            attemptedRegistration.set(
+                coordinator.register("late-editor-during-lock", lateClipId, lateController)
+            )
+            attemptedUpdate.set(
+                coordinator.update(
+                    "primary-editor-during-lock",
+                    snapshot.copy(current = "must not overwrite frozen snapshot")
+                )
+            )
+        })
+
+        assertTrue(coordinator.register("primary-editor-during-lock", clipId, controller))
+        assertTrue(coordinator.update("primary-editor-during-lock", snapshot))
+        vault.registerLockPreparation(coordinator)
+        vault.addLockListener { coordinator.onVaultLocked() }
+        val completed = CountDownLatch(1)
+        var outcome: VaultOutcome? = null
+        vault.lock {
+            outcome = it
+            completed.countDown()
+        }
+
+        try {
+            assertTrue("natural lock callback timed out", completed.await(20, TimeUnit.SECONDS))
+            assertTrue("natural lock unexpectedly failed: ${outcome?.error}", outcome!!.ok)
+            assertFalse("new editor registration entered during lock preparation", attemptedRegistration.get())
+            assertFalse("draft update entered during lock preparation", attemptedUpdate.get())
+            assertEquals(1, controller.freezeCalls.get())
+            assertTrue(controller.clearLatch.await(10, TimeUnit.SECONDS))
+            assertTrue(call { vault.unlock("123456".toCharArray(), it) }.ok)
+            val restored = store.read(clipId, vault.currentSession()!!.keyWrapper())
+            assertNotNull(restored)
+            assertEquals("captured before freeze", restored!!.current)
+            assertEquals(2, restored.selStart)
+            assertEquals(8, restored.selEnd)
+            assertFalse(store.hasDraft(lateClipId))
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun naturalLockRejectsNewLegacyPlaintextSourcesAndResumesEveryEditor() {
+        val vaultDir = tempDir()
+        val vault = manager(vaultDir, SoftDeviceProvider())
+        assertTrue(setup(vault).ok)
+        val root = tempDir()
+        val store = EncryptedClipDraftStore(root)
+        val coordinator = ClipDraftCoordinator(ClipManager.get(context), store, vault)
+        assertTrue(awaitMigrationReady(coordinator))
+
+        val clipId = uniqueMigrationClipId()
+        val snapshot = EditSnapshot(clipId, "original", "keep editable on plaintext race", 1, 7, false)
+        val controller = RecordingEditorController(snapshot)
+        assertTrue(coordinator.register("plaintext-race", clipId, controller))
+        assertTrue(coordinator.update("plaintext-race", snapshot))
+        // محاكاة ظهور legacy plaintext بعد READY وقبل طلب القفل.
+        val lateLegacy = createLegacySource(clipId, "bin", snapshot)
+        vault.registerLockPreparation(coordinator)
+        val session = vault.currentSession()!!
+        val completed = CountDownLatch(1)
+        var outcome: VaultOutcome? = null
+        vault.lock {
+            outcome = it
+            completed.countDown()
+        }
+
+        try {
+            assertTrue("natural lock callback timed out", completed.await(20, TimeUnit.SECONDS))
+            assertEquals(VaultError.LOCK_PREPARATION_FAILED, outcome?.error)
+            assertSame(session, vault.currentSession())
+            assertTrue(session.isOpen)
+            assertEquals(1, controller.resumeCalls.get())
+            assertTrue(controller.callbacksOnMain.get())
+            assertTrue("late plaintext source must remain untouched on rejected lock", lateLegacy.exists())
+            val encrypted = store.read(clipId, session.keyWrapper())
+            assertNotNull("verified encrypted draft should be retained despite lock rejection", encrypted)
+            assertEquals(snapshot.current, encrypted!!.current)
+        } finally {
+            lateLegacy.delete()
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun emergencyCloseBetweenEncryptedTempVerificationAndCommitPreservesPreviousFinal() {
+        val vaultDir = tempDir()
+        val vault = manager(vaultDir, SoftDeviceProvider())
+        assertTrue(setup(vault).ok)
+        val session = vault.currentSession()!!
+        val root = tempDir()
+        val store = EncryptedClipDraftStore(root)
+        val clipId = uniqueMigrationClipId()
+        val approved = ClipDraftRecord.fromSnapshot(
+            EditSnapshot(clipId, "original", "last approved final", 0, 18, false),
+            1L
+        )
+        val pending = ClipDraftRecord.fromSnapshot(
+            EditSnapshot(clipId, "original", "must not replace approved final", 0, 31, true),
+            2L
+        )
+        store.write(approved, session.keyWrapper()) { commit ->
+            vault.commitDraftIfCurrent(session, commit)
+        }
+
+        val commitGateEntered = CountDownLatch(1)
+        val releaseCommitGate = CountDownLatch(1)
+        val writerDone = CountDownLatch(1)
+        val writerFailed = AtomicBoolean(false)
+        val writer = Thread {
+            try {
+                store.write(pending, session.keyWrapper()) { commit ->
+                    // يصل التنفيذ هنا بعد كتابة الملف المؤقت وفكّه والتحقق من كل كتل GCM حتى EOF.
+                    commitGateEntered.countDown()
+                    if (!releaseCommitGate.await(10, TimeUnit.SECONDS)) {
+                        throw java.io.IOException("test commit gate timed out")
+                    }
+                    vault.commitDraftIfCurrent(session, commit)
+                }
+            } catch (_: Exception) {
+                writerFailed.set(true)
+            } finally {
+                writerDone.countDown()
+            }
+        }
+
+        try {
+            writer.start()
+            assertTrue("encrypted write did not reach its commit gate", commitGateEntered.await(10, TimeUnit.SECONDS))
+            vault.emergencyClose()
+            assertFalse(session.isOpen)
+            assertNull(vault.currentSession())
+
+            releaseCommitGate.countDown()
+            assertTrue("encrypted writer did not finish after emergency close", writerDone.await(20, TimeUnit.SECONDS))
+            assertTrue("the stale encrypted commit should have been rejected", writerFailed.get())
+            assertFalse("failed stale write left an unprocessed temp file", store.hasPendingTemps())
+
+            assertTrue(call { vault.unlock("123456".toCharArray(), it) }.ok)
+            val finalRecord = store.read(clipId, vault.currentSession()!!.keyWrapper())
+            assertEquals("last approved final", finalRecord!!.current)
+            assertEquals(1L, finalRecord.generation)
+        } finally {
+            releaseCommitGate.countDown()
+            if (writer.isAlive) writer.join(10_000)
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun encryptedRestoreResultQueuedBeforeEmergencyCloseCannotReturnFound() {
+        val vaultDir = tempDir()
+        val vault = manager(vaultDir, SoftDeviceProvider())
+        assertTrue(setup(vault).ok)
+        val session = vault.currentSession()!!
+        val root = tempDir()
+        val store = EncryptedClipDraftStore(root)
+        val clipId = uniqueMigrationClipId()
+        val record = ClipDraftRecord.fromSnapshot(
+            EditSnapshot(clipId, "original", "async sensitive text", 0, 20, true),
+            3L
+        )
+        store.write(record, session.keyWrapper()) { commit ->
+            vault.commitDraftIfCurrent(session, commit)
+        }
+        val coordinator = ClipDraftCoordinator(ClipManager.get(context), store, vault)
+
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val drained = CountDownLatch(1)
+        val clipManager = ClipManager.get(context)
+        clipManager.executeDraftIo {
+            entered.countDown()
+            release.await(10, TimeUnit.SECONDS)
+        }
+        assertTrue("clip-io blocker did not start", entered.await(5, TimeUnit.SECONDS))
+
+        val completed = CountDownLatch(1)
+        var restoreResult: ClipDraftCoordinator.RestoreResult? = null
+        try {
+            coordinator.restoreEncryptedDraft(clipId) {
+                restoreResult = it
+                completed.countDown()
+            }
+            vault.emergencyClose()
+            assertFalse(session.isOpen)
+            release.countDown()
+            clipManager.executeDraftIo { drained.countDown() }
+            assertTrue("clip-io queue did not drain", drained.await(20, TimeUnit.SECONDS))
+            assertTrue("stale restore callback timed out", completed.await(10, TimeUnit.SECONDS))
+            assertTrue(
+                "a restore from an invalidated session must never return plaintext",
+                restoreResult === ClipDraftCoordinator.RestoreResult.Failed
+            )
+        } finally {
+            release.countDown()
+            root.deleteRecursively()
+        }
+    }
 
     @Test
     fun emergencyCloseClearsEditorsOnMainAndRejectsAQueuedOldDraftWrite() {
