@@ -4,29 +4,30 @@
 - Repository: `ba4679731-dot/arabic-keyboard1`
 - Active branch: `phase8_3-b2-4-drafts-session`
 - Baseline: `110e757ff0a8e0fb3ac54696807be2eb17ac5c8b`
-- W1/W2 tested implementation HEAD: `a39475e18dc75899761d006e080f6bb29d19629b`
-- At that tested HEAD: **61 commits ahead, 0 behind** versus baseline.
+- W1/W2 tested implementation HEAD: `f6a636b500a40dbfafe502f42f94e56318db2723`
+- At the reference tested HEAD: **74 commits ahead, 0 behind** versus baseline.
 - Verified `main` HEAD remains exactly `110e757ff0a8e0fb3ac54696807be2eb17ac5c8b`.
-- The W1/W2 closure progress commit is documentation-only; the tested code/test HEAD above is unchanged.
+- The reference HEAD above includes the final W1/W2 implementation and tests exercised by the verified Actions run below.
 - No replacement branch exists; no B2-5 work has started.
 
 ## Overall B2-4 status
 - **W1 — closed for technical acceptance.**
 - **W2 — closed for technical acceptance.**
-- W3 is now the next work unit and may proceed under the already approved design.
+- W3 is the current execution unit under the already approved design; W4 has not started.
 - W4 final integration/owner-device acceptance is still open. B2-4 must not be announced as fully complete until W3 and W4 pass.
 - No manual phone test or literal Android force-stop test is claimed.
 
-## Final verified CI for W1 + W2
-Workflow run [49236028062](https://github.com/ba4679731-dot/arabic-keyboard1/actions/runs/49236028062), tested commit `a39475e18dc75899761d006e080f6bb29d19629b`:
-- Debug APK build, APK verification, and artifact upload: **success**.
-- Signed APK SHA-256: `5cdbc58c7fd1b6d4a8228196762b0278e5a02b9ff0f9aab790fc60f0292ddf6c`.
-- JVM: **1182 tests, 1182 passed, 0 failures**.
-- Instrumentation API 29: **78 tests, 78 passed, 0 failures**.
-- Instrumentation API 30: **78 tests, 78 passed, 0 failures**.
+## Final verified CI for W1 + W2 — W3 reference baseline
+Workflow run [49241044198](https://github.com/ba4679731-dot/arabic-keyboard1/actions/runs/49241044198), tested commit `f6a636b500a40dbfafe502f42f94e56318db2723`:
+- Debug APK build, signature verification, APK SHA-256 verification, and artifact upload: **success**.
+- APK SHA-256: `e6bdc1474436116449d40bd1352e0c729f05f90d05fae7236057eb122e664121`.
+- Signing certificate SHA-256: `5284b49d28dd510904cd19c4740c721009a7054d99923e6cbd777c9cc4e5fffb`.
+- JVM: **1189 tests, 1189 passed, 0 failures**.
+- Instrumentation API 29: **82 tests, 82 passed, 0 failures**.
+- Instrumentation API 30: **82 tests, 82 passed, 0 failures**.
 - All three Actions jobs completed with `success`.
 
-W1's last dedicated acceptance run was [49233046146](https://github.com/ba4679731-dot/arabic-keyboard1/actions/runs/49233046146): 1182/1182 JVM, 71/71 API 29, 71/71 API 30, and successful APK build. The final W1+W2 run above reran the complete suites after the W2 tests were added.
+This is the verified source/test baseline for W3; no W3 changes are included in run `49241044198`.
 
 ## W1 — editor / coordinator integration
 Status: **closed** on the verified W1 code/test HEAD `0b730e5dd64d2a71ce81d9dc32e2046e15b550f1`; included unchanged in the final W1+W2 test HEAD above.
@@ -56,7 +57,7 @@ Focused tests in `app/src/androidTest/java/com/arabicsmart/keyboard/vault/VaultM
 Scope note: the recreation test discards the prior manager/coordinator/editor objects, reconstructs them, and restores from the encrypted files after vault authentication. It is a process-state-loss/restart simulation, not an Android OS force-stop of the instrumentation process. The separate Activity test serializes and scans the saved Bundle bytes. Literal force-stop/manual process-death validation remains in W4 owner-device checks.
 
 ## W2 — legacy migration and cleanup ordering
-Status: **closed** for technical acceptance on final tested HEAD `a39475e18dc75899761d006e080f6bb29d19629b`.
+Status: **closed** for technical acceptance on final tested HEAD `f6a636b500a40dbfafe502f42f94e56318db2723`.
 
 Implemented and verified:
 - Legacy `draft_<id>.bin` and `draft_<id>.tmp` are discovered independently, with BIN preferred as primary and TMP retained as a separate recovery candidate.
@@ -89,7 +90,13 @@ Key W2 files exercised:
 - `app/src/main/java/com/arabicsmart/keyboard/ArabicSmartKeyboardApplication.kt`
 
 ## W3 — vault lock / restore integration
-Status: **next work unit; existing implementation is partial and is not yet accepted**.
+Status: **in progress; existing implementation is partial and W3 acceptance is open**.
+
+W3 reference baseline:
+- Tested HEAD: `f6a636b500a40dbfafe502f42f94e56318db2723` (74 commits ahead, 0 behind baseline).
+- CI: [49241044198](https://github.com/ba4679731-dot/arabic-keyboard1/actions/runs/49241044198), all jobs successful: 1189/1189 JVM, 82/82 API 29, 82/82 API 30.
+- APK SHA-256: `e6bdc1474436116449d40bd1352e0c729f05f90d05fae7236057eb122e664121`.
+- Signing certificate SHA-256: `5284b49d28dd510904cd19c4740c721009a7054d99923e6cbd777c9cc4e5fffb`.
 
 Proceed with the approved design, without reopening architecture decisions. Focused validation and any necessary fixes:
 - Multiple registered editors freeze and snapshot in a deterministic order; a missing/null snapshot rejects natural lock and resumes all frozen editors.
@@ -114,11 +121,11 @@ Still required on final B2-4 HEAD:
 - Owner-side manual phone validation, including a literal process force-stop/restart. No manual phone validation is claimed here.
 
 ## Next exact steps
-1. W1 and W2 are closed on the tested implementation HEAD `a39475e18dc75899761d006e080f6bb29d19629b`; do not reopen them unless W3 integration produces a regression.
-2. Begin W3 focused work on the current branch, starting with multi-editor freeze/rollback and natural-lock success/failure ordering.
-3. Add emergency-close epoch invalidation and `resetPin`-during-autosave coverage; fix production behavior rather than weakening assertions.
-4. Run full JVM/API 29/API 30 suites for W3, inspect the full diff, and update this file with actual results before a separate W3 commit.
-5. Continue to W4 only after W3 acceptance. Do not modify `main`, create another branch, or start B2-5.
+1. W1 and W2 remain technically closed on the reference tested HEAD `f6a636b500a40dbfafe502f42f94e56318db2723`; do not reopen them unless a W3 change causes a demonstrated regression.
+2. Continue W3 from the documentation-only commit created for this baseline; inspect only the vault/session/lock-preparation, draft coordinator/store, editor lifecycle, and existing vault tests.
+3. Complete natural-lock freeze/flush/verify/lease ordering and rollback, duplicate-close notifications, emergency invalidation, resetPin session identity, and deterministic concurrency tests.
+4. Run full JVM/API 29/API 30 suites on the W3 source HEAD; review all diffs and record actual results before a dedicated W3 closure commit.
+5. Proceed to W4 only after W3 acceptance. Do not modify `main`, create another branch, or start B2-5.
 
 ## Approved engineering decisions
 - Continue only on `phase8_3-b2-4-drafts-session`; baseline remains `110e757ff0a8e0fb3ac54696807be2eb17ac5c8b`.
