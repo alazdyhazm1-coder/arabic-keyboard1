@@ -1660,6 +1660,116 @@ class VaultManagerInstrumentedTest {
         }
     }
 
+    @Test
+    fun autosaveAlreadyWritingWhenNaturalLockBeginsCannotCommitAfterLeaseStarts() {
+        val vault = manager(tempDir(), SoftDeviceProvider())
+        assertTrue(setup(vault).ok)
+        val root = tempDir()
+        val store = EncryptedClipDraftStore(root)
+        val clipManager = ClipManager.get(context)
+        val coordinator = ClipDraftCoordinator(clipManager, store, vault)
+        assertTrue(awaitMigrationReady(coordinator))
+
+        val session = vault.currentSession()!!
+        val clipId = uniqueMigrationClipId()
+        val latest = EditSnapshot(clipId, "original", "latest editor snapshot", 1, 14, true)
+        val freezeStarted = CountDownLatch(1)
+        val controller = RecordingEditorController(latest, duringFreeze = { freezeStarted.countDown() })
+        assertTrue(coordinator.register("w3-autosave-in-flight", clipId, controller))
+        assertTrue(coordinator.update("w3-autosave-in-flight", latest))
+        vault.registerLockPreparation(coordinator)
+        vault.addLockListener { coordinator.onVaultLocked() }
+
+        val staleRecord = ClipDraftRecord.fromSnapshot(
+            EditSnapshot(clipId, "original", "older in-flight autosave", 0, 8, false),
+            0L
+        )
+        val delegate = session.keyWrapper()
+        val enteredWrap = CountDownLatch(1)
+        val releaseWrap = CountDownLatch(1)
+        val writeDone = CountDownLatch(1)
+        val staleCommitAccepted = AtomicBoolean(false)
+        val staleWriteSucceeded = AtomicBoolean(false)
+        val cached = java.util.concurrent.atomic.AtomicReference<Triple<ByteArray, ByteArray, ByteArray>?>(null)
+        val inFlightWrapper = object : KeyWrapper {
+            override fun wrap(fileKey: ByteArray, aad: ByteArray): ByteArray {
+                val wrapped = delegate.wrap(fileKey, aad)
+                cached.set(Triple(fileKey.copyOf(), wrapped.copyOf(), aad.copyOf()))
+                enteredWrap.countDown()
+                if (!releaseWrap.await(20, TimeUnit.SECONDS)) {
+                    throw java.io.IOException("autosave test encryption gate timed out")
+                }
+                return wrapped
+            }
+
+            override fun unwrap(wrapped: ByteArray, aad: ByteArray): ByteArray {
+                val value = cached.get()
+                if (value != null && value.second.contentEquals(wrapped) && value.third.contentEquals(aad)) {
+                    return value.first.copyOf()
+                }
+                return delegate.unwrap(wrapped, aad)
+            }
+        }
+
+        try {
+            clipManager.executeDraftIo {
+                try {
+                    store.write(staleRecord, inFlightWrapper) { commit ->
+                        val accepted = vault.commitDraftIfCurrent(session, commit)
+                        staleCommitAccepted.set(accepted)
+                        accepted
+                    }
+                    staleWriteSucceeded.set(true)
+                } catch (_: Exception) {
+                    staleWriteSucceeded.set(false)
+                } finally {
+                    writeDone.countDown()
+                }
+            }
+            assertTrue("pre-lock autosave did not enter its encrypted write", enteredWrap.await(10, TimeUnit.SECONDS))
+            // ضع Flush المنسق خلف الكتابة الجارية على clip-io قبل طلب القفل.
+            coordinator.flush("w3-autosave-in-flight")
+
+            val lockDone = CountDownLatch(1)
+            var lockOutcome: VaultOutcome? = null
+            vault.lock {
+                lockOutcome = it
+                lockDone.countDown()
+            }
+
+            assertTrue("editor was not frozen while autosave was in flight", freezeStarted.await(10, TimeUnit.SECONDS))
+            assertTrue("natural lock must keep VMK alive until the in-flight write is resolved", session.isOpen)
+            assertNull("public session must be hidden while lock lease is preparing", vault.currentSession())
+        } finally {
+            releaseWrap.countDown()
+        }
+
+        try {
+            assertTrue("in-flight autosave did not finish", writeDone.await(20, TimeUnit.SECONDS))
+            assertTrue("natural lock did not finish after queued autosave drained", lockDone.await(30, TimeUnit.SECONDS))
+            assertTrue("natural lock failed: ${lockOutcome?.error}", lockOutcome!!.ok)
+            assertFalse("stale autosave must not commit under a natural-lock lease", staleCommitAccepted.get())
+            assertFalse("stale autosave must not report a successful write", staleWriteSucceeded.get())
+            assertFalse("rejected in-flight autosave left a pending temp", store.hasPendingTemps())
+            assertFalse(session.isOpen)
+
+            assertTrue(call { vault.unlock("123456".toCharArray(), it) }.ok)
+            val restored = store.read(clipId, vault.currentSession()!!.keyWrapper())
+            assertNotNull(restored)
+            assertEquals("latest editor snapshot", restored!!.current)
+            assertEquals(1L, restored.generation)
+            assertFalse(store.hasPendingTemps())
+        } finally {
+            releaseWrap.countDown()
+            cached.getAndSet(null)?.let { value ->
+                value.first.fill(0)
+                value.second.fill(0)
+                value.third.fill(0)
+            }
+            root.deleteRecursively()
+        }
+    }
+
     // ---------------- مفاتيح Keystore الحقيقية + ملفات حقيقية (بلا قفل شاشة) ----------------
 
     @Test
