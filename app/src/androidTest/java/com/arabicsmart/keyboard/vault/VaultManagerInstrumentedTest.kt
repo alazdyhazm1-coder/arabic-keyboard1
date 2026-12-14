@@ -1361,7 +1361,16 @@ class VaultManagerInstrumentedTest {
             )
             assertFalse(
                 "updates must be rejected while the editor set is frozen for lock",
-                coordinator.update("w3-lock-race", latest.copy(current = "late update", selStart = 0, selEnd = 4))
+                coordinator.update("w3-lock-race", EditSnapshot(
+                    clipId = latest.clipId,
+                    original = latest.original,
+                    current = "late update",
+                    selStart = 0,
+                    selEnd = 4,
+                    firstTapDone = latest.firstTapDone,
+                    hadFocus = latest.hadFocus,
+                    imeShown = latest.imeShown
+                ))
             )
             assertNull("public session is hidden during preparation", vault.currentSession())
             assertTrue("VMK/session must remain open until clip-io verification finishes", originalSession.isOpen)
