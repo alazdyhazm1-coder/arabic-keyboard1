@@ -891,9 +891,9 @@ class VaultManagerInstrumentedTest {
         val secondId = uniqueMigrationClipId()
         val firstSaved = EditSnapshot(firstId, "first original", "first draft", 1, 6, false)
         val secondSaved = EditSnapshot(secondId, "second original", "second draft", 2, 7, true)
-        val firstController = RecordingEditorController(firstSaved)
-        // يتضمن الاختبار محررًا يتعطل أثناء مسح واجهته؛ لا يجوز أن يمنع تنظيف المحرر الآخر.
-        val secondController = RecordingEditorController(secondSaved, throwOnClear = true)
+        // يتعطل المحرر الأول أثناء المسح؛ يجب أن يستمر التنظيف إلى المحرر الثاني.
+        val firstController = RecordingEditorController(firstSaved, throwOnClear = true)
+        val secondController = RecordingEditorController(secondSaved)
 
         assertTrue(coordinator.register("lock-first", firstId, firstController))
         assertTrue(coordinator.register("lock-second", secondId, secondController))
