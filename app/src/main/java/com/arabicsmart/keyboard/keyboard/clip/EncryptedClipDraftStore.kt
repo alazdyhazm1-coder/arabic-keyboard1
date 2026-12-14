@@ -252,17 +252,27 @@ class EncryptedClipDraftStore(
                 false
             }
 
-            val destinationDir = if (valid) recoveryDir else rejectedTempDir
-            if (!destinationDir.isDirectory && !destinationDir.mkdirs() && !destinationDir.isDirectory) {
-                throw IOException("draft recovery directory unavailable")
+            if (valid) {
+                if (!recoveryDir.isDirectory && !recoveryDir.mkdirs() && !recoveryDir.isDirectory) {
+                    throw IOException("draft recovery directory unavailable")
+                }
+                val destination = uniqueDestination(recoveryDir, temp.name + ".recovered")
+                val moved = commitGate {
+                    Files.move(temp.toPath(), destination.toPath(), StandardCopyOption.ATOMIC_MOVE)
+                }
+                if (!moved) throw IOException("draft temp reconciliation lease expired")
+                recovered++
+            } else {
+                // لا ننقل بايتات غير موثوقة كما هي إلى مجلد التخزين النهائي؛ نعيد تغليفها
+                // بتشفير جديد ونفك النسخة للتحقق قبل إزالة المصدر المؤقت.
+                val recoveryId = recoveryIdForTemp(temp)
+                val sourceClipId = parsed?.clipId ?: recoveryId
+                writeRawRecoveryCopy(recoveryId, sourceClipId, temp, keyWrapper, commitGate)
+                if (temp.exists() && !temp.delete()) {
+                    throw IOException("unverified temp source deletion failed")
+                }
+                quarantined++
             }
-
-            val destination = uniqueDestination(destinationDir, temp.name + if (valid) ".recovered" else ".rejected")
-            val moved = commitGate {
-                Files.move(temp.toPath(), destination.toPath(), StandardCopyOption.ATOMIC_MOVE)
-            }
-            if (!moved) throw IOException("draft temp reconciliation lease expired")
-            if (valid) recovered++ else quarantined++
         }
 
         return TempReconciliation(recovered, quarantined, stillActive)
@@ -319,6 +329,13 @@ class EncryptedClipDraftStore(
         } finally {
             buffer.fill(0)
         }
+    }
+
+    private fun recoveryIdForTemp(file: File): Long {
+        val identity = "${file.name}:${file.length()}".toByteArray(StandardCharsets.UTF_8)
+        val digest = java.security.MessageDigest.getInstance("SHA-256").digest(identity)
+        val unsigned = java.nio.ByteBuffer.wrap(digest, 0, java.lang.Long.BYTES).long and Long.MAX_VALUE
+        return Long.MIN_VALUE + 1L + unsigned.coerceAtMost(Long.MAX_VALUE - 1L)
     }
 
     private fun uniqueDestination(directory: File, name: String): File {
