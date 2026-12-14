@@ -399,7 +399,7 @@ jobs:
           APK_DIR="app/build/outputs/apk/debug"
           mapfile -t APKS < <(find "$APK_DIR" -maxdepth 1 -type f -name '*.apk' -print)
           if [[ "${#APKS[@]}" -ne 1 || ! -s "${APKS[0]:-}" ]]; then
-            echo "::error::Expected exactly one non-empty release APK."
+            echo "::error::Expected exactly one non-empty debug APK."
             exit 1
           fi
           APK="${APKS[0]}"
