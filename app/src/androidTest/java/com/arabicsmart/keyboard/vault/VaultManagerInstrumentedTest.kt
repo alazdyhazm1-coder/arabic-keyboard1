@@ -5,6 +5,7 @@ import android.content.Intent
 import android.os.ParcelFileDescriptor
 import android.os.Bundle
 import android.os.Parcel
+import android.os.Looper
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.arabicsmart.keyboard.settings.ProtectionActivity
@@ -24,6 +25,7 @@ import java.security.KeyStore
 import java.security.SecureRandom
 import java.util.concurrent.Executor
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import org.junit.After
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -283,6 +285,43 @@ class VaultManagerInstrumentedTest {
 
     private fun hexBytes(bytes: ByteArray): String =
         bytes.joinToString("") { (it.toInt() and 0xFF).toString(16).padStart(2, '0') }
+
+    private class RecordingEditorController(
+        @Volatile var frozenSnapshot: EditSnapshot?,
+        private val throwOnFreeze: Boolean = false,
+        private val throwOnResume: Boolean = false,
+        private val throwOnClear: Boolean = false
+    ) : ClipDraftCoordinator.EditorController {
+        val freezeCalls = AtomicInteger()
+        val resumeCalls = AtomicInteger()
+        val clearCalls = AtomicInteger()
+        val clearLatch = CountDownLatch(1)
+        val callbacksOnMain = AtomicBoolean(true)
+
+        private fun checkMainThread() {
+            if (Looper.myLooper() != Looper.getMainLooper()) callbacksOnMain.set(false)
+        }
+
+        override fun freezeForVaultLock(): EditSnapshot? {
+            checkMainThread()
+            freezeCalls.incrementAndGet()
+            if (throwOnFreeze) throw IllegalStateException("injected editor freeze failure")
+            return frozenSnapshot
+        }
+
+        override fun resumeAfterVaultLockRejected() {
+            checkMainThread()
+            resumeCalls.incrementAndGet()
+            if (throwOnResume) throw IllegalStateException("injected editor resume failure")
+        }
+
+        override fun clearSensitiveEditorState() {
+            checkMainThread()
+            clearCalls.incrementAndGet()
+            clearLatch.countDown()
+            if (throwOnClear) throw IllegalStateException("injected editor clear failure")
+        }
+    }
 
     private fun noOpEditorController(
         snapshot: EditSnapshot? = null
@@ -833,6 +872,163 @@ class VaultManagerInstrumentedTest {
             tempFile.delete()
             File(File(File(root, "drafts_enc"), "recovery"), tempFile.name + ".recovered").delete()
             deleteMigrationArtifacts(listOf(clipId))
+        }
+    }
+
+
+    @Test
+    fun naturalLockFreezesMultipleEditorsVerifiesDraftsAndClearsEachEditorOnMain() {
+        val vaultDir = tempDir()
+        val vault = manager(vaultDir, SoftDeviceProvider())
+        assertTrue(setup(vault).ok)
+        val encryptedRoot = tempDir()
+        val store = EncryptedClipDraftStore(encryptedRoot)
+        val coordinator = ClipDraftCoordinator(ClipManager.get(context), store, vault)
+        assertTrue("migration must be ready before a protected editor is registered", awaitMigrationReady(coordinator))
+
+        val firstId = uniqueMigrationClipId()
+        val secondId = uniqueMigrationClipId()
+        val firstSaved = EditSnapshot(firstId, "first original", "first draft", 1, 6, false)
+        val secondSaved = EditSnapshot(secondId, "second original", "second draft", 2, 7, true)
+        val firstController = RecordingEditorController(firstSaved)
+        // يتضمن الاختبار محررًا يتعطل أثناء مسح واجهته؛ لا يجوز أن يمنع تنظيف المحرر الآخر.
+        val secondController = RecordingEditorController(secondSaved, throwOnClear = true)
+
+        assertTrue(coordinator.register("lock-first", firstId, firstController))
+        assertTrue(coordinator.register("lock-second", secondId, secondController))
+        assertTrue(coordinator.update("lock-first", firstSaved))
+        assertTrue(coordinator.update("lock-second", secondSaved))
+        vault.registerLockPreparation(coordinator)
+        vault.addLockListener { coordinator.onVaultLocked() }
+        val originalSession = vault.currentSession()!!
+
+        val completed = CountDownLatch(1)
+        var outcome: VaultOutcome? = null
+        vault.lock {
+            outcome = it
+            completed.countDown()
+        }
+
+        try {
+            assertTrue("natural vault lock timed out", completed.await(30, TimeUnit.SECONDS))
+            assertTrue("natural lock was rejected: ${outcome?.error}", outcome!!.ok)
+            assertFalse(originalSession.isOpen)
+            assertNull(vault.currentSession())
+            assertEquals(1, firstController.freezeCalls.get())
+            assertEquals(1, secondController.freezeCalls.get())
+            assertTrue(firstController.clearLatch.await(10, TimeUnit.SECONDS))
+            assertTrue(secondController.clearLatch.await(10, TimeUnit.SECONDS))
+            assertEquals(1, firstController.clearCalls.get())
+            assertEquals(1, secondController.clearCalls.get())
+            assertTrue("editor freeze/resume/clear callbacks must run on Main", firstController.callbacksOnMain.get())
+            assertTrue("editor clear exception must not prevent other callbacks", secondController.callbacksOnMain.get())
+
+            assertTrue(call { vault.unlock("123456".toCharArray(), it) }.ok)
+            val wrapper = vault.currentSession()!!.keyWrapper()
+            val firstRestored = store.read(firstId, wrapper)
+            val secondRestored = store.read(secondId, wrapper)
+            assertNotNull(firstRestored)
+            assertNotNull(secondRestored)
+            assertEquals(firstSaved.current, firstRestored!!.current)
+            assertEquals(firstSaved.selStart, firstRestored.selStart)
+            assertEquals(firstSaved.selEnd, firstRestored.selEnd)
+            assertEquals(secondSaved.current, secondRestored!!.current)
+            assertEquals(secondSaved.selStart, secondRestored.selStart)
+            assertEquals(secondSaved.selEnd, secondRestored.selEnd)
+        } finally {
+            encryptedRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun nullOrThrowingEditorFreezeRejectsNaturalLockAndResumesAllEditorsEvenWhenOneResumeThrows() {
+        val vaultDir = tempDir()
+        val vault = manager(vaultDir, SoftDeviceProvider())
+        assertTrue(setup(vault).ok)
+        val root = tempDir()
+        val coordinator = ClipDraftCoordinator(ClipManager.get(context), EncryptedClipDraftStore(root), vault)
+        assertTrue(awaitMigrationReady(coordinator))
+
+        val firstId = uniqueMigrationClipId()
+        val secondId = uniqueMigrationClipId()
+        val thirdId = uniqueMigrationClipId()
+        val firstSnapshot = EditSnapshot(firstId, "o1", "first", 0, 5, false)
+        val secondSnapshot = EditSnapshot(secondId, "o2", "second", 0, 6, false)
+        val thirdSnapshot = EditSnapshot(thirdId, "o3", "third", 0, 5, false)
+        val first = RecordingEditorController(firstSnapshot, throwOnResume = true)
+        val second = RecordingEditorController(secondSnapshot, throwOnFreeze = true)
+        val third = RecordingEditorController(thirdSnapshot)
+
+        assertTrue(coordinator.register("freeze-first", firstId, first))
+        assertTrue(coordinator.register("freeze-second", secondId, second))
+        assertTrue(coordinator.register("freeze-third", thirdId, third))
+        assertTrue(coordinator.update("freeze-first", firstSnapshot))
+        assertTrue(coordinator.update("freeze-second", secondSnapshot))
+        assertTrue(coordinator.update("freeze-third", thirdSnapshot))
+        vault.registerLockPreparation(coordinator)
+        val session = vault.currentSession()!!
+
+        val completed = CountDownLatch(1)
+        var outcome: VaultOutcome? = null
+        vault.lock {
+            outcome = it
+            completed.countDown()
+        }
+
+        try {
+            assertTrue("failed natural lock callback timed out", completed.await(20, TimeUnit.SECONDS))
+            assertEquals(VaultError.LOCK_PREPARATION_FAILED, outcome?.error)
+            assertSame(session, vault.currentSession())
+            assertTrue(session.isOpen)
+            assertEquals(1, first.resumeCalls.get())
+            assertEquals(1, second.resumeCalls.get())
+            assertEquals(1, third.resumeCalls.get())
+            assertTrue(first.callbacksOnMain.get())
+            assertTrue(second.callbacksOnMain.get())
+            assertTrue(third.callbacksOnMain.get())
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun encryptedWriteFailureDuringNaturalLockPreservesSessionAndResumesEditor() {
+        val vaultDir = tempDir()
+        val vault = manager(vaultDir, SoftDeviceProvider())
+        assertTrue(setup(vault).ok)
+        val root = tempDir()
+        val store = EncryptedClipDraftStore(root)
+        val coordinator = ClipDraftCoordinator(ClipManager.get(context), store, vault)
+        assertTrue(awaitMigrationReady(coordinator))
+
+        val clipId = uniqueMigrationClipId()
+        val snapshot = EditSnapshot(clipId, "original", "must remain in editor on failure", 1, 12, true)
+        val controller = RecordingEditorController(snapshot)
+        assertTrue(coordinator.register("write-failure", clipId, controller))
+        assertTrue(coordinator.update("write-failure", snapshot))
+        vault.registerLockPreparation(coordinator)
+        val session = vault.currentSession()!!
+
+        val encryptedDir = File(root, "drafts_enc")
+        assertTrue(encryptedDir.deleteRecursively())
+        encryptedDir.writeBytes(byteArrayOf(0x41, 0x53, 0x4B, 0x44))
+
+        val completed = CountDownLatch(1)
+        var outcome: VaultOutcome? = null
+        vault.lock {
+            outcome = it
+            completed.countDown()
+        }
+
+        try {
+            assertTrue("write failure lock callback timed out", completed.await(20, TimeUnit.SECONDS))
+            assertEquals(VaultError.LOCK_PREPARATION_FAILED, outcome?.error)
+            assertSame(session, vault.currentSession())
+            assertTrue(session.isOpen)
+            assertEquals(1, controller.resumeCalls.get())
+            assertTrue(controller.callbacksOnMain.get())
+        } finally {
+            root.deleteRecursively()
         }
     }
 
