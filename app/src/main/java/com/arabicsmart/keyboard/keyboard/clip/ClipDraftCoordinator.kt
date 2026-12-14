@@ -462,54 +462,57 @@ class ClipDraftCoordinator(
             targets.forEach { autosave.removeCallbacksAndMessages(it.first) }
             try {
                 manager.executeDraftIo {
-                val capturedTargetsStillCurrent = synchronized(lock) {
-                    lockPreparationActive && records.size == toSave.size &&
-                        toSave.all { candidate ->
-                            val record = records[candidate.sessionId]
-                            record != null && record.clipId == candidate.clipId &&
-                                record.frozen && record.generation == candidate.generation &&
-                                record.snapshot == candidate.snapshot
-                        }
-                }
-                var ok = lease.isValid() && capturedTargetsStillCurrent
-                for (candidate in toSave) {
-                    if (!ok) break
-                    try {
-                        val encryptedRecord = ClipDraftRecord.fromSnapshot(
-                            candidate.snapshot,
-                            candidate.generation
-                        )
-                        store.write(encryptedRecord, lease.keyWrapper()) { commit ->
-                            lease.commitVerifiedFile(commit)
-                        }
-                        synchronized(lock) {
-                            records[candidate.sessionId]?.let { record ->
-                                record.savedGeneration = maxOf(
-                                    record.savedGeneration,
-                                    candidate.generation
-                                )
+                    val capturedTargetsStillCurrent = synchronized(lock) {
+                        lockPreparationActive && records.size == toSave.size &&
+                            toSave.all { candidate ->
+                                val record = records[candidate.sessionId]
+                                record != null && record.clipId == candidate.clipId &&
+                                    record.frozen && record.generation == candidate.generation &&
+                                    record.snapshot == candidate.snapshot
                             }
+                    }
+                    var ok = lease.isValid() && capturedTargetsStillCurrent
+                    try {
+                        for (candidate in toSave) {
+                            if (!ok) break
+                            val encryptedRecord = ClipDraftRecord.fromSnapshot(
+                                candidate.snapshot,
+                                candidate.generation
+                            )
+                            // write() يفك الملف المؤقت والنهائي حتى EOF، ويتحقق من كل GCM block
+                            // ومن تطابق السجل قبل العودة؛ أما اعتماد الاستبدال فيمر عبر lease حصريًا.
+                            store.write(encryptedRecord, lease.keyWrapper()) { commit ->
+                                lease.commitVerifiedFile(commit)
+                            }
+                            synchronized(lock) {
+                                records[candidate.sessionId]?.let { record ->
+                                    record.savedGeneration = maxOf(
+                                        record.savedGeneration,
+                                        candidate.generation
+                                    )
+                                }
+                            }
+                        }
+                        if (ok) {
+                            val noOutstandingSaves = synchronized(lock) {
+                                writing.isEmpty() && flushWaiters.isEmpty()
+                            }
+                            val noLegacySources = manager.draftStore().listLegacySources().isEmpty()
+                            ok = lease.isValid() && noOutstandingSaves &&
+                                noLegacySources && !store.hasPendingTemps()
                         }
                     } catch (_: Exception) {
                         ok = false
                     }
-                }
-                if (ok) {
-                    val noOutstandingSaves = synchronized(lock) {
-                        writing.isEmpty() && flushWaiters.isEmpty()
-                    }
-                    val noLegacySources = manager.draftStore().listLegacySources().isEmpty()
-                    ok = lease.isValid() && noOutstandingSaves && noLegacySources && !store.hasPendingTemps()
-                }
 
-                if (!ok) {
-                    main.post {
-                        rejectLockPreparation(targets)
-                        completed(false)
+                    if (!ok) {
+                        main.post {
+                            rejectLockPreparation(targets)
+                            completed(false)
+                        }
+                    } else {
+                        completed(true)
                     }
-                } else {
-                    completed(true)
-                }
                 }
             } catch (_: Exception) {
                 rejectLockPreparation(targets)
