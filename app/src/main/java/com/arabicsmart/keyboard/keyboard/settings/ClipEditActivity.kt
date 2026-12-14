@@ -496,6 +496,7 @@ class ClipEditActivity : Activity(), EditRequestTarget, ClipDraftCoordinator.Edi
     private fun markLoaded() {
         loaded = true
         registerProtectedDraftSession()
+        if (!loaded) return
         setEditable(!switcher.isWorking && !draftFrozenForLock)
     }
 
