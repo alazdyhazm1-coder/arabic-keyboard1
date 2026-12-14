@@ -4,17 +4,18 @@
 - Repository: `ba4679731-dot/arabic-keyboard1`
 - Active branch: `phase8_3-b2-4-drafts-session`
 - Baseline: `110e757ff0a8e0fb3ac54696807be2eb17ac5c8b`
-- W1/W2 tested implementation HEAD: `f6a636b500a40dbfafe502f42f94e56318db2723`
-- At the reference tested HEAD: **74 commits ahead, 0 behind** versus baseline.
+- W1/W2 tested implementation HEAD: `f6a636b500a40dbfafe502f42f94e56318db2723`.
+- W3 tested implementation HEAD: `f1f68cefbe431d155d4ba18420e91501b5f8f9d8`.
+- At W3 tested HEAD: **97 commits ahead, 0 behind** versus baseline.
 - Verified `main` HEAD remains exactly `110e757ff0a8e0fb3ac54696807be2eb17ac5c8b`.
-- The reference HEAD above includes the final W1/W2 implementation and tests exercised by the verified Actions run below.
+- W3 is recorded as technically accepted on its tested source HEAD; the final documentation-only closure commit and its verification follow this entry.
 - No replacement branch exists; no B2-5 work has started.
 
 ## Overall B2-4 status
 - **W1 — closed for technical acceptance.**
 - **W2 — closed for technical acceptance.**
-- W3 is the current execution unit under the already approved design; W4 has not started.
-- W4 final integration/owner-device acceptance is still open. B2-4 must not be announced as fully complete until W3 and W4 pass.
+- **W3 — closed for technical acceptance** on tested source HEAD `f1f68cefbe431d155d4ba18420e91501b5f8f9d8`; CI run `49249431058` passed all three jobs.
+- W4 final integration/owner-device acceptance has **not started** and remains open. B2-4 must not be announced as fully complete until W4 passes.
 - No manual phone test or literal Android force-stop test is claimed.
 
 ## Final verified CI for W1 + W2 — W3 reference baseline
@@ -90,25 +91,65 @@ Key W2 files exercised:
 - `app/src/main/java/com/arabicsmart/keyboard/ArabicSmartKeyboardApplication.kt`
 
 ## W3 — vault lock / restore integration
-Status: **in progress; existing implementation is partial and W3 acceptance is open**.
+Status: **closed for technical acceptance** on tested source HEAD `f1f68cefbe431d155d4ba18420e91501b5f8f9d8`.
 
-W3 reference baseline:
-- Tested HEAD: `f6a636b500a40dbfafe502f42f94e56318db2723` (74 commits ahead, 0 behind baseline).
-- CI: [49241044198](https://github.com/ba4679731-dot/arabic-keyboard1/actions/runs/49241044198), all jobs successful: 1189/1189 JVM, 82/82 API 29, 82/82 API 30.
-- APK SHA-256: `e6bdc1474436116449d40bd1352e0c729f05f90d05fae7236057eb122e664121`.
+### Verified CI
+Workflow run [49249431058](https://github.com/ba4679731-dot/arabic-keyboard1/actions/runs/49249431058), tested source HEAD `f1f68cefbe431d155d4ba18420e91501b5f8f9d8`:
+- Build debug APK, APK existence, signature verification, and artifact upload: **success**.
+- JVM: **1193 tests, 1193 passed, 0 failures, 0 errors, 0 skipped**.
+- Instrumentation API 29: **92 tests, 92 passed, 0 failures, 0 errors, 0 skipped**.
+- Instrumentation API 30: **92 tests, 92 passed, 0 failures, 0 errors, 0 skipped**.
+- All three Actions jobs completed with `success`.
+- APK SHA-256: `998063da5bbfa032e5bc52bb05a9356e494b5af1215ae40cf1680c1701ff1862`.
 - Signing certificate SHA-256: `5284b49d28dd510904cd19c4740c721009a7054d99923e6cbd777c9cc4e5fffb`.
 
-Proceed with the approved design, without reopening architecture decisions. Focused validation and any necessary fixes:
-- Multiple registered editors freeze and snapshot in a deterministic order; a missing/null snapshot rejects natural lock and resumes all frozen editors.
-- Natural lock waits for draft writes, encrypted read-back, and verification of all GCM blocks before closing the vault session.
-- Any preparation/write/verification failure leaves VMK and the current session open and resumes editors.
-- Successful natural lock closes the session only after all preparations succeed.
-- Duplicate lock requests/notifications do not emit duplicate close notifications; listener exceptions are isolated.
-- Emergency close invalidates the session epoch immediately, clears editor state on Main Thread, and prevents pre-invalidation writes from committing.
-- `resetPin` preserves the session when `vaultId` and VMK are unchanged; mismatched vault material fails closed.
-- Autosave racing with `resetPin`, lock preparation, or emergency close is covered.
+### Production changes
+Changes were limited to the vault/draft/editor integration:
+- `ClipDraftCoordinator` reserves natural-lock preparation atomically. While preparation is active, it rejects new registrations, draft updates, discard, and ordinary flush requests so no new editor or non-Lease autosave can enter the snapshot set.
+- Each registered editor is frozen and snapshotted on Main Thread. Missing/invalid snapshots, failed freezes, stale captured records, write/read-back verification errors, pending legacy plaintext sources, unresolved I/O, or pending encrypted temp files cause preparation rejection.
+- All prepared records are saved with their latest generation through the existing `clip-io` executor. Encrypted temp and final files are read back and fully decrypted/verified by the existing store before the commit callback is authorized through `VaultLockLease.commitVerifiedFile`.
+- Rejected preparation clears frozen flags, resumes every captured controller, and reschedules unsaved generations. No additional executor, blocking wait across vault/clip queues, encryption format, block-size, AAD, or production-limit change was introduced.
+- Lock-time registration/update gates and final legacy/temp checks close the races between freeze and final Lease commit.
+- `ClipEditActivity` checks the authenticated session identity again when an async restore result reaches Main Thread, and drops save/restore results after vault invalidation. Sensitive editor state is cleared on Main Thread; stale async results cannot re-populate it.
+- `VaultSession.sameMaterialAs` compares vault identity and VMK using constant-time comparisons, copies key bytes only within the session boundary, and wipes temporary copies. The comparison avoids nested session-lock acquisition.
+- `VaultManager.resetPin` retains the exact active session object when vaultId and VMK match and closes the temporary session. Mismatched VMK/vault identity is rejected; a temporary session that cannot be compared due to concurrent invalidation is closed before the error propagates.
 
-Relevant existing implementation files include `VaultManager`, `VaultSession`, `VaultLockPreparation`, `ClipDraftCoordinator`, and Activity/editor integration. Do not introduce another executor or change encryption parameters.
+### Focused W3 tests
+Added to the existing suites; the complete CI counts above include the full W1/W2 regression suites.
+
+Instrumentation tests in `VaultManagerInstrumentedTest.kt` include:
+1. `naturalLockFreezesMultipleEditorsVerifiesDraftsAndClearsEachEditorOnMain` — multi-editor freeze, latest snapshots, verified writes, successful close, and Main Thread clearing.
+2. `nullOrThrowingEditorFreezeRejectsNaturalLockAndResumesAllEditorsEvenWhenOneResumeThrows` — failure rollback of all previously frozen editors.
+3. `encryptedWriteFailureDuringNaturalLockPreservesSessionAndResumesEditor` and `encryptedDraftGcmReadbackFailureDoesNotCommitOrReplaceLastVerifiedDraft` — write/read-back/GCM failure leaves the current session open and preserves the last verified file.
+4. `naturalLockWaitsForClipIoAndRejectsEditorRegistrationDuringPreparation` — waits for queued clip I/O and rejects a late editor.
+5. `naturalLockClosesRegistrationAndUpdateGateBeforeFreezingEditors` — blocks both new ownership and updates during preparation.
+6. `naturalLockRejectsNewLegacyPlaintextSourcesAndResumesEveryEditor` — a source appearing after migration READY prevents lock acceptance and leaves the verified encrypted draft available.
+7. `emergencyCloseBetweenEncryptedTempVerificationAndCommitPreservesPreviousFinal`, `emergencyCloseDuringEncryptedWriteRejectsCommitAndPreservesPreviousFinal`, and `emergencyCloseClearsEditorsOnMainAndRejectsAQueuedOldDraftWrite` — stale commits are rejected after invalidation, old final remains trusted, and UI clearing occurs on Main Thread.
+8. `encryptedRestoreQueuedBeforeNaturalLockCannotReturnAStaleFoundResult`, `encryptedRestoreResultQueuedBeforeEmergencyCloseCannotReturnFound`, and `encryptedRestoreFoundResultQueuedOnMainIsRejectedAfterEmergencyClose` — stale decrypted results are rejected both before callback dispatch and when a Found result is already queued on Main Thread.
+9. `autosaveAlreadyWritingWhenNaturalLockBeginsCannotCommitAfterLeaseStarts` — an encrypted older autosave held at its write boundary is rejected once the natural-lock Lease starts; the latest frozen generation remains the final draft.
+
+JVM tests in `VaultManagerTest.kt` include:
+- `duplicateLockDuringPreparationDoesNotDuplicateLockNotification`, `aThrowingLockListenerNeitherKeepsTheSessionOpenNorStopsTheOthers`, `lockPreparationCompletionCallbackIsConsumedExactlyOnce`, and `throwingLockPreparationFailsClosedWithoutClosingTheSession`.
+- `resetPinOnAnOpenVaultPreservesTheExactSessionObject`, `resetPinRejectsDifferentVmkAndNeverInstallsTheTemporarySession`, `resetPinRejectsDifferentVaultIdAndNeverInstallsTheTemporarySession`, and `vaultSessionMaterialComparisonRejectsDifferentVmkOrVaultId`.
+- `resetPinKeepsAutosaveCommitsAvailableAndRejectsNaturalLockUntilDone` and `resetPinRequestedDuringNaturalLockCannotReplaceSessionOrInvalidateItsLease`.
+- `emergencyCloseInvalidatesSessionAndRejectsEveryLaterDraftCommit` and `emergencyCloseInvalidatesAnOutstandingNaturalLockLeaseAndIgnoresLateCompletion`.
+
+### Known validation limits
+- The Instrumentation recreation tests model process state loss by reconstructing managers/coordinators and restoring from encrypted disk. They do **not** kill/force-stop the Android OS process.
+- Manual phone validation has not been performed.
+- These limits remain assigned to W4 owner-device acceptance; they are not represented as passed W3 tests.
+
+### W3 source diff review
+Compared with the W3 reference baseline `f6a636b500a40dbfafe502f42f94e56318db2723`, the tested W3 source HEAD is **23 commits ahead, 0 behind**. The diff contains only:
+- `app/src/main/java/com/arabicsmart/keyboard/keyboard/clip/ClipDraftCoordinator.kt` — lock preparation gates, rollback, autosave generation retry, final checks.
+- `app/src/main/java/com/arabicsmart/keyboard/keyboard/settings/ClipEditActivity.kt` — reject stale async editor results after session invalidation.
+- `app/src/main/java/com/arabicsmart/keyboard/keyboard/vault/VaultManager.kt` — resetPin identity/mismatch handling and temporary-session cleanup.
+- `app/src/main/java/com/arabicsmart/keyboard/keyboard/vault/VaultSession.kt` — constant-time session-material comparison and safe temporary-key cleanup.
+- `app/src/androidTest/java/com/arabicsmart/keyboard/vault/VaultManagerInstrumentedTest.kt` — deterministic W3 integration/race cases.
+- `app/src/test/java/com/arabicsmart/keyboard/VaultManagerTest.kt` — resetPin, lock notification/lease, and emergency invalidation cases.
+- `B2-4_PROGRESS.md` — phase/acceptance record only.
+
+No changes were made to `main`. The existing `VaultLockPreparation` and `EncryptedClipDraftStore` contracts were reused; the W3 diff does not change their APIs or encryption format.
 
 ## W4 — final integration and acceptance
 Status: **not started as the final acceptance unit**.
@@ -121,11 +162,10 @@ Still required on final B2-4 HEAD:
 - Owner-side manual phone validation, including a literal process force-stop/restart. No manual phone validation is claimed here.
 
 ## Next exact steps
-1. W1 and W2 remain technically closed on the reference tested HEAD `f6a636b500a40dbfafe502f42f94e56318db2723`; do not reopen them unless a W3 change causes a demonstrated regression.
-2. Continue W3 from the documentation-only commit created for this baseline; inspect only the vault/session/lock-preparation, draft coordinator/store, editor lifecycle, and existing vault tests.
-3. Complete natural-lock freeze/flush/verify/lease ordering and rollback, duplicate-close notifications, emergency invalidation, resetPin session identity, and deterministic concurrency tests.
-4. Run full JVM/API 29/API 30 suites on the W3 source HEAD; review all diffs and record actual results before a dedicated W3 closure commit.
-5. Proceed to W4 only after W3 acceptance. Do not modify `main`, create another branch, or start B2-5.
+1. W1, W2, and W3 are technically closed on their respective tested source heads; do not reopen them unless a later change produces a demonstrated regression.
+2. Begin W4 final integration/owner-device acceptance only after the user reviews and accepts the W3 closure record.
+3. W4 must still cover Android Keystore-backed scenarios, performance observations, final artifact/diff review, and owner-side manual phone plus literal force-stop/restart validation.
+4. Do not announce B2-4 complete, create a final ZIP, modify `main`, create another branch, or start B2-5 before W4 acceptance.
 
 ## Approved engineering decisions
 - Continue only on `phase8_3-b2-4-drafts-session`; baseline remains `110e757ff0a8e0fb3ac54696807be2eb17ac5c8b`.
