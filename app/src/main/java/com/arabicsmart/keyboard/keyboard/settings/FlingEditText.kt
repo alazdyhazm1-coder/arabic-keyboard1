@@ -21,6 +21,9 @@ import com.arabicsmart.keyboard.clip.ScrollMath
  */
 class FlingEditText(context: Context) : EditText(context) {
 
+    /** يُستدعى بعد superclass لكل تغير في موضع المؤشر أو التحديد. */
+    var onSelectionPositionChanged: ((Int, Int) -> Unit)? = null
+
     private val scroller = OverScroller(context)
     private val config = ViewConfiguration.get(context)
     private val touchSlop = config.scaledTouchSlop
@@ -156,6 +159,11 @@ class FlingEditText(context: Context) : EditText(context) {
         } else if (isScrollingOrFlinging && !ownGesture && scroller.isFinished) {
             isScrollingOrFlinging = false
         }
+    }
+
+    override fun onSelectionChanged(selStart: Int, selEnd: Int) {
+        super.onSelectionChanged(selStart, selEnd)
+        onSelectionPositionChanged?.invoke(selStart, selEnd)
     }
 
     /** مستمع يُنادى بعد كل تغيّر في scrollY (لمزامنة مقبض التمرير). */
