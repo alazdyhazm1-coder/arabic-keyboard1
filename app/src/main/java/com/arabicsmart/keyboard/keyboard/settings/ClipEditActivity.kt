@@ -1204,7 +1204,25 @@ class ClipEditActivity : Activity(), EditRequestTarget, ClipDraftCoordinator.Edi
         saveButton.isEnabled = false
 
         session.attach { result -> onSaveResult(result) }
-        loadFromStorage()
+
+        val app = application as ArabicSmartKeyboardApplication
+        protectedDraftSession = app.vaultManager.currentSession() != null
+        session.protectedDraftSession = protectedDraftSession
+        if (protectedDraftSession) {
+            draftCoordinator = app.draftCoordinator
+            draftReadinessPending = true
+            setEditable(false)
+            app.draftCoordinator.awaitMigrationReady { ready ->
+                draftReadinessPending = false
+                if (!ready || isFinishing || isDestroyed) {
+                    if (!isFinishing) closeWithMessage("تعذر تجهيز مسودات الخزنة بأمان.")
+                } else {
+                    continueEditorLoad(null, null)
+                }
+            }
+        } else {
+            loadFromStorage()
+        }
     }
 
     // ------------------------------------------------------------------
@@ -1251,9 +1269,28 @@ class ClipEditActivity : Activity(), EditRequestTarget, ClipDraftCoordinator.Edi
     }
 
     private fun discardAndFinish() {
+        if (protectedDraftSession) {
+            val coordinator = draftCoordinator
+            if (coordinator == null) {
+                toast("تعذر تجاهل المسودة المشفرة بأمان.")
+                return
+            }
+            setEditable(false)
+            coordinator.discard(session.sessionId) { deleted ->
+                if (deleted) {
+                    finish()
+                } else if (!isFinishing && !isDestroyed) {
+                    registerProtectedDraftSession()
+                    publishDraftSnapshot()
+                    setEditable(true)
+                    toast("تعذر حذف المسودة المشفرة؛ بقيت بياناتك محفوظة.")
+                }
+            }
+            return
+        }
+
         val id = clipId
         val store = drafts
-
         manager.run({ store.delete(id) }, { })
         finish()
     }
