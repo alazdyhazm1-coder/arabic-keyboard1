@@ -20,6 +20,9 @@ class ClipEditSession(val clipId: Long) {
     /** حماية مسودة المحرر مستقلة عن كون جسم المقطع ACTIVE مشفرًا. */
     var protectedDraftSession: Boolean = false
 
+    /** آخر generation استُعيد من النسخة المشفرة، ويُستخدم كبداية للجيل التالي. */
+    var draftGeneration: Long = 0L
+
     /** آخر حالة محتفظ بها عند إعادة الإنشاء (للنص الجاري تعديله). */
     var snapshot: EditSnapshot? = null
 
@@ -83,6 +86,7 @@ class ClipEditSession(val clipId: Long) {
         hasPending = false
         encryptedClip = false
         protectedDraftSession = false
+        draftGeneration = 0L
     }
 
     /** يبدأ الحفظ؛ false إن كان حفظ جاريًا (لا تكرار ولا تحديثات متعارضة). */
