@@ -1032,6 +1032,55 @@ class VaultManagerInstrumentedTest {
         }
     }
 
+
+    @Test
+    fun emergencyCloseClearsEditorsOnMainAndRejectsAQueuedOldDraftWrite() {
+        val vaultDir = tempDir()
+        val vault = manager(vaultDir, SoftDeviceProvider())
+        assertTrue(setup(vault).ok)
+        val encryptedRoot = tempDir()
+        val store = EncryptedClipDraftStore(encryptedRoot)
+        val coordinator = ClipDraftCoordinator(ClipManager.get(context), store, vault)
+        assertTrue(awaitMigrationReady(coordinator))
+
+        val clipId = uniqueMigrationClipId()
+        val snapshot = EditSnapshot(clipId, "original", "must never commit after emergency close", 3, 12, true)
+        val controller = RecordingEditorController(snapshot)
+        assertTrue(coordinator.register("emergency-session", clipId, controller))
+        assertTrue(coordinator.update("emergency-session", snapshot))
+        vault.addLockListener { coordinator.onVaultLocked() }
+
+        // احجز clip-io حتى تبقى عملية الحفظ القديمة مصطفة ولم تصل إلى commit gate بعد.
+        val ioEntered = CountDownLatch(1)
+        val releaseIo = CountDownLatch(1)
+        val queueDrained = CountDownLatch(1)
+        val clipManager = ClipManager.get(context)
+        clipManager.executeDraftIo {
+            ioEntered.countDown()
+            releaseIo.await(20, TimeUnit.SECONDS)
+        }
+        assertTrue("clip-io blocker did not start", ioEntered.await(5, TimeUnit.SECONDS))
+
+        try {
+            coordinator.flush("emergency-session")
+            vault.emergencyClose()
+
+            assertNull(vault.currentSession())
+            assertTrue(controller.clearLatch.await(10, TimeUnit.SECONDS))
+            assertEquals(1, controller.clearCalls.get())
+            assertTrue("sensitive editor cleanup must run on Main", controller.callbacksOnMain.get())
+
+            // ضع علامة بعد مهمة الحفظ في نفس الطابور، ثم تحقق من رفض commit القديم.
+            releaseIo.countDown()
+            clipManager.executeDraftIo { queueDrained.countDown() }
+            assertTrue("clip-io queue did not drain", queueDrained.await(20, TimeUnit.SECONDS))
+            assertFalse("pre-emergency encrypted draft write must not commit", store.hasDraft(clipId))
+        } finally {
+            releaseIo.countDown()
+            encryptedRoot.deleteRecursively()
+        }
+    }
+
     // ---------------- مفاتيح Keystore الحقيقية + ملفات حقيقية (بلا قفل شاشة) ----------------
 
     @Test
