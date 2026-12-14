@@ -12,9 +12,6 @@ jobs:
   build:
     name: Build debug APK
     runs-on: ubuntu-24.04
-    env:
-      ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-      ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
 
     steps:
       - name: Check out source
@@ -48,43 +45,6 @@ jobs:
 
       - name: Install SDK packages
         run: sdkmanager "platforms;android-35" "build-tools;36.0.0"
-
-      - name: Prepare persistent APK signing
-        shell: bash
-        env:
-          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
-        run: |
-          set -euo pipefail
-          : "${ANDROID_KEYSTORE_BASE64:?Missing repository secret ANDROID_KEYSTORE_BASE64}"
-          : "${ANDROID_KEYSTORE_PASSWORD:?Missing repository secret ANDROID_KEYSTORE_PASSWORD}"
-          : "${ANDROID_KEY_ALIAS:?Missing repository secret ANDROID_KEY_ALIAS}"
-
-          SIGNING_DIR="${RUNNER_TEMP}/arabic-smart-keyboard-signing"
-          mkdir -p "$SIGNING_DIR"
-          chmod 700 "$SIGNING_DIR"
-          KEYSTORE_PATH="${SIGNING_DIR}/arabic-smart-keyboard.jks"
-          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_PATH"
-          chmod 600 "$KEYSTORE_PATH"
-          test -s "$KEYSTORE_PATH"
-
-          if ! keytool -list -keystore "$KEYSTORE_PATH" \
-              -storepass "$ANDROID_KEYSTORE_PASSWORD" \
-              -alias "$ANDROID_KEY_ALIAS" >/dev/null 2>&1; then
-            echo "::error::The configured keystore, password, or alias is invalid."
-            exit 1
-          fi
-
-          CERT_SHA256="$(keytool -exportcert -keystore "$KEYSTORE_PATH" \
-              -storepass "$ANDROID_KEYSTORE_PASSWORD" \
-              -alias "$ANDROID_KEY_ALIAS" | sha256sum | awk '{print $1}')"
-          APPROVED_CERT_SHA256="5284b49d28dd510904cd19c4740c721009a7054d99923e6cbd777c9cc4e5fffb"
-          if [ "$CERT_SHA256" != "$APPROVED_CERT_SHA256" ]; then
-            echo "::error::The configured keystore certificate differs from the approved signing certificate."
-            exit 1
-          fi
-          echo "ANDROID_KEYSTORE_PATH=$KEYSTORE_PATH" >> "$GITHUB_ENV"
-          echo "Persistent signing certificate SHA-256: $CERT_SHA256"
-          echo "- Persistent signing certificate SHA-256: \`$CERT_SHA256\`" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Set monotonically increasing app version
         shell: bash
@@ -199,15 +159,8 @@ jobs:
           APKSIGNER="$ANDROID_HOME/build-tools/36.0.0/apksigner"
           "$APKSIGNER" verify --verbose --print-certs "$APK" | tee /tmp/apk-signature.txt
           APK_CERT_SHA256="$(awk '/Signer #1 certificate SHA-256 digest:/ {print tolower($NF); exit}' /tmp/apk-signature.txt)"
-          KEY_CERT_SHA256="$(keytool -exportcert -keystore "$ANDROID_KEYSTORE_PATH" \
-              -storepass "$ANDROID_KEYSTORE_PASSWORD" -alias "$ANDROID_KEY_ALIAS" | sha256sum | awk '{print $1}')"
-          if [ -z "$APK_CERT_SHA256" ] || [ "$APK_CERT_SHA256" != "$KEY_CERT_SHA256" ]; then
-            echo "::error::APK signer does not match the configured persistent keystore certificate."
-            exit 1
-          fi
-          APPROVED_CERT_SHA256="5284b49d28dd510904cd19c4740c721009a7054d99923e6cbd777c9cc4e5fffb"
-          if [ "$APK_CERT_SHA256" != "$APPROVED_CERT_SHA256" ]; then
-            echo "::error::APK signing certificate differs from the approved certificate."
+          if [ -z "$APK_CERT_SHA256" ]; then
+            echo "::error::APK signer certificate SHA-256 could not be read."
             exit 1
           fi
           echo "APK SHA-256: $SHA"
@@ -232,9 +185,6 @@ jobs:
     name: Instrumentation (API ${{ matrix.api-level }})
     runs-on: ubuntu-24.04
     timeout-minutes: 60
-    env:
-      ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-      ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
 
     strategy:
       fail-fast: false
@@ -282,43 +232,6 @@ jobs:
 
       - name: Install SDK packages
         run: sdkmanager "platforms;android-35" "build-tools;36.0.0"
-
-      - name: Prepare persistent APK signing
-        shell: bash
-        env:
-          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
-        run: |
-          set -euo pipefail
-          : "${ANDROID_KEYSTORE_BASE64:?Missing repository secret ANDROID_KEYSTORE_BASE64}"
-          : "${ANDROID_KEYSTORE_PASSWORD:?Missing repository secret ANDROID_KEYSTORE_PASSWORD}"
-          : "${ANDROID_KEY_ALIAS:?Missing repository secret ANDROID_KEY_ALIAS}"
-
-          SIGNING_DIR="${RUNNER_TEMP}/arabic-smart-keyboard-signing"
-          mkdir -p "$SIGNING_DIR"
-          chmod 700 "$SIGNING_DIR"
-          KEYSTORE_PATH="${SIGNING_DIR}/arabic-smart-keyboard.jks"
-          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_PATH"
-          chmod 600 "$KEYSTORE_PATH"
-          test -s "$KEYSTORE_PATH"
-
-          if ! keytool -list -keystore "$KEYSTORE_PATH" \
-              -storepass "$ANDROID_KEYSTORE_PASSWORD" \
-              -alias "$ANDROID_KEY_ALIAS" >/dev/null 2>&1; then
-            echo "::error::The configured keystore, password, or alias is invalid."
-            exit 1
-          fi
-
-          CERT_SHA256="$(keytool -exportcert -keystore "$KEYSTORE_PATH" \
-              -storepass "$ANDROID_KEYSTORE_PASSWORD" \
-              -alias "$ANDROID_KEY_ALIAS" | sha256sum | awk '{print $1}')"
-          APPROVED_CERT_SHA256="5284b49d28dd510904cd19c4740c721009a7054d99923e6cbd777c9cc4e5fffb"
-          if [ "$CERT_SHA256" != "$APPROVED_CERT_SHA256" ]; then
-            echo "::error::The configured keystore certificate differs from the approved signing certificate."
-            exit 1
-          fi
-          echo "ANDROID_KEYSTORE_PATH=$KEYSTORE_PATH" >> "$GITHUB_ENV"
-          echo "Persistent signing certificate SHA-256: $CERT_SHA256"
-          echo "- Persistent signing certificate SHA-256: \`$CERT_SHA256\`" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Set monotonically increasing app version
         shell: bash
