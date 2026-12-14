@@ -7,6 +7,11 @@ import com.arabicsmart.keyboard.vault.VaultLockLease
 import com.arabicsmart.keyboard.vault.VaultLockPreparation
 import com.arabicsmart.keyboard.vault.VaultManager
 import java.lang.ref.WeakReference
+import java.io.File
+import java.io.IOException
+import java.nio.ByteBuffer
+import java.nio.charset.StandardCharsets
+import java.security.MessageDigest
 
 /**
  * المالك الوحيد للمسودات المحمية. لا يحتفظ بأي Activity أو View بمرجع قوي.
@@ -16,7 +21,7 @@ class ClipDraftCoordinator(
     private val manager: ClipManager,
     private val store: EncryptedClipDraftStore,
     private val vaultManager: VaultManager
-) : VaultLockPreparation {
+) : VaultLockPreparation, ClipDraftMaintenanceGate {
 
     interface EditorController {
         /** تُستدعى على Main Thread قبل بدء القفل الطبيعي. */
@@ -52,6 +57,10 @@ class ClipDraftCoordinator(
     private val forceAfterWrite = HashSet<String>()
     private val main = Handler(Looper.getMainLooper())
     private val autosave = Handler(Looper.getMainLooper())
+
+    private enum class MigrationState { UNCHECKED, WAITING_FOR_UNLOCK, RUNNING, READY, FAILED, NOT_REQUIRED }
+    @Volatile private var migrationState = MigrationState.UNCHECKED
+    private val migrationWaiters = ArrayList<(Boolean) -> Unit>()
 
     /** لا يسمح بجلسة تحرير ثانية تملك clipId نفسه. */
     fun register(
@@ -266,6 +275,11 @@ class ClipDraftCoordinator(
     }
 
     override fun prepareLock(lease: VaultLockLease, completed: (Boolean) -> Unit) {
+        // لا يمكن قفل الخزنة بينما مصادر المسودات القديمة غير مرحّلة أو الترحيل قيد التنفيذ.
+        if (!isMigrationReady()) {
+            completed(false)
+            return
+        }
         // التقاط المراجع تحت القفل الداخلي فقط؛ لا توجد استدعاءات واجهة داخل synchronized.
         val targets = synchronized(lock) {
             records.values.map { record ->
@@ -362,8 +376,202 @@ class ClipDraftCoordinator(
         }
     }
 
-    /** بوابة الترحيل الفعلية تُستكمل في W2؛ لا تُعلن الجاهزية قبل نجاح الترحيل. */
-    fun onVaultUnlocked() = Unit
+    /**
+     * true فقط عند عدم تهيئة الخزنة أو بعد إعادة قراءة كل النسخ المشفرة وحذف كل مصدر legacy.
+     * تستخدمها ClipManager عبر عقد مستقل؛ لا يملك ClipManager مرجعًا إلى VaultManager.
+     */
+    override fun canCleanOrphanDrafts(): Boolean {
+        val configured = try { vaultManager.exists() } catch (_: Exception) { true }
+        if (!configured) {
+            migrationState = MigrationState.NOT_REQUIRED
+            return true
+        }
+        return migrationState == MigrationState.READY
+    }
+
+    fun isMigrationReady(): Boolean = canCleanOrphanDrafts()
+
+    /** ينتظر بوابة الترحيل على Main Thread؛ لا يُتاح المحرر المحمي قبل نجاحها. */
+    fun awaitMigrationReady(completed: (Boolean) -> Unit) {
+        if (isMigrationReady()) {
+            main.post { completed(true) }
+            return
+        }
+        if (vaultManager.currentSession() == null) {
+            main.post { completed(false) }
+            return
+        }
+        synchronized(lock) { migrationWaiters.add(completed) }
+        onVaultUnlocked()
+    }
+
+    /**
+     * يُستدعى بعد أول مصادقة ناجحة. المصالحة والترحيل يعملان على clip-io فقط،
+     * وتظل الجاهزية مغلقة حتى التحقق من كل ملف وحذف مصدره القديم بنجاح.
+     */
+    fun onVaultUnlocked() {
+        val configured = try { vaultManager.exists() } catch (_: Exception) { true }
+        if (!configured) {
+            completeMigration(MigrationState.NOT_REQUIRED, true)
+            return
+        }
+
+        val session = vaultManager.currentSession()
+        if (session == null) {
+            synchronized(lock) {
+                if (migrationState != MigrationState.READY) migrationState = MigrationState.WAITING_FOR_UNLOCK
+            }
+            return
+        }
+
+        synchronized(lock) {
+            if (migrationState == MigrationState.READY || migrationState == MigrationState.RUNNING) return
+            migrationState = MigrationState.RUNNING
+        }
+
+        manager.executeDraftIo {
+            var success = false
+            try {
+                if (vaultManager.currentSession() !== session) throw IOException("vault session changed before migration")
+                val wrapper = session.keyWrapper()
+                val commitGate: ((() -> Unit) -> Boolean) = { commit ->
+                    vaultManager.commitDraftIfCurrent(session, commit)
+                }
+
+                val tempReport = store.reconcileAbandonedTemps(wrapper, commitGate)
+                if (tempReport.stillActive != 0 || store.hasPendingTemps()) {
+                    throw IOException("encrypted draft temporary files remain active")
+                }
+
+                val legacy = manager.draftStore()
+                val grouped = legacy.listLegacySources().groupBy { it.clipId }.toSortedMap()
+                for ((clipId, sources) in grouped) {
+                    if (vaultManager.currentSession() !== session) throw IOException("vault session changed during migration")
+                    migrateLegacyGroup(legacy, clipId, sources, wrapper, commitGate)
+                }
+
+                if (legacy.listLegacySources().isNotEmpty()) {
+                    throw IOException("legacy draft sources remain after migration")
+                }
+                if (store.hasPendingTemps()) throw IOException("encrypted draft temp files remain after migration")
+                if (vaultManager.currentSession() !== session) throw IOException("vault session changed after migration")
+                success = true
+            } catch (_: Exception) {
+                success = false
+            }
+
+            completeMigration(if (success) MigrationState.READY else MigrationState.FAILED, success)
+            if (success) manager.onDraftMigrationStateChanged()
+        }
+    }
+
+    private fun migrateLegacyGroup(
+        legacy: ClipDraftStore,
+        clipId: Long,
+        sources: List<ClipDraftStore.LegacySource>,
+        wrapper: com.arabicsmart.keyboard.crypto.KeyWrapper,
+        commitGate: ((() -> Unit) -> Boolean)
+    ) {
+        val decoded = sources.associateWith { source ->
+            legacy.readFile(source.file, clipId)
+        }
+        val binSource = sources.firstOrNull { it.isPublished }
+        val tmpSource = sources.firstOrNull { !it.isPublished }
+        val validBin = binSource?.let { decoded[it] as? ClipDraftStore.ReadResult.Valid }
+        val validTmp = tmpSource?.let { decoded[it] as? ClipDraftStore.ReadResult.Valid }
+
+        // bin الصالح هو المنشور الأساسي دائمًا؛ وإلا يكون tmp الصالح هو المرشح الوحيد للاستعادة.
+        val primarySource = when {
+            validBin != null -> binSource
+            validTmp != null -> tmpSource
+            else -> null
+        }
+
+        for (source in sources) {
+            val result = decoded[source] ?: throw IOException("legacy draft source disappeared")
+            if (source == primarySource) {
+                val valid = result as? ClipDraftStore.ReadResult.Valid
+                    ?: throw IOException("selected primary legacy draft is invalid")
+                val record = ClipDraftRecord.fromSnapshot(valid.draft, MIGRATED_GENERATION)
+                ensureMainEncryptedRecord(record, wrapper, commitGate)
+            } else {
+                preserveLegacyRecovery(source, result, clipId, wrapper, commitGate)
+            }
+
+            // لا يحذف المصدر إلا بعد قراءة النسخة المشفرة والتحقق من مطابقتها بالكامل.
+            if (!legacy.deleteSource(source.file, clipId)) {
+                throw IOException("legacy draft source deletion failed: ${source.file.name}")
+            }
+        }
+    }
+
+    private fun ensureMainEncryptedRecord(
+        record: ClipDraftRecord,
+        wrapper: com.arabicsmart.keyboard.crypto.KeyWrapper,
+        commitGate: ((() -> Unit) -> Boolean)
+    ) {
+        val existing = store.read(record.clipId, wrapper)
+        if (existing == null) {
+            store.write(record, wrapper, commitGate)
+        } else if (existing != record) {
+            throw IOException("conflicting encrypted and legacy draft")
+        }
+        if (store.read(record.clipId, wrapper) != record) {
+            throw IOException("main encrypted draft read-back mismatch")
+        }
+    }
+
+    private fun preserveLegacyRecovery(
+        source: ClipDraftStore.LegacySource,
+        result: ClipDraftStore.ReadResult,
+        sourceClipId: Long,
+        wrapper: com.arabicsmart.keyboard.crypto.KeyWrapper,
+        commitGate: ((() -> Unit) -> Boolean)
+    ) {
+        val recoveryId = recoveryId(source.file)
+        when (result) {
+            is ClipDraftStore.ReadResult.Valid -> {
+                val record = ClipDraftRecord.fromSnapshot(result.draft, MIGRATED_GENERATION)
+                val existing = store.readRecoveryRecord(recoveryId, sourceClipId, wrapper)
+                if (existing == null) {
+                    store.writeRecoveryRecord(recoveryId, record, wrapper, commitGate)
+                } else if (existing != record) {
+                    throw IOException("conflicting encrypted recovery draft")
+                }
+                if (store.readRecoveryRecord(recoveryId, sourceClipId, wrapper) != record) {
+                    throw IOException("recovery draft read-back mismatch")
+                }
+            }
+            ClipDraftStore.ReadResult.Invalid -> {
+                store.writeRawRecoveryCopy(recoveryId, sourceClipId, source.file, wrapper, commitGate)
+                val recovered = store.openRawRecovery(recoveryId, sourceClipId, wrapper)
+                source.file.inputStream().use { expected ->
+                    recovered.use { actual ->
+                        if (!encryptedDraftStreamsEqual(expected, actual)) {
+                            throw IOException("raw recovery read-back mismatch")
+                        }
+                    }
+                }
+            }
+            ClipDraftStore.ReadResult.Missing -> throw IOException("legacy draft source missing during migration")
+        }
+    }
+
+    /** هوية استعادة ثابتة للمصدر نفسه؛ تستخدم نطاق ids سالبًا غير NEW_CLIP_KEY. */
+    private fun recoveryId(source: File): Long {
+        val identity = "${source.name}:${source.length()}".toByteArray(StandardCharsets.UTF_8)
+        val digest = MessageDigest.getInstance("SHA-256").digest(identity)
+        val unsigned = ByteBuffer.wrap(digest, 0, java.lang.Long.BYTES).long and Long.MAX_VALUE
+        return Long.MIN_VALUE + 1L + unsigned.coerceAtMost(Long.MAX_VALUE - 1L)
+    }
+
+    private fun completeMigration(state: MigrationState, success: Boolean) {
+        val callbacks = synchronized(lock) {
+            migrationState = state
+            migrationWaiters.toList().also { migrationWaiters.clear() }
+        }
+        main.post { callbacks.forEach { callback -> try { callback(success) } catch (_: Exception) { } } }
+    }
 
     fun onVaultLocked() {
         val controllers = synchronized(lock) {
@@ -384,5 +592,6 @@ class ClipDraftCoordinator(
     companion object {
         private const val QUIET_MS = 1_000L
         private const val MAX_SAVE_INTERVAL_MS = 5_000L
+        private const val MIGRATED_GENERATION = 1L
     }
 }
