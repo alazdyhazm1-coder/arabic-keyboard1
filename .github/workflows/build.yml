@@ -317,3 +317,131 @@ jobs:
             app/build/outputs/androidTest-results/
           if-no-files-found: warn
           retention-days: 14
+
+  signed-apk:
+    name: Build and verify permanent-signed release APK
+    # Secrets are exposed only to a push or manual dispatch on this trusted branch.
+    # Pull-request events and all other branches cannot enter this job.
+    if: github.ref == 'refs/heads/phase8_3-b2-4-drafts-session' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v7
+
+      - name: Set up Java
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: "9.9.3"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          packages: platform-tools
+
+      - name: Install SDK packages
+        run: sdkmanager "platforms;android-35" "build-tools;36.0.0"
+
+      - name: Set monotonically increasing app version
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION_CODE=$((100000 + GITHUB_RUN_NUMBER))
+          VERSION_NAME="0.1.${GITHUB_RUN_NUMBER}"
+          echo "APP_VERSION_CODE=$VERSION_CODE" >> "$GITHUB_ENV"
+          echo "APP_VERSION_NAME=$VERSION_NAME" >> "$GITHUB_ENV"
+          echo "App version: $VERSION_NAME (versionCode $VERSION_CODE)" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Restore permanent keystore and verify its certificate
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${ANDROID_KEYSTORE_BASE64:-}" || -z "${ANDROID_KEYSTORE_PASSWORD:-}" || -z "${ANDROID_KEY_ALIAS:-}" ]]; then
+            echo "::error::One or more required repository signing secrets are missing."
+            exit 1
+          fi
+          KEYSTORE_PATH="$RUNNER_TEMP/arabic-smart-keyboard-permanent.jks"
+          umask 077
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_PATH"
+          test -s "$KEYSTORE_PATH"
+          CERT_SHA256="$(keytool -exportcert -keystore "$KEYSTORE_PATH" -storepass "$ANDROID_KEYSTORE_PASSWORD" -alias "$ANDROID_KEY_ALIAS" | sha256sum | awk '{print tolower($1)}')"
+          EXPECTED_SHA256="5284b49d28dd510904cd19c4740c721009a7054d99923e6cbd777c9cc4e5fffb"
+          if [[ "$CERT_SHA256" != "$EXPECTED_SHA256" ]]; then
+            echo "::error::The configured keystore certificate does not match the approved signing fingerprint."
+            exit 1
+          fi
+          echo "Permanent signing certificate fingerprint verified: $CERT_SHA256"
+          echo "ANDROID_KEYSTORE_PATH=$KEYSTORE_PATH" >> "$GITHUB_ENV"
+
+      - name: Build release APK with the permanent signing identity
+        env:
+          ANDROID_KEYSTORE_PATH: ${{ runner.temp }}/arabic-smart-keyboard-permanent.jks
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        run: gradle --no-daemon :app:assembleRelease
+
+      - name: Verify APK signature, certificate, package, and version
+        shell: bash
+        run: |
+          set -euo pipefail
+          APK_DIR="app/build/outputs/apk/release"
+          mapfile -t APKS < <(find "$APK_DIR" -maxdepth 1 -type f -name '*.apk' -print)
+          if [[ "${#APKS[@]}" -ne 1 || ! -s "${APKS[0]:-}" ]]; then
+            echo "::error::Expected exactly one non-empty release APK."
+            exit 1
+          fi
+          APK="${APKS[0]}"
+          APKSIGNER="$ANDROID_HOME/build-tools/36.0.0/apksigner"
+          APKANALYZER="$ANDROID_HOME/cmdline-tools/latest/bin/apkanalyzer"
+          "$APKSIGNER" verify --verbose --print-certs "$APK" > "$RUNNER_TEMP/apk-signature.txt"
+          APK_CERT_SHA256="$(awk '/Signer #1 certificate SHA-256 digest:/ {gsub(/:/, "", $NF); print tolower($NF); exit}' "$RUNNER_TEMP/apk-signature.txt")"
+          EXPECTED_SHA256="5284b49d28dd510904cd19c4740c721009a7054d99923e6cbd777c9cc4e5fffb"
+          if [[ -z "$APK_CERT_SHA256" || "$APK_CERT_SHA256" != "$EXPECTED_SHA256" ]]; then
+            echo "::error::The output APK is not signed by the approved permanent certificate."
+            exit 1
+          fi
+          APP_ID="$("$APKANALYZER" manifest application-id "$APK")"
+          VERSION_CODE="$("$APKANALYZER" manifest version-code "$APK")"
+          VERSION_NAME="$("$APKANALYZER" manifest version-name "$APK")"
+          if [[ "$APP_ID" != "com.arabicsmart.keyboard" ]]; then
+            echo "::error::Unexpected applicationId: $APP_ID"
+            exit 1
+          fi
+          if [[ "$VERSION_CODE" != "$APP_VERSION_CODE" || "$VERSION_NAME" != "$APP_VERSION_NAME" ]]; then
+            echo "::error::APK version metadata does not match the workflow version."
+            exit 1
+          fi
+          APK_SHA256="$(sha256sum "$APK" | awk '{print $1}')"
+          APK_SIZE="$(stat -c %s "$APK")"
+          {
+            echo "### Permanent-signed release APK"
+            echo "- File: `$(basename "$APK")`"
+            echo "- applicationId: `$APP_ID`"
+            echo "- versionCode: `$VERSION_CODE`"
+            echo "- versionName: `$VERSION_NAME`"
+            echo "- Signing certificate SHA-256: `$APK_CERT_SHA256`"
+            echo "- APK SHA-256: `$APK_SHA256`"
+            echo "- Size: $APK_SIZE bytes"
+            echo "- Artifact: `arabic-smart-keyboard-signed-apk`"
+            echo "- Download: [Open this workflow run](https://github.com/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID) and download the artifact in the Artifacts section."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload permanently signed APK
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: arabic-smart-keyboard-signed-apk
+          path: app/build/outputs/apk/release/*.apk
+          if-no-files-found: error
+          retention-days: 30
