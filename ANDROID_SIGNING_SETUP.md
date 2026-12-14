@@ -41,9 +41,9 @@ directory.
 ## Trusted workflow behavior
 
 - JVM and API 29/API 30 Instrumentation jobs do not read or require signing secrets.
-- The signed release job runs only for a push to
-  `phase8_3-b2-4-drafts-session` or a manual dispatch targeting that same branch.
-- Pull-request events and other branches cannot enter the signing job.
+- The signed release job runs only after a manual workflow dispatch targeting
+  `phase8_3-b2-4-drafts-session`.
+- Ordinary pushes, pull-request events, and other branches cannot enter the signing job.
 - The signed variant is `:app:assembleRelease`, not Debug.
 - The package ID remains `com.arabicsmart.keyboard`.
 - CI sets `versionCode = 100000 + GITHUB_RUN_NUMBER` and
