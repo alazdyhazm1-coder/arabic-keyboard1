@@ -1,6 +1,6 @@
 # Permanent APK signing — use the already-approved identity
 
-The repository's trusted release workflow accepts the existing permanent JKS
+The repository's trusted signed-debug workflow accepts the existing permanent JKS
 through GitHub Actions repository secrets. **Do not run**
 `tools/create-android-signing-keystore.sh` for this setup: it generates a new
 signing identity and cannot reproduce the approved certificate.
@@ -10,7 +10,7 @@ The only accepted certificate fingerprint is:
 `5284b49d28dd510904cd19c4740c721009a7054d99923e6cbd777c9cc4e5fffb`
 
 The workflow checks the certificate extracted from the supplied keystore before
-Gradle runs, then checks the signature on the resulting release APK again. A
+Gradle runs, then checks the signature on the resulting debug APK again. A
 mismatch stops the job and prevents artifact upload.
 
 ## Add the three repository Actions secrets
@@ -41,10 +41,10 @@ directory.
 ## Trusted workflow behavior
 
 - JVM and API 29/API 30 Instrumentation jobs do not read or require signing secrets.
-- The signed release job runs only after a manual workflow dispatch targeting
+- The signed-debug job runs only after a manual workflow dispatch targeting
   `phase8_3-b2-4-drafts-session`.
 - Ordinary pushes, pull-request events, and other branches cannot enter the signing job.
-- The signed variant is `:app:assembleRelease`, not Debug.
+- The permanent signing identity is attached to the `debug` build type. The dedicated job runs `:app:assembleDebug` with the three secrets; ordinary Debug builds run without them and retain the default debug certificate.
 - The package ID remains `com.arabicsmart.keyboard`.
 - CI sets `versionCode = 100000 + GITHUB_RUN_NUMBER` and
   `versionName = 0.1.GITHUB_RUN_NUMBER`.
@@ -53,7 +53,7 @@ directory.
   `arabic-smart-keyboard-signed-apk` as a 30-day Actions artifact.
 
 Open the successful workflow run and download the artifact from its **Artifacts**
-section. Do not treat a Debug APK as an update package.
+section. The dedicated artifact is a Debug-variant APK signed with the approved permanent certificate; it is the intended update package.
 
 ## Update compatibility
 
