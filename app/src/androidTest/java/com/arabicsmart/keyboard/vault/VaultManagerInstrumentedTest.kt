@@ -1711,6 +1711,8 @@ class VaultManagerInstrumentedTest {
             }
         }
 
+        val lockDone = CountDownLatch(1)
+        var lockOutcome: VaultOutcome? = null
         try {
             clipManager.executeDraftIo {
                 try {
@@ -1730,8 +1732,6 @@ class VaultManagerInstrumentedTest {
             // ضع Flush المنسق خلف الكتابة الجارية على clip-io قبل طلب القفل.
             coordinator.flush("w3-autosave-in-flight")
 
-            val lockDone = CountDownLatch(1)
-            var lockOutcome: VaultOutcome? = null
             vault.lock {
                 lockOutcome = it
                 lockDone.countDown()
