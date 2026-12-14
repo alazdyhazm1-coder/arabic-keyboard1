@@ -53,10 +53,11 @@ class EncryptedClipDraftStore(
     /** كتابة نسخة استعادة مستقلة لا تستبدل المسودة الرئيسية. */
     @Throws(IOException::class)
     fun writeRecoveryRecord(
+        recoveryId: Long,
         record: ClipDraftRecord,
         keyWrapper: KeyWrapper,
         commitGate: ((() -> Unit) -> Boolean)
-    ) = writeRecordTo(record, recoveryRecordFile(record.clipId), "draft", keyWrapper, commitGate)
+    ) = writeRecordTo(record, recoveryRecordFile(recoveryId), "draft", keyWrapper, commitGate)
 
     private fun writeRecordTo(
         record: ClipDraftRecord,
@@ -122,6 +123,7 @@ class EncryptedClipDraftStore(
     @Throws(IOException::class)
     fun writeRawRecoveryCopy(
         recoveryId: Long,
+        sourceClipId: Long,
         sourceFile: File,
         keyWrapper: KeyWrapper,
         commitGate: ((() -> Unit) -> Boolean)
@@ -131,7 +133,7 @@ class EncryptedClipDraftStore(
         val scoped = DraftKeyWrapper(keyWrapper)
         val fileId = ByteArray(EncryptedBlockFormat.FILE_ID_BYTES).also(random::nextBytes)
         val fileIdHex = hex(fileId)
-        val temp = File(tempDir, "draft_${recoveryId}_0_${fileIdHex}.tmp")
+        val temp = File(tempDir, "draft_${sourceClipId}_0_${fileIdHex}.tmp")
         val target = recoveryRawFile(recoveryId)
         val tempKey = canonicalKey(temp)
         registerActive(tempKey)
@@ -141,13 +143,13 @@ class EncryptedClipDraftStore(
             FileOutputStream(temp).use { output ->
                 FileInputStream(sourceFile).use { input ->
                     EncryptedBlockWriter(scoped, random).write(
-                        output, recoveryId, fileId, input, expectedLength
+                        output, sourceClipId, fileId, input, expectedLength
                     )
                 }
                 output.flush()
                 output.fd.sync()
             }
-            verifyPayload(temp, recoveryId, fileId, scoped) { actual ->
+            verifyPayload(temp, sourceClipId, fileId, scoped) { actual ->
                 FileInputStream(sourceFile).use { expected ->
                     if (!encryptedDraftStreamsEqual(expected, actual)) {
                         throw CryptoException("raw recovery verification mismatch")
@@ -162,7 +164,7 @@ class EncryptedClipDraftStore(
                 )
             }
             if (!committed) throw IOException("recovery commit lease expired")
-            verifyPayload(target, recoveryId, fileId, scoped) { actual ->
+            verifyPayload(target, sourceClipId, fileId, scoped) { actual ->
                 FileInputStream(sourceFile).use { expected ->
                     if (!encryptedDraftStreamsEqual(expected, actual)) {
                         throw CryptoException("raw recovery read-back mismatch")
@@ -182,8 +184,8 @@ class EncryptedClipDraftStore(
     fun read(clipId: Long, keyWrapper: KeyWrapper): ClipDraftRecord? =
         readRecordFile(finalFile(clipId), clipId, keyWrapper)
 
-    fun readRecoveryRecord(recoveryId: Long, keyWrapper: KeyWrapper): ClipDraftRecord? =
-        readRecordFile(recoveryRecordFile(recoveryId), recoveryId, keyWrapper)
+    fun readRecoveryRecord(recoveryId: Long, expectedClipId: Long, keyWrapper: KeyWrapper): ClipDraftRecord? =
+        readRecordFile(recoveryRecordFile(recoveryId), expectedClipId, keyWrapper)
 
     private fun readRecordFile(file: File, clipId: Long, keyWrapper: KeyWrapper): ClipDraftRecord? {
         if (!file.isFile) return null
@@ -198,15 +200,15 @@ class EncryptedClipDraftStore(
     }
 
     /** يفتح نسخة raw recovery بعد مصادقة الرأس وجميع كتل GCM أثناء القراءة حتى EOF. */
-    fun openRawRecovery(recoveryId: Long, keyWrapper: KeyWrapper): InputStream {
+    fun openRawRecovery(recoveryId: Long, sourceClipId: Long, keyWrapper: KeyWrapper): InputStream {
         val file = recoveryRawFile(recoveryId)
         if (!file.isFile) throw IOException("raw recovery copy missing")
         val scoped = DraftKeyWrapper(keyWrapper)
         val header = FileByteSource(file).use { EncryptedBlockFormat.readHeader(it) }
-        if (header.clipId != recoveryId || header.expectedFileSize != file.length()) {
+        if (header.clipId != sourceClipId || header.expectedFileSize != file.length()) {
             throw CryptoException("raw recovery identity mismatch")
         }
-        return SourceInputStream(EncryptedBlockByteSource.open(FileByteSource(file), scoped, recoveryId, 1))
+        return SourceInputStream(EncryptedBlockByteSource.open(FileByteSource(file), scoped, sourceClipId, 1))
     }
 
     fun delete(clipId: Long): Boolean {
