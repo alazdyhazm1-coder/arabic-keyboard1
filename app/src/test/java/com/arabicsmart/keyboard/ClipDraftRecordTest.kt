@@ -51,6 +51,42 @@ class ClipDraftRecordTest {
         }
     }
 
+    @Test fun readRejectsMalformedUtf8AndTruncatedFieldStreams() {
+        val record = ClipDraftRecord.fromSnapshot(
+            EditSnapshot(42L, "عربي", "modified 🙂", 0, 4, false), 2L
+        )
+        val valid = record.openInputStream().use { it.readBytes() }
+
+        val malformed = valid.copyOf()
+        malformed[35] = 0xFF.toByte()
+        assertThrows(IOException::class.java) {
+            ClipDraftRecord.read(ByteArrayInputStream(malformed), 42L)
+        }
+
+        assertThrows(IOException::class.java) {
+            ClipDraftRecord.read(ByteArrayInputStream(valid.copyOf(valid.size - 1)), 42L)
+        }
+    }
+
+    @Test fun readDecodesLargeFieldsWithoutWholeFieldByteArrays() {
+        val large = "م🙂".repeat(500_000)
+        val record = ClipDraftRecord(
+            clipId = 43L,
+            generation = 3L,
+            original = large,
+            current = large,
+            selStart = 0,
+            selEnd = large.length,
+            firstTapDone = true
+        )
+
+        val restored = record.openInputStream().use { ClipDraftRecord.read(it, 43L) }
+
+        assertEquals(large.length, restored.original.length)
+        assertEquals(large, restored.original)
+        assertEquals(large, restored.current)
+    }
+
     @Test fun rejectsUnpairedSurrogates() {
         assertThrows(IllegalArgumentException::class.java) {
             ClipDraftRecord(1L, 1L, "\uD800", "x", 0, 1, false)
