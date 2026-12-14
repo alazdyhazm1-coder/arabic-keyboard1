@@ -3,9 +3,12 @@ package com.arabicsmart.keyboard.vault
 import android.content.Context
 import android.content.Intent
 import android.os.ParcelFileDescriptor
+import android.os.Bundle
+import android.os.Parcel
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.arabicsmart.keyboard.settings.ProtectionActivity
+import com.arabicsmart.keyboard.settings.ClipEditActivity
 import com.arabicsmart.keyboard.clip.ClipDraftCoordinator
 import com.arabicsmart.keyboard.clip.ClipDraftRecord
 import com.arabicsmart.keyboard.clip.EncryptedClipDraftStore
@@ -391,6 +394,56 @@ class VaultManagerInstrumentedTest {
         assertEquals(9, found.snapshot.selEnd)
         assertFalse(found.snapshot.hadFocus)
         assertFalse(found.snapshot.imeShown)
+    }
+
+
+    @Test
+    fun protectedEditorTextIsNotSerializedIntoTheActivityBundle() {
+        val intent = ClipEditActivity.intent(context, ClipEditLogic.NEW_CLIP_KEY)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        val activity = instrumentation.startActivitySync(intent) as ClipEditActivity
+        assertNotNull(activity)
+        instrumentation.waitForIdleSync()
+
+        val secret = "protected-editor-secret"
+        val protectedField = ClipEditActivity::class.java
+            .getDeclaredField("protectedDraftSession").apply { isAccessible = true }
+        val loadedField = ClipEditActivity::class.java
+            .getDeclaredField("loaded").apply { isAccessible = true }
+        val editTextField = ClipEditActivity::class.java
+            .getDeclaredField("editText").apply { isAccessible = true }
+        val saveState = ClipEditActivity::class.java
+            .getDeclaredMethod("onSaveInstanceState", Bundle::class.java)
+            .apply { isAccessible = true }
+
+        instrumentation.runOnMainSync {
+            protectedField.setBoolean(activity, true)
+            loadedField.setBoolean(activity, true)
+            (editTextField.get(activity) as android.widget.EditText).setText(secret)
+        }
+
+        val state = Bundle()
+        instrumentation.runOnMainSync { saveState.invoke(activity, state) }
+
+        // افحص Bundle نفسه وتمثيله المتسلسل؛ لا يكفي التأكد من غياب مفتاح بعينه.
+        assertFalse(state.keySet().any { state.get(it) == secret })
+        val parcel = Parcel.obtain()
+        try {
+            state.writeToParcel(parcel, 0)
+            val bytes = parcel.marshall()
+            val utf16Secret = secret.toByteArray(Charsets.UTF_16LE)
+            var found = false
+            for (start in 0..(bytes.size - utf16Secret.size).coerceAtLeast(-1)) {
+                if (start >= 0 && utf16Secret.indices.all { bytes[start + it] == utf16Secret[it] }) {
+                    found = true
+                    break
+                }
+            }
+            assertFalse("protected editor text leaked into saved Bundle bytes", found)
+        } finally {
+            parcel.recycle()
+            instrumentation.runOnMainSync { activity.finish() }
+        }
     }
 
     // ---------------- مفاتيح Keystore الحقيقية + ملفات حقيقية (بلا قفل شاشة) ----------------
