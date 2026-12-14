@@ -11,6 +11,8 @@ import com.arabicsmart.keyboard.settings.ProtectionActivity
 import com.arabicsmart.keyboard.settings.ClipEditActivity
 import com.arabicsmart.keyboard.clip.ClipDraftCoordinator
 import com.arabicsmart.keyboard.clip.ClipDraftRecord
+import com.arabicsmart.keyboard.clip.ClipDraftStore
+import com.arabicsmart.keyboard.clip.ClipPaths
 import com.arabicsmart.keyboard.clip.EncryptedClipDraftStore
 import com.arabicsmart.keyboard.clip.EditSnapshot
 import com.arabicsmart.keyboard.clip.ClipManager
@@ -219,6 +221,68 @@ class VaultManagerInstrumentedTest {
         assertFalse(found.snapshot.imeShown)
     }
 
+
+
+    private fun uniqueMigrationClipId(): Long =
+        (System.nanoTime() and Long.MAX_VALUE).coerceAtLeast(1L)
+
+    private fun appLegacyDraftDir(): File =
+        File(ClipPaths.root(context), "drafts").also { assertTrue(it.isDirectory || it.mkdirs()) }
+
+    private fun createLegacySource(
+        clipId: Long,
+        extension: String,
+        snapshot: EditSnapshot
+    ): File {
+        require(extension == "bin" || extension == "tmp")
+        val staging = tempDir()
+        try {
+            ClipDraftStore(staging).write(snapshot)
+            val generated = File(staging, "draft_$clipId.bin")
+            assertTrue("legacy staging source was not created", generated.isFile)
+            val target = File(appLegacyDraftDir(), "draft_$clipId.$extension")
+            generated.copyTo(target, overwrite = true)
+            return target
+        } finally {
+            staging.deleteRecursively()
+        }
+    }
+
+    private fun migrationRecoveryId(file: File): Long {
+        val identity = "${file.name}:${file.length()}".toByteArray(Charsets.UTF_8)
+        val digest = java.security.MessageDigest.getInstance("SHA-256").digest(identity)
+        val unsigned = java.nio.ByteBuffer.wrap(digest, 0, java.lang.Long.BYTES).long and Long.MAX_VALUE
+        return Long.MIN_VALUE + 1L + unsigned.coerceAtMost(Long.MAX_VALUE - 1L)
+    }
+
+    private fun awaitMigrationReady(coordinator: ClipDraftCoordinator): Boolean {
+        val completed = CountDownLatch(1)
+        val ready = AtomicBoolean(false)
+        coordinator.awaitMigrationReady {
+            ready.set(it)
+            completed.countDown()
+        }
+        assertTrue("migration readiness callback timed out", completed.await(30, TimeUnit.SECONDS))
+        return ready.get()
+    }
+
+    private fun unlockExistingVault(vault: VaultManager) {
+        assertEquals(VaultPhase.LOCKED, call { vault.refresh(it) }.state.phase)
+        assertTrue(call { vault.unlock("123456".toCharArray(), it) }.ok)
+    }
+
+    private fun encryptedDraftRoot(): File = ClipPaths.root(context)
+
+    private fun deleteMigrationArtifacts(clipIds: Collection<Long>, recoveryIds: Collection<Long> = emptyList()) {
+        clipIds.forEach { File(File(encryptedDraftRoot(), "drafts_enc"), "draft_$it.enc").delete() }
+        recoveryIds.forEach { id ->
+            File(File(File(encryptedDraftRoot(), "drafts_enc"), "recovery"), "draft_$id.enc").delete()
+            File(File(File(encryptedDraftRoot(), "drafts_enc"), "recovery"), "legacy_raw_$id.enc").delete()
+        }
+    }
+
+    private fun hexBytes(bytes: ByteArray): String =
+        bytes.joinToString("") { (it.toInt() and 0xFF).toString(16).padStart(2, '0') }
 
     private fun noOpEditorController(
         snapshot: EditSnapshot? = null
@@ -496,6 +560,242 @@ class VaultManagerInstrumentedTest {
         } finally {
             parcel.recycle()
             instrumentation.runOnMainSync { activity.finish() }
+        }
+    }
+
+
+    @Test
+    fun migrationChoosesBinAndPreservesTmpAcrossInterruptionAndRepeatedRestart() {
+        val vaultDir = tempDir()
+        val device = SoftDeviceProvider()
+        val firstManager = manager(vaultDir, device)
+        assertTrue(setup(firstManager).ok)
+
+        val clipId = uniqueMigrationClipId()
+        val binSnapshot = EditSnapshot(clipId, "original bin", "primary from bin", 3, 8, true)
+        val tmpSnapshot = EditSnapshot(clipId, "original tmp", "recovery from tmp", 2, 10, false)
+        val bin = createLegacySource(clipId, "bin", binSnapshot)
+        val tmp = createLegacySource(clipId, "tmp", tmpSnapshot)
+        val tmpRecoveryId = migrationRecoveryId(tmp)
+        val root = encryptedDraftRoot()
+        val firstStore = EncryptedClipDraftStore(root)
+        val firstSession = firstManager.currentSession()!!
+        val mainRecord = ClipDraftRecord.fromSnapshot(binSnapshot, 1L)
+        val recoveryRecord = ClipDraftRecord.fromSnapshot(tmpSnapshot, 1L)
+
+        try {
+            // نقطة انقطاع محاكية: النسختان المشفرتان تم التحقق منهما وكتبتا،
+            // لكن ملفات BIN وTMP الأصلية لم تُحذف بعد.
+            firstStore.write(mainRecord, firstSession.keyWrapper()) { commit ->
+                firstManager.commitDraftIfCurrent(firstSession, commit)
+            }
+            firstStore.writeRecoveryRecord(tmpRecoveryId, recoveryRecord, firstSession.keyWrapper()) { commit ->
+                firstManager.commitDraftIfCurrent(firstSession, commit)
+            }
+
+            firstManager.lock()
+            val secondManager = manager(vaultDir, device)
+            unlockExistingVault(secondManager)
+            val secondStore = EncryptedClipDraftStore(root)
+            val secondCoordinator = ClipDraftCoordinator(ClipManager.get(context), secondStore, secondManager)
+
+            assertTrue("migration did not resume after authenticated manager recreation", awaitMigrationReady(secondCoordinator))
+            assertEquals(mainRecord, secondStore.read(clipId, secondManager.currentSession()!!.keyWrapper()))
+            assertEquals(
+                recoveryRecord,
+                secondStore.readRecoveryRecord(tmpRecoveryId, clipId, secondManager.currentSession()!!.keyWrapper())
+            )
+            assertFalse("BIN source remained after verified migration", bin.exists())
+            assertFalse("TMP source remained after verified migration", tmp.exists())
+
+            secondManager.lock()
+            val thirdManager = manager(vaultDir, device)
+            unlockExistingVault(thirdManager)
+            val thirdStore = EncryptedClipDraftStore(root)
+            val thirdCoordinator = ClipDraftCoordinator(ClipManager.get(context), thirdStore, thirdManager)
+
+            assertTrue("repeated migration was not idempotently ready", awaitMigrationReady(thirdCoordinator))
+            assertEquals(mainRecord, thirdStore.read(clipId, thirdManager.currentSession()!!.keyWrapper()))
+            assertEquals(
+                recoveryRecord,
+                thirdStore.readRecoveryRecord(tmpRecoveryId, clipId, thirdManager.currentSession()!!.keyWrapper())
+            )
+            val duplicateRecoveryFiles = thirdStore.listRecoveryFiles().filter { it.name == "draft_$tmpRecoveryId.enc" }
+            assertEquals("repeated migration created duplicate TMP recovery records", 1, duplicateRecoveryFiles.size)
+        } finally {
+            bin.delete()
+            tmp.delete()
+            deleteMigrationArtifacts(listOf(clipId), listOf(tmpRecoveryId))
+        }
+    }
+
+    @Test
+    fun tmpOnlyLegacyDraftIsPromotedToTheEncryptedPrimaryDraft() {
+        val vaultDir = tempDir()
+        val vault = manager(vaultDir, SoftDeviceProvider())
+        assertTrue(setup(vault).ok)
+        val clipId = uniqueMigrationClipId()
+        val snapshot = EditSnapshot(clipId, "before", "restored from tmp", 4, 8, true)
+        val tmp = createLegacySource(clipId, "tmp", snapshot)
+        val coordinator = ClipDraftCoordinator(
+            ClipManager.get(context),
+            EncryptedClipDraftStore(encryptedDraftRoot()),
+            vault
+        )
+
+        try {
+            assertTrue(awaitMigrationReady(coordinator))
+            val restored = EncryptedClipDraftStore(encryptedDraftRoot())
+                .read(clipId, vault.currentSession()!!.keyWrapper())
+            assertNotNull("TMP-only source was not published as the primary draft", restored)
+            assertEquals(snapshot.original, restored!!.original)
+            assertEquals(snapshot.current, restored.current)
+            assertEquals(snapshot.selStart, restored.selStart)
+            assertEquals(snapshot.selEnd, restored.selEnd)
+            assertFalse(tmp.exists())
+        } finally {
+            tmp.delete()
+            deleteMigrationArtifacts(listOf(clipId))
+        }
+    }
+
+    @Test
+    fun corruptLegacyDraftIsPreservedAsVerifiedEncryptedRawRecovery() {
+        val vaultDir = tempDir()
+        val vault = manager(vaultDir, SoftDeviceProvider())
+        assertTrue(setup(vault).ok)
+        val clipId = uniqueMigrationClipId()
+        val source = File(appLegacyDraftDir(), "draft_$clipId.bin")
+        val rawBytes = byteArrayOf(0x41, 0x53, 0x4B, 0x44, 0x01, 0x00, 0x7F, 0x55, 0x22)
+        source.writeBytes(rawBytes)
+        val recoveryId = migrationRecoveryId(source)
+        val coordinator = ClipDraftCoordinator(
+            ClipManager.get(context),
+            EncryptedClipDraftStore(encryptedDraftRoot()),
+            vault
+        )
+
+        try {
+            assertTrue(awaitMigrationReady(coordinator))
+            assertFalse("corrupt plaintext source was not removed after encrypted verification", source.exists())
+            val recoveryFile = File(
+                File(File(encryptedDraftRoot(), "drafts_enc"), "recovery"),
+                "legacy_raw_$recoveryId.enc"
+            )
+            assertTrue("raw encrypted recovery file was not created", recoveryFile.isFile)
+            val recovered = EncryptedClipDraftStore(encryptedDraftRoot())
+                .openRawRecovery(recoveryId, clipId, vault.currentSession()!!.keyWrapper())
+                .use { it.readBytes() }
+            assertArrayEquals("raw recovery bytes changed during encryption/decryption", rawBytes, recovered)
+        } finally {
+            source.delete()
+            deleteMigrationArtifacts(emptyList(), listOf(recoveryId))
+        }
+    }
+
+    @Test
+    fun migrationDoesNotBecomeReadyWhenLegacySourceDeletionIsRefused() {
+        val vaultDir = tempDir()
+        val vault = manager(vaultDir, SoftDeviceProvider())
+        assertTrue(setup(vault).ok)
+        val clipId = uniqueMigrationClipId()
+        val outside = File(tempDir(), "outside-legacy-source.bin").apply {
+            writeBytes(byteArrayOf(0x41, 0x53, 0x4B, 0x44, 0x7F))
+        }
+        val source = File(appLegacyDraftDir(), "draft_$clipId.bin")
+        java.nio.file.Files.createSymbolicLink(source.toPath(), outside.toPath())
+        val recoveryId = migrationRecoveryId(source)
+        val coordinator = ClipDraftCoordinator(
+            ClipManager.get(context),
+            EncryptedClipDraftStore(encryptedDraftRoot()),
+            vault
+        )
+
+        try {
+            assertFalse("migration must fail closed when the old source cannot be removed", awaitMigrationReady(coordinator))
+            assertTrue("refused legacy source should remain for a safe retry", source.exists())
+            assertFalse(coordinator.isMigrationReady())
+            assertFalse(coordinator.canCleanOrphanDrafts())
+
+            val recovered = EncryptedClipDraftStore(encryptedDraftRoot())
+                .openRawRecovery(recoveryId, clipId, vault.currentSession()!!.keyWrapper())
+                .use { it.readBytes() }
+            assertArrayEquals(outside.readBytes(), recovered)
+        } finally {
+            java.nio.file.Files.deleteIfExists(source.toPath())
+            outside.delete()
+            deleteMigrationArtifacts(emptyList(), listOf(recoveryId))
+        }
+    }
+
+    @Test
+    fun orphanDraftCleanupGateRemainsClosedWhileVaultIsLocked() {
+        val vaultDir = tempDir()
+        val vault = manager(vaultDir, SoftDeviceProvider())
+        assertTrue(setup(vault).ok)
+        val coordinator = ClipDraftCoordinator(
+            ClipManager.get(context),
+            EncryptedClipDraftStore(encryptedDraftRoot()),
+            vault
+        )
+
+        assertFalse("configured vault must not authorize cleanup before migration", coordinator.canCleanOrphanDrafts())
+        assertTrue("empty migration did not reach ready state", awaitMigrationReady(coordinator))
+        assertTrue(coordinator.canCleanOrphanDrafts())
+
+        vault.lock()
+        assertFalse("locked vault must never authorize orphan cleanup", coordinator.canCleanOrphanDrafts())
+    }
+
+    @Test
+    fun abandonedEncryptedTempIsReconciledAfterAuthenticatedManagerRecreation() {
+        val vaultDir = tempDir()
+        val device = SoftDeviceProvider()
+        val firstManager = manager(vaultDir, device)
+        assertTrue(setup(firstManager).ok)
+        val clipId = uniqueMigrationClipId()
+        val generation = 4L
+        val snapshot = EditSnapshot(clipId, "original", "keep final draft", 5, 10, true)
+        val record = ClipDraftRecord.fromSnapshot(snapshot, generation)
+        val firstSession = firstManager.currentSession()!!
+        val root = encryptedDraftRoot()
+        val firstStore = EncryptedClipDraftStore(root)
+        val commitGate: ((() -> Unit) -> Boolean) = { commit ->
+            firstManager.commitDraftIfCurrent(firstSession, commit)
+        }
+        val tempFile = try {
+            firstStore.write(record, firstSession.keyWrapper(), commitGate)
+            val final = File(File(root, "drafts_enc"), "draft_$clipId.enc")
+            val bytes = final.readBytes()
+            assertTrue("encrypted header unexpectedly short", bytes.size >= 46)
+            val fileIdHex = hexBytes(bytes.copyOfRange(30, 46))
+            File(File(root, "drafts_enc_tmp"), "draft_${clipId}_${generation}_$fileIdHex.tmp")
+                .also { it.writeBytes(bytes) }
+        } catch (error: Exception) {
+            deleteMigrationArtifacts(listOf(clipId))
+            throw error
+        }
+
+        try {
+            assertTrue(tempFile.isFile)
+            firstManager.lock()
+            val secondManager = manager(vaultDir, device)
+            unlockExistingVault(secondManager)
+            val restartedStore = EncryptedClipDraftStore(root)
+            val coordinator = ClipDraftCoordinator(ClipManager.get(context), restartedStore, secondManager)
+
+            assertTrue("post-restart encrypted temp reconciliation failed", awaitMigrationReady(coordinator))
+            assertFalse("abandoned temp file was not removed", tempFile.exists())
+            assertTrue(
+                "verified orphan temp was not moved into recovery",
+                File(File(File(root, "drafts_enc"), "recovery"), tempFile.name + ".recovered").isFile
+            )
+            assertFalse(restartedStore.hasPendingTemps())
+            assertEquals(record, restartedStore.read(clipId, secondManager.currentSession()!!.keyWrapper()))
+        } finally {
+            tempFile.delete()
+            File(File(File(root, "drafts_enc"), "recovery"), tempFile.name + ".recovered").delete()
+            deleteMigrationArtifacts(listOf(clipId))
         }
     }
 
