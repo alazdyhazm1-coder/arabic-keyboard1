@@ -1062,7 +1062,16 @@ class VaultManagerInstrumentedTest {
             attemptedUpdate.set(
                 coordinator.update(
                     "primary-editor-during-lock",
-                    snapshot.copy(current = "must not overwrite frozen snapshot")
+                    EditSnapshot(
+                        clipId = snapshot.clipId,
+                        original = snapshot.original,
+                        current = "must not overwrite frozen snapshot",
+                        selStart = snapshot.selStart,
+                        selEnd = snapshot.selEnd,
+                        firstTapDone = snapshot.firstTapDone,
+                        hadFocus = snapshot.hadFocus,
+                        imeShown = snapshot.imeShown
+                    )
                 )
             )
         })
