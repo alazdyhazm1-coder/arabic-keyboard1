@@ -7,6 +7,8 @@ import android.content.Intent
 import android.os.Build
 import android.os.Bundle
 import android.text.InputType
+import android.text.TextWatcher
+import android.text.Editable
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
@@ -24,6 +26,7 @@ import android.window.OnBackInvokedDispatcher
 import com.arabicsmart.keyboard.clip.AfterSave
 import com.arabicsmart.keyboard.clip.ClipAccessDeniedException
 import com.arabicsmart.keyboard.clip.ClipDraftStore
+import com.arabicsmart.keyboard.clip.ClipDraftCoordinator
 import com.arabicsmart.keyboard.clip.ClipEditLogic
 import com.arabicsmart.keyboard.clip.ClipEditMessages
 import com.arabicsmart.keyboard.clip.ClipEditSaver
@@ -49,6 +52,7 @@ import com.arabicsmart.keyboard.clip.EditSnapshot
 import com.arabicsmart.keyboard.clip.EditStateCodec
 import com.arabicsmart.keyboard.clip.UpdateResult
 import com.arabicsmart.keyboard.clip.StorageState
+import com.arabicsmart.keyboard.ArabicSmartKeyboardApplication
 import java.io.File
 
 /**
@@ -61,7 +65,7 @@ import java.io.File
  * - مسودة محلية تُكتب عند الإيقاف وتُستعاد بعد موت العملية، دون استبدال نص العنصر المخزّن.
  * - لا تعتمد على أي كائن من خدمة لوحة المفاتيح، فيصح التبديل إلى لوحة أخرى أثناء التحرير.
  */
-class ClipEditActivity : Activity(), EditRequestTarget {
+class ClipEditActivity : Activity(), EditRequestTarget, ClipDraftCoordinator.EditorController {
 
     private lateinit var manager: ClipManager
     private lateinit var drafts: ClipDraftStore
@@ -73,6 +77,11 @@ class ClipEditActivity : Activity(), EditRequestTarget {
     private var original = ""
     private var loaded = false
     private var encryptedClip = false
+    private var protectedDraftSession = false
+    private var draftCoordinator: ClipDraftCoordinator? = null
+    private var draftRegistered = false
+    private var suppressDraftUpdates = false
+    private var draftFrozenForLock = false
     private var loadDenialReason: ClipAccessDeniedException.Reason? = null
     private var firstTapDone = false
     private var discardDialog: AlertDialog? = null
@@ -81,23 +90,11 @@ class ClipEditActivity : Activity(), EditRequestTarget {
     // بوابة صلاحية التحميل: نتيجة تحميل عنصر سابق لا تُطبَّق بعد الانتقال إلى عنصر آخر.
     private val loadGate = RequestGate()
 
-    /** لا تبقى نسخة محرر مفكوكة أو مسودة نصية لمقطع خزنة بعد القفل. */
+    /** يمحو حالة المحرر المحمية بعد اعتماد القفل؛ لا يحذف ملف المسودة المشفر. */
     private val vaultLockListener: () -> Unit = {
-        if (!ClipEditLogic.isNewClip(clipId) && (!loaded || encryptedClip)) {
+        if (protectedDraftSession || session.protectedDraftSession || encryptedClip) {
             loadGate.next()
-            loaded = false
-            encryptedClip = false
-            session.encryptedClip = false
-            original = ""
-            session.clearSensitiveState()
-            drafts.delete(clipId)
-            if (::editText.isInitialized) {
-                editText.text?.clear()
-                editText.isEnabled = false
-            }
-            if (::saveButton.isInitialized) {
-                saveButton.isEnabled = false
-            }
+            clearSensitiveEditorState()
             toast(ClipMessages.accessDenied(ClipAccessDeniedException.Reason.NO_SESSION))
             finish()
         }
@@ -139,6 +136,9 @@ class ClipEditActivity : Activity(), EditRequestTarget {
             ClipEditSession(clipId)
         }
         encryptedClip = session.encryptedClip
+        protectedDraftSession = session.protectedDraftSession ||
+            (application as ArabicSmartKeyboardApplication).vaultManager.currentSession() != null
+        session.protectedDraftSession = protectedDraftSession
 
         if (session.saving && session.saveTarget != NO_ID) {
             // أُعيد إنشاء الشاشة أثناء معاملة حفظ-وانتقال: لا يُعاد الحفظ ولا تُقبل طلبات جديدة.
@@ -148,6 +148,7 @@ class ClipEditActivity : Activity(), EditRequestTarget {
         ClipEditHost.register(this)
 
         buildUi()
+        installDraftObservers()
         registerBackCallback()
 
         if (clipId == NO_ID) {
@@ -158,7 +159,7 @@ class ClipEditActivity : Activity(), EditRequestTarget {
         val retained = if (retainedSession != null) session.snapshot else null
 
         @Suppress("DEPRECATION")
-        val fromBundle = if (retained == null && savedInstanceState != null) {
+        val fromBundle = if (!protectedDraftSession && retained == null && savedInstanceState != null) {
             EditStateCodec.decode({ key -> savedInstanceState.get(key) }, clipId)
         } else {
             null
@@ -252,6 +253,7 @@ class ClipEditActivity : Activity(), EditRequestTarget {
         editText.setOnTouchListener { v, event ->
             if (!firstTapDone && event.actionMasked == MotionEvent.ACTION_UP && loaded) {
                 firstTapDone = true
+                publishDraftSnapshot()
 
                 v.post {
                     editText.setSelection(editText.text.length)
@@ -465,22 +467,33 @@ class ClipEditActivity : Activity(), EditRequestTarget {
         }
 
         original = stored
-        editText.setText(stored)
+        suppressDraftUpdates = true
+        try { editText.setText(stored) } finally { suppressDraftUpdates = false }
         markLoaded()
     }
 
     private fun restore(snapshot: EditSnapshot) {
         original = snapshot.original
         firstTapDone = snapshot.firstTapDone
-        editText.setText(snapshot.current)
+        suppressDraftUpdates = true
+        val startEnd = try {
+            editText.setText(snapshot.current)
+            ClipEditLogic.clampSelection(
+                snapshot.selStart,
+                snapshot.selEnd,
+                editText.text.length
+            )
+        } finally { suppressDraftUpdates = false }
+        val (start, end) = startEnd
 
-        val (start, end) = ClipEditLogic.clampSelection(
+        /* val (start, end) = ClipEditLogic.clampSelection(
             snapshot.selStart,
             snapshot.selEnd,
             editText.text.length
-        )
+        ) */
 
-        editText.setSelection(start, end)
+        suppressDraftUpdates = true
+        try { editText.setSelection(start, end) } finally { suppressDraftUpdates = false }
 
         // يُسلَّح قبل التفعيل: التركيز لا يُطلب على حقل معطّل، فيُنفَّذ حين تصير الواجهة جاهزة.
         focusGate.arm(snapshot.hadFocus, snapshot.imeShown, start, end)
@@ -489,7 +502,87 @@ class ClipEditActivity : Activity(), EditRequestTarget {
 
     private fun markLoaded() {
         loaded = true
+        registerProtectedDraftSession()
+        setEditable(!switcher.isWorking && !draftFrozenForLock)
+    }
+
+    private fun installDraftObservers() {
+        editText.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+            override fun afterTextChanged(s: Editable?) {
+                publishDraftSnapshot()
+            }
+        })
+        editText.onSelectionPositionChanged = { _, _ -> publishDraftSnapshot() }
+    }
+
+    private fun registerProtectedDraftSession() {
+        val app = application as ArabicSmartKeyboardApplication
+        if (app.vaultManager.currentSession() == null) return
+        protectedDraftSession = true
+        session.protectedDraftSession = true
+        val coordinator = app.draftCoordinator
+        if (!coordinator.register(session.sessionId, clipId, this)) {
+            loaded = false
+            setEditable(false)
+            toast("هذا المقطع مفتوح بالفعل في محرر آخر.")
+            finish()
+            return
+        }
+        draftCoordinator = coordinator
+        draftRegistered = true
+        publishDraftSnapshot()
+    }
+
+    private fun publishDraftSnapshot() {
+        if (suppressDraftUpdates || !loaded || !protectedDraftSession || !draftRegistered ||
+            draftFrozenForLock || session.clipId != clipId
+        ) return
+        val current = snapshot() ?: return
+        if (current.clipId != session.clipId) return
+        session.snapshot = current
+        draftCoordinator?.update(session.sessionId, current)
+    }
+
+    private fun unregisterDraftSession(retainForRotation: Boolean) {
+        if (!draftRegistered) return
+        draftCoordinator?.unregister(session.sessionId, retainForRotation)
+        draftRegistered = false
+        if (!retainForRotation) draftCoordinator = null
+    }
+
+    override fun freezeForVaultLock(): EditSnapshot? {
+        if (!protectedDraftSession || !loaded || isFinishing || isDestroyed) return null
+        val latest = snapshot() ?: return null
+        if (latest.clipId != session.clipId) return null
+        draftFrozenForLock = true
+        setEditable(false)
+        return latest
+    }
+
+    override fun resumeAfterVaultLockRejected() {
+        if (!protectedDraftSession || !loaded || isFinishing || isDestroyed) return
+        draftFrozenForLock = false
         setEditable(!switcher.isWorking)
+    }
+
+    override fun clearSensitiveEditorState() {
+        draftFrozenForLock = true
+        loaded = false
+        encryptedClip = false
+        protectedDraftSession = false
+        draftRegistered = false
+        draftCoordinator = null
+        original = ""
+        firstTapDone = false
+        session.clearSensitiveState()
+        if (::editText.isInitialized) {
+            suppressDraftUpdates = true
+            try { editText.text?.clear() } finally { suppressDraftUpdates = false }
+            editText.isEnabled = false
+        }
+        if (::saveButton.isInitialized) saveButton.isEnabled = false
     }
 
     private fun setEditable(enabled: Boolean) {
@@ -559,15 +652,17 @@ class ClipEditActivity : Activity(), EditRequestTarget {
     @Suppress("DEPRECATION")
     override fun onRetainNonConfigurationInstance(): Any? {
         session.encryptedClip = encryptedClip
+        session.protectedDraftSession = protectedDraftSession
         session.snapshot = snapshot()
+        if (draftRegistered) unregisterDraftSession(retainForRotation = true)
         return session
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
 
-        // لا نضع نص مقطع ACTIVE المفكوك في Bundle قد يبقى بعد موت العملية والخزنة مقفلة.
-        if (encryptedClip) {
+        // لا نضع أي مسودة محمية في Bundle، بما فيها NEW_CLIP والمقاطع غير ACTIVE.
+        if (protectedDraftSession || encryptedClip) {
             return
         }
 
@@ -591,6 +686,13 @@ class ClipEditActivity : Activity(), EditRequestTarget {
         super.onStop()
 
         if (!loaded || isFinishing || isChangingConfigurations) {
+            return
+        }
+
+        if (protectedDraftSession) {
+            if (ClipSwitchLogic.mayWriteDraftOnStop(switcher.phase)) {
+                draftCoordinator?.flush(session.sessionId)
+            }
             return
         }
 
@@ -1018,6 +1120,7 @@ class ClipEditActivity : Activity(), EditRequestTarget {
         discardDialog?.dismiss()
         discardDialog = null
 
+        unregisterDraftSession(retainForRotation = false)
         session.detach()
 
         clipId = newId
@@ -1025,6 +1128,8 @@ class ClipEditActivity : Activity(), EditRequestTarget {
         original = ""
         loaded = false
         encryptedClip = false
+        protectedDraftSession = false
+        draftFrozenForLock = false
         firstTapDone = false
 
         setIntent(ClipEditActivity.intent(this, newId))
@@ -1111,6 +1216,7 @@ class ClipEditActivity : Activity(), EditRequestTarget {
     override fun onDestroy() {
         manager.removeVaultLockListener(vaultLockListener)
         ClipEditHost.unregister(this)
+        unregisterDraftSession(retainForRotation = isChangingConfigurations)
 
         session.detach()
 
