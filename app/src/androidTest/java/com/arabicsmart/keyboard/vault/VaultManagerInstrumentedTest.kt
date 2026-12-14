@@ -6,6 +6,7 @@ import android.os.ParcelFileDescriptor
 import android.os.Bundle
 import android.os.Parcel
 import android.os.Looper
+import android.os.Handler
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.arabicsmart.keyboard.settings.ProtectionActivity
@@ -1326,11 +1327,12 @@ class VaultManagerInstrumentedTest {
         assertTrue(awaitMigrationReady(coordinator))
 
         val clipId = uniqueMigrationClipId()
+        val queuedSnapshot = EditSnapshot(clipId, "before", "old queued autosave", 1, 5, false)
         val latest = EditSnapshot(clipId, "before", "latest frozen editor value", 2, 10, true)
         val freezeStarted = CountDownLatch(1)
         val controller = RecordingEditorController(latest, duringFreeze = { freezeStarted.countDown() })
         assertTrue(coordinator.register("w3-lock-race", clipId, controller))
-        assertTrue(coordinator.update("w3-lock-race", latest))
+        assertTrue(coordinator.update("w3-lock-race", queuedSnapshot))
         vault.registerLockPreparation(coordinator)
         vault.addLockListener { coordinator.onVaultLocked() }
         val originalSession = vault.currentSession()!!
@@ -1387,6 +1389,7 @@ class VaultManagerInstrumentedTest {
             val restored = store.read(clipId, vault.currentSession()!!.keyWrapper())
             assertNotNull(restored)
             assertEquals("latest frozen editor value", restored!!.current)
+            assertEquals("the frozen snapshot must advance and persist the latest generation", 2L, restored.generation)
             assertEquals(2, restored.selStart)
             assertEquals(10, restored.selEnd)
             assertFalse(store.hasPendingTemps())
@@ -1590,6 +1593,69 @@ class VaultManagerInstrumentedTest {
             assertNull(vault.currentSession())
         } finally {
             releaseIo.countDown()
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun encryptedRestoreFoundResultQueuedOnMainIsRejectedAfterEmergencyClose() {
+        val vaultDir = tempDir()
+        val vault = manager(vaultDir, SoftDeviceProvider())
+        assertTrue(setup(vault).ok)
+        val root = tempDir()
+        val store = EncryptedClipDraftStore(root)
+        val clipManager = ClipManager.get(context)
+        val coordinator = ClipDraftCoordinator(clipManager, store, vault)
+        assertTrue(awaitMigrationReady(coordinator))
+        val session = vault.currentSession()!!
+        val clipId = uniqueMigrationClipId()
+        val record = ClipDraftRecord.fromSnapshot(
+            EditSnapshot(clipId, "original", "found before main callback runs", 1, 12, true),
+            7L
+        )
+        store.write(record, session.keyWrapper()) { commit ->
+            vault.commitDraftIfCurrent(session, commit)
+        }
+        vault.addLockListener { coordinator.onVaultLocked() }
+
+        // احجب Main بعد نجاح قراءة الملف وقبل تشغيل callback، مع إبقاء Main queue حية بعد فك الحجب.
+        val mainEntered = CountDownLatch(1)
+        val releaseMain = CountDownLatch(1)
+        val mainBlockTimedOut = AtomicBoolean(false)
+        Handler(Looper.getMainLooper()).post {
+            mainEntered.countDown()
+            if (!releaseMain.await(15, TimeUnit.SECONDS)) mainBlockTimedOut.set(true)
+        }
+        assertTrue("Main-thread blocker did not start", mainEntered.await(5, TimeUnit.SECONDS))
+
+        val completed = CountDownLatch(1)
+        var result: ClipDraftCoordinator.RestoreResult? = null
+        val ioDrained = CountDownLatch(1)
+        try {
+            coordinator.restoreEncryptedDraft(clipId) {
+                result = it
+                completed.countDown()
+            }
+            // marker follows the restore task on the same clip-io queue; by now its Found
+            // callback is queued on Main, but deliberately cannot run yet.
+            clipManager.executeDraftIo { ioDrained.countDown() }
+            assertTrue("encrypted restore did not finish on clip-io", ioDrained.await(20, TimeUnit.SECONDS))
+
+            vault.emergencyClose()
+            assertFalse("emergency close must wipe the captured session", session.isOpen)
+            assertNull(vault.currentSession())
+        } finally {
+            releaseMain.countDown()
+        }
+
+        try {
+            assertTrue("queued restore callback did not run after Main was released", completed.await(15, TimeUnit.SECONDS))
+            assertFalse("Main-thread blocker timed out before emergency close", mainBlockTimedOut.get())
+            assertTrue(
+                "a Found result queued before invalidation must be rejected on Main",
+                result === ClipDraftCoordinator.RestoreResult.Failed
+            )
+        } finally {
             root.deleteRecursively()
         }
     }
