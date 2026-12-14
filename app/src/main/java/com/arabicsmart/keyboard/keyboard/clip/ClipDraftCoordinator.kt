@@ -248,6 +248,9 @@ class ClipDraftCoordinator(
             if (record == null) {
                 immediateResult = false
                 null
+            } else if (lockPreparationActive && lease == null) {
+                immediateResult = false
+                null
             } else if (record.snapshot == null) {
                 immediateResult = false
                 null
