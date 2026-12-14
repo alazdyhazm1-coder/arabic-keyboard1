@@ -31,11 +31,15 @@ class ArabicSmartKeyboardApplication : Application() {
             vaultManager
         )
         vaultManager.registerLockPreparation(draftCoordinator)
+        clipManager.registerDraftMaintenanceGate(draftCoordinator)
         vaultManager.addLockListener { draftCoordinator.onVaultLocked() }
         vaultManager.addStateListener {
             if (vaultManager.currentSession() != null) {
                 draftCoordinator.onVaultUnlocked()
             }
+        }
+        if (vaultManager.currentSession() != null) {
+            draftCoordinator.onVaultUnlocked()
         }
     }
 }
