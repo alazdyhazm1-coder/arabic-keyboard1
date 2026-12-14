@@ -4,6 +4,7 @@ import java.io.ByteArrayOutputStream
 import java.io.DataOutputStream
 import java.io.IOException
 import java.io.InputStream
+import java.io.InputStreamReader
 import java.nio.ByteBuffer
 import java.nio.CharBuffer
 import java.nio.charset.CodingErrorAction
@@ -78,33 +79,67 @@ data class ClipDraftRecord(
                 throw IOException("invalid draft record header")
             }
 
-            val originalBytes = ByteArray(originalLength)
-            val currentBytes = ByteArray(currentLength)
-            try {
-                data.readFully(originalBytes)
-                data.readFully(currentBytes)
-                if (data.read() != -1) throw IOException("trailing draft bytes")
-                val original = decodeUtf8(originalBytes)
-                val current = decodeUtf8(currentBytes)
-                return try {
-                    ClipDraftRecord(
-                        clipId, generation, original, current,
-                        selStart, selEnd, firstTap, version
-                    )
-                } catch (e: IllegalArgumentException) {
-                    throw IOException("invalid draft fields", e)
-                }
-            } finally {
-                originalBytes.fill(0)
-                currentBytes.fill(0)
+            // فك كل حقل من المصدر مباشرةً بحد بايت مستقل؛ لا ننشئ مصفوفتين بحجم النصين.
+            val original = readUtf8Field(data, originalLength)
+            val current = readUtf8Field(data, currentLength)
+            if (data.read() != -1) throw IOException("trailing draft bytes")
+            return try {
+                ClipDraftRecord(
+                    clipId, generation, original, current,
+                    selStart, selEnd, firstTap, version
+                )
+            } catch (e: IllegalArgumentException) {
+                throw IOException("invalid draft fields", e)
             }
         }
 
-        private fun decodeUtf8(bytes: ByteArray): String {
+        private fun readUtf8Field(input: InputStream, byteLength: Int): String {
+            val limited = LimitedInputStream(input, byteLength.toLong())
             val decoder = StandardCharsets.UTF_8.newDecoder()
                 .onMalformedInput(CodingErrorAction.REPORT)
                 .onUnmappableCharacter(CodingErrorAction.REPORT)
-            return decoder.decode(ByteBuffer.wrap(bytes)).toString()
+            val chars = CharArray(8192)
+            val output = StringBuilder()
+            try {
+                InputStreamReader(limited, decoder).use { reader ->
+                    while (true) {
+                        val count = reader.read(chars, 0, chars.size)
+                        if (count < 0) break
+                        output.append(chars, 0, count)
+                    }
+                }
+                if (limited.remaining != 0L) {
+                    throw IOException("truncated draft field")
+                }
+                return output.toString()
+            } finally {
+                chars.fill('\\u0000')
+            }
+        }
+
+        private class LimitedInputStream(
+            private val source: InputStream,
+            length: Long
+        ) : InputStream() {
+            var remaining: Long = length
+                private set
+
+            override fun read(): Int {
+                if (remaining == 0L) return -1
+                val value = source.read()
+                if (value >= 0) remaining--
+                return value
+            }
+
+            override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+                if (remaining == 0L) return -1
+                val requested = minOf(length.toLong(), remaining).toInt()
+                val count = source.read(buffer, offset, requested)
+                if (count > 0) remaining -= count.toLong()
+                return count
+            }
+
+            override fun close() = Unit
         }
 
         private fun requireUtf8Length(value: String) {
