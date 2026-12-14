@@ -319,7 +319,7 @@ jobs:
           retention-days: 14
 
   signed-apk:
-    name: Build and verify permanent-signed release APK
+    name: Build and verify permanent-signed debug APK
     # Secrets are exposed only to a manual dispatch targeting this trusted branch.
     # Pushes, pull-request events, and all other branches cannot enter this job.
     if: github.ref == 'refs/heads/phase8_3-b2-4-drafts-session' && github.event_name == 'workflow_dispatch'
@@ -385,18 +385,18 @@ jobs:
           echo "Permanent signing certificate fingerprint verified: $CERT_SHA256"
           echo "ANDROID_KEYSTORE_PATH=$KEYSTORE_PATH" >> "$GITHUB_ENV"
 
-      - name: Build release APK with the permanent signing identity
+      - name: Build debug APK with the permanent signing identity
         env:
           ANDROID_KEYSTORE_PATH: ${{ runner.temp }}/arabic-smart-keyboard-permanent.jks
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-        run: gradle --no-daemon :app:assembleRelease
+        run: gradle --no-daemon :app:assembleDebug
 
       - name: Verify APK signature, certificate, package, and version
         shell: bash
         run: |
           set -euo pipefail
-          APK_DIR="app/build/outputs/apk/release"
+          APK_DIR="app/build/outputs/apk/debug"
           mapfile -t APKS < <(find "$APK_DIR" -maxdepth 1 -type f -name '*.apk' -print)
           if [[ "${#APKS[@]}" -ne 1 || ! -s "${APKS[0]:-}" ]]; then
             echo "::error::Expected exactly one non-empty release APK."
@@ -426,7 +426,7 @@ jobs:
           APK_SHA256="$(sha256sum "$APK" | awk '{print $1}')"
           APK_SIZE="$(stat -c %s "$APK")"
           {
-            echo "### Permanent-signed release APK"
+            echo "### Permanent-signed debug APK"
             echo "- File: `$(basename "$APK")`"
             echo "- applicationId: `$APP_ID`"
             echo "- versionCode: `$VERSION_CODE`"
@@ -442,6 +442,6 @@ jobs:
         uses: actions/upload-artifact@v7.0.2
         with:
           name: arabic-smart-keyboard-signed-apk
-          path: app/build/outputs/apk/release/*.apk
+          path: app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
           retention-days: 30
