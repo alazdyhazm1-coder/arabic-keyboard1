@@ -118,6 +118,40 @@ class ClipDraftCoordinator(
         }
     }
 
+    /**
+     * تجاهل صريح للمسودة: تُسحب الملكية وتُلغى الجدولة أولًا، ثم يُحذف الملف المشفر
+     * على clip-io بعد أي كتابة سابقة في الطابور.
+     */
+    fun discard(sessionId: String, completed: (Boolean) -> Unit) {
+        val clipId = synchronized(lock) {
+            val record = records.remove(sessionId)
+            if (record == null) return@synchronized null
+            record.snapshot = null
+            record.controller = null
+            if (owners[record.clipId] == sessionId) owners.remove(record.clipId)
+            flushWaiters.remove(sessionId)
+            forceAfterWrite.remove(sessionId)
+            record.clipId
+        }
+        autosave.removeCallbacksAndMessages(sessionId)
+        if (clipId == null) {
+            main.post { completed(false) }
+            return
+        }
+        val session = vaultManager.currentSession()
+        if (session == null) {
+            main.post { completed(false) }
+            return
+        }
+        manager.executeDraftIo {
+            val ok = try {
+                if (vaultManager.currentSession() !== session) false
+                else store.delete(clipId) && !store.hasDraft(clipId)
+            } catch (_: Exception) { false }
+            main.post { completed(ok) }
+        }
+    }
+
     /** لا يقبل لقطة لمعرف مختلف عن ملكية الجلسة الحالية. */
     fun update(sessionId: String, snapshot: EditSnapshot): Boolean {
         val generation: Long
