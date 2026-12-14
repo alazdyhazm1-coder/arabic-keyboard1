@@ -1460,7 +1460,7 @@ class VaultManagerInstrumentedTest {
             EditSnapshot(clipId, "original", "last committed value", 0, 19, false), 1L
         )
         val pending = ClipDraftRecord.fromSnapshot(
-            EditSnapshot(clipId, "original", "late encrypted write", 1, 21, true), 2L
+            EditSnapshot(clipId, "original", "late encrypted write", 1, 20, true), 2L
         )
         store.write(trusted, session.keyWrapper()) { commit -> vault.commitDraftIfCurrent(session, commit) }
 
@@ -1551,7 +1551,7 @@ class VaultManagerInstrumentedTest {
         val session = vault.currentSession()!!
         val clipId = uniqueMigrationClipId()
         val record = ClipDraftRecord.fromSnapshot(
-            EditSnapshot(clipId, "before", "do not resurrect after lock", 0, 30, true), 1L
+            EditSnapshot(clipId, "before", "do not resurrect after lock", 0, 27, true), 1L
         )
         store.write(record, session.keyWrapper()) { commit ->
             vault.commitDraftIfCurrent(session, commit)
