@@ -2077,7 +2077,7 @@ class VaultManagerInstrumentedTest {
         shell("locksettings clear --old $testPin")
         assumeTrue("this image has a secure lock screen that the test cannot clear", !DeviceAuth.isDeviceSecure(context))
 
-        val m = manager(tempDir(), KeystoreDeviceKeyProvider(deviceKey())) { DeviceAuth.isDeviceSecure(context) }
+        val m = manager(tempDir(), KeystoreDeviceKeyProvider(deviceKey()), secure = { DeviceAuth.isDeviceSecure(context) })
 
         assertEquals(VaultError.NO_SECURE_LOCK_SCREEN, call { m.beginSetup(it) }.error)
         assertFalse(deviceKey().exists())
@@ -2089,7 +2089,7 @@ class VaultManagerInstrumentedTest {
 
         val dir = tempDir()
         val key = deviceKey()
-        val m = manager(dir, KeystoreDeviceKeyProvider(key)) { DeviceAuth.isDeviceSecure(context) }
+        val m = manager(dir, KeystoreDeviceKeyProvider(key), secure = { DeviceAuth.isDeviceSecure(context) })
 
         assertTrue(call { m.beginSetup(it) }.ok)
         authenticateOrSkip(key)
@@ -2097,7 +2097,7 @@ class VaultManagerInstrumentedTest {
         assertTrue(call { m.completeSetup("123456".toCharArray(), it) }.ok)
 
         val original = m.currentSession()!!
-        val restarted = manager(dir, KeystoreDeviceKeyProvider(key)) { true }
+        val restarted = manager(dir, KeystoreDeviceKeyProvider(key), secure = { true })
 
         authenticateOrSkip(key)
 
@@ -2113,7 +2113,7 @@ class VaultManagerInstrumentedTest {
 
         val dir = tempDir()
         val key = deviceKey(validity = 10)
-        val m = manager(dir, KeystoreDeviceKeyProvider(key)) { true }
+        val m = manager(dir, KeystoreDeviceKeyProvider(key), secure = { true })
 
         assertTrue(call { m.beginSetup(it) }.ok)
         authenticateOrSkip(key)
@@ -2121,7 +2121,7 @@ class VaultManagerInstrumentedTest {
         assertTrue(call { m.completeSetup("123456".toCharArray(), it) }.ok)
 
         val record = File(dir, "vault.bin").readBytes()
-        val restarted = manager(dir, KeystoreDeviceKeyProvider(key)) { true }
+        val restarted = manager(dir, KeystoreDeviceKeyProvider(key), secure = { true })
 
         Thread.sleep(11_500)
 
@@ -2139,7 +2139,7 @@ class VaultManagerInstrumentedTest {
 
         val dir = tempDir()
         val key = deviceKey()
-        val m = manager(dir, KeystoreDeviceKeyProvider(key)) { true }
+        val m = manager(dir, KeystoreDeviceKeyProvider(key), secure = { true })
 
         assertTrue(call { m.beginSetup(it) }.ok)
         authenticateOrSkip(key)
@@ -2149,7 +2149,7 @@ class VaultManagerInstrumentedTest {
         lockScreenSetByTest = false
         assumeTrue("the lock screen could not be removed on this image", !DeviceAuth.isDeviceSecure(context))
 
-        val restarted = manager(dir, KeystoreDeviceKeyProvider(key)) { true }
+        val restarted = manager(dir, KeystoreDeviceKeyProvider(key), secure = { true })
         val state = call { restarted.refresh(it) }.state
 
         // يختلف السلوك بين الإصدارات: مفتاح محذوف أو مُبطل؛ في الحالتين الرقم يعمل ولا يُنشأ مفتاح بديل.
