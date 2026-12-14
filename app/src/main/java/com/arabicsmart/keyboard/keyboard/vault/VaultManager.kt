@@ -378,7 +378,7 @@ class VaultManager internal constructor(
                             if (sessionEpoch == resetEpoch && session === resetSession) {
                                 session = null
                                 sessionEpoch++
-                                resetSession.close()
+                                resetSession?.close()
                                 true
                             } else false
                         }
