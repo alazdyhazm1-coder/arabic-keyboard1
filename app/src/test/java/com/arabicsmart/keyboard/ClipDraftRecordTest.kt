@@ -15,6 +15,7 @@ import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.InputStream
+import java.io.File
 import java.security.SecureRandom
 
 class ClipDraftRecordTest {
@@ -115,6 +116,90 @@ class EncryptedClipDraftStoreTest {
         override fun wrap(fileKey: ByteArray, aad: ByteArray): ByteArray = delegate.wrap(fileKey, aad)
         override fun unwrap(wrapped: ByteArray, aad: ByteArray): ByteArray =
             throw IOException("simulated verification failure")
+    }
+
+    private class SimulatedProcessDeath : Error()
+
+    @Test fun validAbandonedTempIsRecoveredWithoutReplacingTheFinalDraft() {
+        val store = EncryptedClipDraftStore(temp.root)
+        val wrapper = AesGcmKeyWrapper(key())
+        val candidate = ClipDraftRecord.fromSnapshot(
+            EditSnapshot(85L, "legacy source", "recover this temporary draft", 0, 7, true), 4L
+        )
+
+        assertThrows(SimulatedProcessDeath::class.java) {
+            store.write(candidate, wrapper) { throw SimulatedProcessDeath() }
+        }
+        assertTrue(store.hasPendingTemps())
+        assertFalse(store.hasDraft(85L))
+
+        val report = store.reconcileAbandonedTemps(wrapper) { commit -> commit(); true }
+        assertEquals(1, report.recovered)
+        assertEquals(0, report.quarantined)
+        assertEquals(0, report.stillActive)
+        assertFalse(store.hasPendingTemps())
+        assertFalse(store.hasDraft(85L))
+        assertEquals(1, store.listRecoveryFiles().size)
+        val recoveredBytes = store.listRecoveryFiles().single().readBytes()
+        assertFalse(recoveredBytes.toString(Charsets.ISO_8859_1).contains("recover this temporary draft"))
+    }
+
+    @Test fun invalidAbandonedTempIsQuarantinedOnlyAfterAuthenticatedReadFails() {
+        val store = EncryptedClipDraftStore(temp.root)
+        val wrapper = AesGcmKeyWrapper(key())
+        val candidate = ClipDraftRecord.fromSnapshot(
+            EditSnapshot(86L, "source", "tag protected", 0, 3, false), 5L
+        )
+        assertThrows(SimulatedProcessDeath::class.java) {
+            store.write(candidate, wrapper) { throw SimulatedProcessDeath() }
+        }
+
+        val tempDir = File(temp.root, "drafts_enc_tmp")
+        val pending = tempDir.listFiles()!!.single()
+        val corrupted = pending.readBytes()
+        corrupted[corrupted.lastIndex] = (corrupted.last().toInt() xor 0x01).toByte()
+        pending.writeBytes(corrupted)
+
+        val report = store.reconcileAbandonedTemps(wrapper) { commit -> commit(); true }
+        assertEquals(0, report.recovered)
+        assertEquals(1, report.quarantined)
+        assertEquals(0, report.stillActive)
+        assertFalse(store.hasPendingTemps())
+        assertEquals(1, store.listRejectedTempFiles().size)
+        assertFalse(store.hasDraft(86L))
+    }
+
+    @Test fun secondaryValidLegacyDraftCanBeStoredAsIndependentEncryptedRecovery() {
+        val store = EncryptedClipDraftStore(temp.root)
+        val wrapper = AesGcmKeyWrapper(key())
+        val recoveryId = -501L
+        val record = ClipDraftRecord.fromSnapshot(
+            EditSnapshot(87L, "bin original", "tmp recovery copy", 1, 8, true), 1L
+        )
+
+        store.writeRecoveryRecord(recoveryId, record, wrapper) { commit -> commit(); true }
+
+        assertEquals(record, store.readRecoveryRecord(recoveryId, 87L, wrapper))
+        assertFalse(store.hasDraft(87L))
+    }
+
+    @Test fun corruptLegacySourceCanBePreservedAsEncryptedRawRecoveryCopy() {
+        val store = EncryptedClipDraftStore(temp.root)
+        val wrapper = AesGcmKeyWrapper(key())
+        val sourceClipId = 88L
+        val recoveryId = -502L
+        val source = File(temp.root, "draft_88.tmp")
+        val raw = "ASKDRAFT1\\n88\\nnot-a-valid-header\\nRAW-RECOVERY-SECRET".toByteArray()
+        source.writeBytes(raw)
+
+        store.writeRawRecoveryCopy(recoveryId, sourceClipId, source, wrapper) { commit -> commit(); true }
+
+        val restored = ByteArrayOutputStream().also { output ->
+            store.openRawRecovery(recoveryId, sourceClipId, wrapper).use { it.copyTo(output) }
+        }.toByteArray()
+        assertTrue(raw.contentEquals(restored))
+        val encrypted = store.listRecoveryFiles().single().readBytes()
+        assertFalse(encrypted.toString(Charsets.ISO_8859_1).contains("RAW-RECOVERY-SECRET"))
     }
 
     @Test fun failedCommitPreservesPreviousFinal() {
