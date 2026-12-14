@@ -82,6 +82,7 @@ class ClipEditActivity : Activity(), EditRequestTarget, ClipDraftCoordinator.Edi
     private var draftRegistered = false
     private var suppressDraftUpdates = false
     private var draftFrozenForLock = false
+    private var vaultLockInvalidated = false
     private var loadDenialReason: ClipAccessDeniedException.Reason? = null
     private var firstTapDone = false
     private var discardDialog: AlertDialog? = null
@@ -92,11 +93,9 @@ class ClipEditActivity : Activity(), EditRequestTarget, ClipDraftCoordinator.Edi
 
     /** يمحو حالة المحرر المحمية بعد اعتماد القفل؛ لا يحذف ملف المسودة المشفر. */
     private val vaultLockListener: () -> Unit = {
-        if (protectedDraftSession || session.protectedDraftSession || encryptedClip) {
+        if (protectedDraftSession || session.protectedDraftSession || encryptedClip || vaultLockInvalidated) {
             loadGate.next()
             clearSensitiveEditorState()
-            toast(ClipMessages.accessDenied(ClipAccessDeniedException.Reason.NO_SESSION))
-            finish()
         }
     }
 
@@ -562,6 +561,7 @@ class ClipEditActivity : Activity(), EditRequestTarget, ClipDraftCoordinator.Edi
     }
 
     override fun clearSensitiveEditorState() {
+        vaultLockInvalidated = true
         draftFrozenForLock = true
         loaded = false
         encryptedClip = false
@@ -577,6 +577,10 @@ class ClipEditActivity : Activity(), EditRequestTarget, ClipDraftCoordinator.Edi
             editText.isEnabled = false
         }
         if (::saveButton.isInitialized) saveButton.isEnabled = false
+        if (!isFinishing) {
+            toast(ClipMessages.accessDenied(ClipAccessDeniedException.Reason.NO_SESSION))
+            finish()
+        }
     }
 
     private fun setEditable(enabled: Boolean) {
