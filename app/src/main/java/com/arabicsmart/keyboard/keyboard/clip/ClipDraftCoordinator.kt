@@ -120,7 +120,14 @@ class ClipDraftCoordinator(
             } catch (_: Exception) {
                 RestoreResult.Failed
             }
-            main.post { completed(result) }
+            main.post {
+                // حارس ثانٍ على Main: قد تتغير الجلسة بعد اكتمال القراءة وقبل تنفيذ callback.
+                // لا نمرر لقطة مفكوكة من جلسة لم تعد هي الجلسة المصادق عليها.
+                completed(
+                    if (vaultManager.currentSession() === session) result
+                    else RestoreResult.Failed
+                )
+            }
         }
     }
 
