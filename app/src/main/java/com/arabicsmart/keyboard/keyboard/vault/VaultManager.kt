@@ -8,6 +8,7 @@ import java.security.SecureRandom
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executor
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 
 /** مفتاح الجهاز كما يراه المدير (واجهة كي تُختبر المنطقيات دون Keystore). */
 interface DeviceKeyProvider {
@@ -68,6 +69,8 @@ class VaultManager internal constructor(
     private var session: VaultSession? = null
     private var sessionEpoch: Long = 0L
     private var operationState: VaultOperationState = VaultOperationState.IDLE
+    // يبقى currentSession متاحًا أثناء resetPin لأن VMK لا يتغير؛ يمنع فقط بدء قفل طبيعي متداخل.
+    private var resetPinInProgress: Boolean = false
     @Volatile private var lockPreparation: VaultLockPreparation? = null
 
     @Volatile
@@ -147,7 +150,7 @@ class VaultManager internal constructor(
         val captured: VaultSession
         val epoch: Long
         synchronized(sessionLock) {
-            if (operationState != VaultOperationState.IDLE) {
+            if (operationState != VaultOperationState.IDLE || resetPinInProgress) {
                 postLockOutcome(callback, VaultError.LOCK_PREPARATION_FAILED)
                 return
             }
@@ -179,8 +182,9 @@ class VaultManager internal constructor(
                 true
             }
         }
-        try {
-            (prep ?: throw IllegalStateException("lock preparation unavailable")).prepareLock(lease) { prepared ->
+        val completionClaimed = AtomicBoolean(false)
+        val finishPreparation: (Boolean) -> Unit = { prepared ->
+            if (completionClaimed.compareAndSet(false, true)) {
                 val closed = synchronized(sessionLock) {
                     if (operationState != VaultOperationState.PREPARING_LOCK ||
                         session !== captured || sessionEpoch != epoch
@@ -199,11 +203,16 @@ class VaultManager internal constructor(
                 if (closed) notifyLocked()
                 postLockOutcome(callback, if (closed) null else VaultError.LOCK_PREPARATION_FAILED)
             }
+        }
+        try {
+            prep.prepareLock(lease, finishPreparation)
         } catch (_: Exception) {
-            synchronized(sessionLock) {
-                if (session === captured && sessionEpoch == epoch) operationState = VaultOperationState.IDLE
+            if (completionClaimed.compareAndSet(false, true)) {
+                synchronized(sessionLock) {
+                    if (session === captured && sessionEpoch == epoch) operationState = VaultOperationState.IDLE
+                }
+                postLockOutcome(callback, VaultError.LOCK_PREPARATION_FAILED)
             }
-            postLockOutcome(callback, VaultError.LOCK_PREPARATION_FAILED)
         }
     }
 
@@ -213,8 +222,8 @@ class VaultManager internal constructor(
             val state = try { computeState() } catch (_: Exception) {
                 VaultState(VaultPhase.FAULT, VaultFault.ENVELOPE_CORRUPT)
             }
-            callback(VaultOutcome(error, 0L, state))
-            stateListeners.forEach { listener -> try { listener() } catch (_: Exception) { } }
+            try { callback(VaultOutcome(error, 0L, state)) } catch (_: Exception) { }
+            notifyStateListeners()
         })
     }
 
@@ -330,20 +339,46 @@ class VaultManager internal constructor(
                     throw refusalFor(state, VaultError.ENVELOPE_CORRUPT)
                 }
 
+                val resetSession: VaultSession?
+                val resetEpoch: Long
                 synchronized(sessionLock) {
-                    if (operationState != VaultOperationState.IDLE) {
-                        throw VaultException(VaultError.LOCK_PREPARATION_FAILED, "vault lock preparation active")
+                    if (operationState != VaultOperationState.IDLE || resetPinInProgress) {
+                        throw VaultException(VaultError.LOCK_PREPARATION_FAILED, "vault operation already active")
                     }
+                    resetPinInProgress = true
+                    resetSession = session
+                    resetEpoch = sessionEpoch
                 }
-                val opened = core.resetPin(device.cipher(), newPin)
-                val current = synchronized(sessionLock) { session }
-                if (current != null && current.isOpen && !current.sameMaterialAs(opened)) {
-                    opened.close()
-                    closeSession()
-                    throw VaultException(VaultError.CRYPTO_FAILURE, "reset returned a different vault key")
+                try {
+                    val opened = core.resetPin(device.cipher(), newPin)
+                    val stillCurrent = synchronized(sessionLock) {
+                        sessionEpoch == resetEpoch && session === resetSession &&
+                            operationState == VaultOperationState.IDLE
+                    }
+                    if (!stillCurrent) {
+                        opened.close()
+                        throw VaultException(VaultError.SESSION_CLOSED, "vault changed during device reset")
+                    }
+                    if (resetSession != null && resetSession.isOpen &&
+                        !resetSession.sameMaterialAs(opened)
+                    ) {
+                        opened.close()
+                        val closed = synchronized(sessionLock) {
+                            if (sessionEpoch == resetEpoch && session === resetSession) {
+                                session = null
+                                sessionEpoch++
+                                resetSession.close()
+                                true
+                            } else false
+                        }
+                        if (closed) notifyLocked()
+                        throw VaultException(VaultError.CRYPTO_FAILURE, "reset returned a different vault key")
+                    }
+                    installSession(opened, expectedEpoch = resetEpoch)
+                    deviceKeyInvalidated = false
+                } finally {
+                    synchronized(sessionLock) { resetPinInProgress = false }
                 }
-                installSession(opened)
-                deviceKeyInvalidated = false
             } finally {
                 newPin.fill('\u0000')
             }
@@ -370,11 +405,8 @@ class VaultManager internal constructor(
 
             poster(
                 Runnable {
-                    callback?.invoke(outcome)
-
-                    for (listener in stateListeners) {
-                        listener()
-                    }
+                    try { callback?.invoke(outcome) } catch (_: Exception) { }
+                    notifyStateListeners()
                 }
             )
         }
@@ -456,8 +488,12 @@ class VaultManager internal constructor(
 
     private fun hasOpenSession(): Boolean = synchronized(sessionLock) { session?.isOpen == true }
 
-    private fun installSession(opened: VaultSession) {
+    private fun installSession(opened: VaultSession, expectedEpoch: Long? = null) {
         synchronized(sessionLock) {
+            if (expectedEpoch != null && sessionEpoch != expectedEpoch) {
+                opened.close()
+                throw VaultException(VaultError.SESSION_CLOSED, "vault epoch changed during open")
+            }
             if (operationState != VaultOperationState.IDLE) {
                 opened.close()
                 throw VaultException(VaultError.LOCK_PREPARATION_FAILED, "vault lock preparation active")
@@ -470,6 +506,26 @@ class VaultManager internal constructor(
             if (old != null && old !== opened) old.close()
             session = opened
             sessionEpoch++
+        }
+    }
+
+    /** إغلاق طارئ بلا انتظار لتحضير المحررات؛ يبطل كل lease وأي اعتماد مؤجل فورًا. */
+    fun emergencyClose() {
+        val hadSession = synchronized(sessionLock) {
+            val old = session
+            session = null
+            sessionEpoch++
+            operationState = VaultOperationState.IDLE
+            resetPinInProgress = false
+            old?.close()
+            old != null
+        }
+        if (hadSession) notifyLocked()
+    }
+
+    private fun notifyStateListeners() {
+        stateListeners.forEach { listener ->
+            try { listener() } catch (_: Exception) { }
         }
     }
 
