@@ -66,7 +66,8 @@ class ClipDraftCoordinator(
     fun register(
         sessionId: String,
         clipId: Long,
-        controller: EditorController
+        controller: EditorController,
+        initialGeneration: Long = 0L
     ): Boolean {
         if (sessionId.isBlank()) return false
         synchronized(lock) {
@@ -75,7 +76,7 @@ class ClipDraftCoordinator(
             val existing = records[sessionId]
             if (existing == null) {
                 records[sessionId] = Record(
-                    sessionId, clipId, null, 0L, 0L, false,
+                    sessionId, clipId, null, initialGeneration, initialGeneration, false,
                     WeakReference(controller), 0L
                 )
                 owners[clipId] = sessionId
@@ -93,7 +94,7 @@ class ClipDraftCoordinator(
      * وتُرفض النتيجة إذا تغيّرت جلسة الخزنة أثناء القراءة.
      */
     sealed class RestoreResult {
-        data class Found(val snapshot: EditSnapshot) : RestoreResult()
+        data class Found(val snapshot: EditSnapshot, val generation: Long) : RestoreResult()
         object Missing : RestoreResult()
         object Failed : RestoreResult()
     }
@@ -110,7 +111,7 @@ class ClipDraftCoordinator(
                 if (vaultManager.currentSession() !== session) RestoreResult.Failed
                 else if (record == null) RestoreResult.Missing
                 else if (record.clipId != clipId) RestoreResult.Failed
-                else RestoreResult.Found(record.toSnapshot())
+                else RestoreResult.Found(record.toSnapshot(), record.generation)
             } catch (_: Exception) {
                 RestoreResult.Failed
             }
