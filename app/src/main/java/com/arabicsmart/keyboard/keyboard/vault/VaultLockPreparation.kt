@@ -17,6 +17,8 @@ interface VaultLockLease {
     fun keyWrapper(): com.arabicsmart.keyboard.crypto.KeyWrapper
     fun commitVerifiedFile(commit: () -> Unit): Boolean
     fun isValid(): Boolean
+    /** true only when this lease still represents the exact authenticated session that completed migration. */
+    fun isBoundTo(session: VaultSession): Boolean
 }
 
 /** حالات تشغيلية داخلية مستقلة عن VaultPhase الظاهرة للمستخدم. */
