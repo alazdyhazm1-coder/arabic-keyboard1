@@ -4,84 +4,117 @@
 - Repository: `ba4679731-dot/arabic-keyboard1`
 - Branch: `phase8_3-b2-4-drafts-session`
 - Baseline: `110e757ff0a8e0fb3ac54696807be2eb17ac5c8b`
-- HEAD at this update: `b9c73f84394afddc89df033fa72e98d99977752e`
-- Relation to baseline: 20 commits ahead, 0 behind.
+- Implementation HEAD before this progress update: `f99a7c94c09f4ca0573a7c4311a40a7a6b062f17`
+- Relation to baseline before this progress update: 52 commits ahead, 0 behind.
 - `main` was not modified; no replacement branch was created.
 
-## Unit status
+## Current phase status
+B2-4 is **not complete**. No B2-5 work has started. This file is an interim state record; no unit is marked accepted until its own relevant tests pass on the implementation being accepted.
 
 ### W1 — editor / coordinator integration
-Status: **implementation and JVM unit-test gate completed**. API 29 and API 30 emulator runs are still in progress and remain part of final integration acceptance.
+Status: **implementation extended; final behavioral acceptance pending**.
 
-Implemented:
-- `ClipDraftCoordinator.kt`: snapshot + generation captured as one immutable save candidate; one write per session; debounced autosave (1 second quiet interval) and an active-write deadline target of 5 seconds; stale generations are not marked saved; weak editor controllers; UI freeze invoked on Main Thread outside the coordinator monitor; lock preparation rejects a live controller that cannot produce a valid snapshot.
-- `ClipEditSession.kt`: stable UUID `sessionId` retained through `onRetainNonConfigurationInstance`; separate `protectedDraftSession` state from `encryptedClip`.
-- `FlingEditText.kt`: selection/cursor callback via `onSelectionChanged(selStart, selEnd)`, retaining the superclass call.
-- `ClipEditActivity.kt`: protected-session registration after load, text/selection/first-tap updates, restoration suppression, rotation rebind, duplicate clip ownership rejection, protected Bundle guard, and `onStop` flush through the coordinator instead of plaintext legacy draft writes. Lock invalidation clears sensitive editor state on Main Thread. Legacy plaintext draft deletion remains on the successful-save path, not the lock path.
-- `ClipEditSessionTest.kt`: stable session identity retention test.
+Implemented in the current branch:
+- Stable `ClipEditSession.sessionId` retained across configuration changes.
+- `ClipDraftCoordinator` registration uses weak editor-controller references and enforces one active owner per `clipId`.
+- Text, selection/cursor, and first-tap changes publish snapshots; programmatic restoration suppresses false updates.
+- Debounced autosave uses the existing `clip-io` executor; snapshot and generation are captured together; writes are serialized per session; one-second quiet delay and five-second target deadline are implemented.
+- Protected editor sessions no longer rely on the legacy plaintext draft writer in `onStop()`.
+- Added encrypted-draft readback into a new editor session after migration/authentication. Protected sessions, including `NEW_CLIP`, bypass direct legacy plaintext draft reads.
+- Persisted generation is used to seed the next generation after process recreation.
+- Explicit discard removes the encrypted draft asynchronously behind prior `clip-io` writes.
+- Switching to another clip recalculates protection and awaits migration readiness.
 
-Files changed by W1:
+Key files:
 - `app/src/main/java/com/arabicsmart/keyboard/keyboard/clip/ClipDraftCoordinator.kt`
+- `app/src/main/java/com/arabicsmart/keyboard/keyboard/clip/ClipDraftRecord.kt`
 - `app/src/main/java/com/arabicsmart/keyboard/keyboard/clip/ClipEditSession.kt`
 - `app/src/main/java/com/arabicsmart/keyboard/keyboard/settings/ClipEditActivity.kt`
 - `app/src/main/java/com/arabicsmart/keyboard/keyboard/settings/FlingEditText.kt`
+- `app/src/test/java/com/arabicsmart/keyboard/ClipDraftRecordTest.kt`
 - `app/src/test/java/com/arabicsmart/keyboard/ClipEditSessionTest.kt`
 
-Commits in W1:
-- `6a949ebd9334105ef697199227907df753d4d3c9`
-- `7b0180cde83142f6f934015bc68d77a6070e5c26`
-- `557ce1766ff8fa405e6b4d70c2a47a2a168c3d12`
-- `c827c52fef0f9dd47da1129db7450787240a5373`
-- `46606cfcfa9477b61fc70594c11795dbd5a59303`
-- `787351c2f11facad3465b27adc7c6b2f25f05a18`
-- `128da27cf6aee80cf83b455cddad7cd22722e69d`
-- `3520a042217c93bac960ab86deb5f5af67fed92c`
-- `90c7f56e11626f32e9789c9e88b9e1e18c721fce`
-- `bc6ccadb11ca16b1614826d0a2e86eb05b7fb693`
-- `b9c73f84394afddc89df033fa72e98d99977752e`
+Validation:
+- Actions [49227090185](https://github.com/ba4679731-dot/arabic-keyboard1/actions/runs/49227090185), at Commit `37baebde9846149b470d7f0cc7c247bb7075e347`: Build/APK and JVM succeeded; **1182 tests, 0 failures**. API 29 and API 30 emulator jobs were still running at last check.
+- A later run [49227492050](https://github.com/ba4679731-dot/arabic-keyboard1/actions/runs/49227492050), at Commit `26d20efd14e05fcffad9ad17f887a4f0bba4150b`, is in progress; it includes persisted-generation seeding.
+- Dedicated coordinator behavioral tests for owner contention, debounce cadence, save-generation races, and Activity/process-death restoration remain required. No manual phone tests have been performed.
 
-### W1 validation evidence
-GitHub Actions run: [49218703528](https://github.com/ba4679731-dot/arabic-keyboard1/actions/runs/49218703528)
-- Build debug APK: **success**.
-- JVM: **1171 tests, 1171 passed, 0 failures, 0 errors, 0 skipped**.
-- API 29: instrumentation test compile succeeded; emulator execution is still in progress at this update.
-- API 30: instrumentation test compile succeeded; emulator execution is still in progress at this update.
-- Debug APK artifact: `arabic-smart-keyboard-debug-apk` (artifact id `16719946793`).
-- JVM report artifact: `jvm-test-reports-268` (artifact id `16720370397`).
-- Manual phone tests: not performed in this session.
+### W2 — legacy migration and cleanup ordering
+Status: **migration implementation present; latest readiness correction awaiting CI**.
 
-## W2 — legacy migration and cleanup ordering
-Status: **not started**.
+Implemented:
+- Legacy `draft_<id>.bin` and `draft_<id>.tmp` sources are enumerated independently; `bin` is preferred as primary, `tmp` becomes a separate recovery copy, and invalid sources are retained as encrypted raw recovery copies.
+- Legacy source deletion follows encrypted readback verification; a failed deletion blocks readiness.
+- Encrypted temporary files are reconciled after authenticated unlock: valid files are preserved as encrypted recovery files; invalid files are encrypted into recovery before source deletion; live temp files are not touched.
+- Maintenance cleanup is gated through `ClipDraftMaintenanceGate`, without a direct `ClipManager` to `VaultManager` dependency.
+- `initialCleanupPending` is consumed only after the gate permits cleanup.
+- Latest change binds migration readiness to the authenticated `VaultSession`, so a locked vault cannot authorize orphan cleanup and a newly unlocked session re-runs temp reconciliation.
 
-Next exact implementation targets:
-1. `ClipDraftCoordinator.onVaultUnlocked()` — replace the placeholder with a resumable legacy migration gate.
-2. `ClipDraftStore.read(...)` — add targeted source-reading support for both `draft_<id>.bin` and `draft_<id>.tmp`, without changing the old writer semantics for unprotected sessions.
-3. `ClipManager.requestMaintenance()` — defer `initialCleanupPending` consumption and `cleanOrphanDrafts()` until the editor-draft migration gate reports success; do not couple ClipManager to VaultManager.
-4. `EncryptedClipDraftStore` — reconcile abandoned temp files after unlock by identity/GCM verification; do not blindly call `deleteUncommittedTemps()`.
+Key files:
+- `app/src/main/java/com/arabicsmart/keyboard/keyboard/clip/ClipDraftCoordinator.kt`
+- `app/src/main/java/com/arabicsmart/keyboard/keyboard/clip/ClipDraftStore.kt`
+- `app/src/main/java/com/arabicsmart/keyboard/keyboard/clip/ClipDraftCleaner.kt`
+- `app/src/main/java/com/arabicsmart/keyboard/keyboard/clip/ClipDraftMaintenanceGate.kt`
+- `app/src/main/java/com/arabicsmart/keyboard/keyboard/clip/ClipManager.kt`
+- `app/src/main/java/com/arabicsmart/keyboard/keyboard/clip/EncryptedClipDraftStore.kt`
+- `app/src/main/java/com/arabicsmart/keyboard/ArabicSmartKeyboardApplication.kt`
 
-## W3 — vault lock / restore integration
-Status: **not started**.
-Remaining: finish failure rollback, stale-write invalidation, resetPin interaction, Bundle and NEW_CLIP lifecycle integration, and clear all session data after successful or emergency closure.
+Validation:
+- Actions [49226567156](https://github.com/ba4679731-dot/arabic-keyboard1/actions/runs/49226567156), at Commit `6d389b9e0f2d1a1bd8488b8a2c6f4012d0856431`: Build succeeded; **1182 JVM tests passed, 0 failures**; Instrumentation API 29 and API 30 both succeeded.
+- This run predates the subsequent W1 encrypted-restore wiring and W2 authenticated-session readiness change. It does not validate those later changes.
+- Latest readiness change is Commit `f99a7c94c09f4ca0573a7c4311a40a7a6b062f17`; Actions [49227738988](https://github.com/ba4679731-dot/arabic-keyboard1/actions/runs/49227738988) is in progress.
+- Tests still needed for migration restart/idempotence, failed source deletion, bin+tmp recovery, corrupt raw recovery, locked maintenance gate, and temp reconciliation after a process restart.
 
-## W4 — integration, instrumentation, and acceptance
-Status: **not started**.
-Required before B2-4 acceptance: full JVM suite, API 29 and API 30 instrumentation on final HEAD, Android Keystore-backed migration/restore/lock paths, performance observations within existing ClipLimits, regression review, and APK/report/package verification.
+### W3 — vault lock / restore integration
+Status: **partially implemented; not accepted**.
 
-## Unresolved issues / constraints
-- API 29 and API 30 emulator execution for W1 is still in progress; do not describe those runs as passed until their job conclusions are success.
-- W1 coordinator registration/autosave has only the current JVM suite and CI build evidence; dedicated behavioral tests for owner contention, one-second debounce, save-generation races, and persisted editor selection remain to be added or demonstrated in W4.
-- W2 migration, cleanup gating, temporary-file reconciliation, and readiness gating are not implemented yet.
-- Natural/emergency lock, resetPin, protected NEW_CLIP restoration after process death, and full Android Keystore instrumentation remain to be completed and tested.
-- No manual phone test result is claimed.
+Existing implementation includes a lock-preparation contract, session epoch validation, encrypted draft flush before natural lock, and emergency invalidation paths. It still requires a targeted review and tests for:
+- multi-editor freeze and rollback;
+- null snapshot rejection;
+- write failure preserving open VMK/session;
+- no duplicate lock notifications;
+- resetPin during autosave;
+- emergency close invalidating in-flight writes and clearing editor state on Main Thread;
+- Bundle and `NEW_CLIP` protection under the real Activity lifecycle.
+
+### W4 — integration, instrumentation, and acceptance
+Status: **not started as a final acceptance unit**.
+
+Required:
+- complete JVM suite on final HEAD;
+- API 29 and API 30 instrumentation on final HEAD;
+- real Android Keystore-backed migration, restore, lock, process recreation, and resetPin scenarios;
+- performance observations within existing `ClipLimits`;
+- final diff review, APK artifact verification, report, changed-files-only ZIP and SHA-256;
+- manual phone testing by the project owner. No phone test is claimed here.
+
+## Current active CI runs
+- [49227090185](https://github.com/ba4679731-dot/arabic-keyboard1/actions/runs/49227090185) — Build/JVM succeeded; API 29 and API 30 still running at last check.
+- [49227492050](https://github.com/ba4679731-dot/arabic-keyboard1/actions/runs/49227492050) — includes persisted generation; in progress.
+- [49227738988](https://github.com/ba4679731-dot/arabic-keyboard1/actions/runs/49227738988) — includes authenticated-session migration readiness; in progress.
+
+## Unresolved issues
+- W1 restore and explicit encrypted discard were added after the earlier fully green 492265 run; require final CI and behavioral coverage.
+- Migration readiness must remain false while configured vault is locked and must be re-established for each newly authenticated session.
+- W1 coordinator behavior is not yet covered by dedicated end-to-end instrumentation tests.
+- W3 lock lifecycle and W4 acceptance remain incomplete.
+- No manual phone tests have been performed.
+
+## Next exact steps
+1. Check Actions run `49227492050` and `49227738988`; inspect only failed job logs if any.
+2. Add focused tests for `ClipDraftCoordinator.restoreEncryptedDraft()`, explicit discard ordering, and protected Activity restoration/rotation.
+3. Complete W1 behavioral acceptance before marking W1 complete.
+4. Validate W2 session-bound readiness and temp reconciliation on the latest HEAD; then add migration/maintenance integration tests.
+5. Continue W3 lock tests, then W4 final acceptance. Stop at B2-4.
 
 ## Approved engineering decisions
 - Continue only on `phase8_3-b2-4-drafts-session`; baseline remains `110e757ff0a8e0fb3ac54696807be2eb17ac5c8b`.
-- Do not modify `main`, create a new branch, or begin B2-5.
-- Protected draft session identity is separate from the encrypted body state of a clip.
-- Protected draft payloads are written only through `EncryptedClipDraftStore`; legacy `ClipDraftStore` remains for unprotected sessions and source migration.
-- `ClipManager` must not depend directly on `VaultManager`; maintenance readiness is provided via a separate injected gate.
-- Continue to use the existing `clip-io` executor; do not add executors or block across vault/clip queues.
-- No cryptographic algorithm, block size, or AAD changes.
-- No weakening or deletion of regression tests to hide failures.
-- Do not delete plaintext migration sources before encrypted copy read-back and verification.
-- Do not announce B2-4 complete or create a final ZIP until all acceptance tests have passed.
+- Do not modify `main`, create another branch, or begin B2-5.
+- Protected draft identity is independent of encrypted clip-body state.
+- Protected draft payloads are written/read through `EncryptedClipDraftStore`; legacy `ClipDraftStore` is retained for unprotected editing and migration input only.
+- `ClipManager` must not depend directly on `VaultManager`; maintenance readiness is injected through a separate gate.
+- Continue using the existing `clip-io` executor; do not add executors or block across vault/clip queues.
+- No encryption algorithm, block size, or AAD changes.
+- Do not weaken or delete regression tests to hide failures.
+- Never delete a plaintext migration source before encrypted copy readback and verification.
+- Do not announce B2-4 complete or create a final ZIP until all acceptance criteria and tests pass.
