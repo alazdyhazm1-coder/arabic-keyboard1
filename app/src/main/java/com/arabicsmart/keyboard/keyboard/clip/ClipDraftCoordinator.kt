@@ -56,6 +56,8 @@ class ClipDraftCoordinator(
     private val writing = HashSet<String>()
     private val flushWaiters = HashMap<String, MutableList<(Boolean) -> Unit>>()
     private val forceAfterWrite = HashSet<String>()
+    // يمنع إضافة/تعديل ملكيات المحررات بين التقاط targets واعتماد جميع المسودات للقفل.
+    private var lockPreparationActive = false
     private val main = Handler(Looper.getMainLooper())
     private val autosave = Handler(Looper.getMainLooper())
 
@@ -73,6 +75,7 @@ class ClipDraftCoordinator(
     ): Boolean {
         if (sessionId.isBlank()) return false
         synchronized(lock) {
+            if (lockPreparationActive) return false
             val owner = owners[clipId]
             if (owner != null && owner != sessionId) return false
             val existing = records[sessionId]
@@ -127,6 +130,7 @@ class ClipDraftCoordinator(
      */
     fun discard(sessionId: String, completed: (Boolean) -> Unit) {
         val clipId = synchronized(lock) {
+            if (lockPreparationActive) return@synchronized null
             val record = records.remove(sessionId)
             if (record == null) return@synchronized null
             record.snapshot = null
@@ -160,7 +164,7 @@ class ClipDraftCoordinator(
         val generation: Long
         synchronized(lock) {
             val current = records[sessionId] ?: return false
-            if (current.frozen || current.clipId != snapshot.clipId ||
+            if (lockPreparationActive || current.frozen || current.clipId != snapshot.clipId ||
                 owners[current.clipId] != sessionId
             ) return false
             current.snapshot = snapshot
@@ -183,6 +187,14 @@ class ClipDraftCoordinator(
             }
             return
         }
+        val deferred = synchronized(lock) {
+            if (!lockPreparationActive) false
+            else {
+                records[sessionId]?.controller = null
+                true
+            }
+        }
+        if (deferred) return
         flush(sessionId) { success ->
             synchronized(lock) {
                 val record = records[sessionId] ?: return@synchronized
@@ -199,6 +211,11 @@ class ClipDraftCoordinator(
 
     /** Flush غير حاجب؛ يُستدعى من onStop أو قبل إنهاء جلسة التحرير. */
     fun flush(sessionId: String, completed: ((Boolean) -> Unit)? = null) {
+        val blocked = synchronized(lock) { lockPreparationActive }
+        if (blocked) {
+            completed?.let { callback -> main.post { callback(false) } }
+            return
+        }
         autosave.removeCallbacksAndMessages(sessionId)
         saveLatest(sessionId, lease = null, force = false, completed = completed)
     }
@@ -341,6 +358,16 @@ class ClipDraftCoordinator(
         }
     }
 
+    private fun rejectLockPreparation(
+        targets: List<Triple<String, WeakReference<EditorController>?, EditSnapshot?>>
+    ) {
+        synchronized(lock) {
+            lockPreparationActive = false
+            records.values.forEach { it.frozen = false }
+        }
+        resumeAfterRejectedLock(targets)
+    }
+
     private fun resumeAfterRejectedLock(
         targets: List<Triple<String, WeakReference<EditorController>?, EditSnapshot?>>
     ) {
@@ -363,15 +390,23 @@ class ClipDraftCoordinator(
     override fun prepareLock(lease: VaultLockLease, completed: (Boolean) -> Unit) {
         // currentSession عامةً محجوبة أثناء PREPARING_LOCK؛ استخدم هوية الجلسة التي أكمل عليها الترحيل
         // وتحقق من مطابقتها للـlease الحالي بدل فتح بوابة الجاهزية لجلسة قديمة.
-        if (!isMigrationReadyForLock(lease)) {
+        if (!lease.isValid() || !isMigrationReadyForLock(lease)) {
             completed(false)
             return
         }
-        // التقاط المراجع تحت القفل الداخلي فقط؛ لا توجد استدعاءات واجهة داخل synchronized.
+        // احجز دورة التحضير ذريًا قبل التقاط المراجع؛ يمنع register/update من إضافة هدف خارج المجموعة.
         val targets = synchronized(lock) {
-            records.values.map { record ->
-                Triple(record.sessionId, record.controller, record.snapshot)
+            if (lockPreparationActive) null
+            else {
+                lockPreparationActive = true
+                records.values.map { record ->
+                    Triple(record.sessionId, record.controller, record.snapshot)
+                }
             }
+        }
+        if (targets == null) {
+            completed(false)
+            return
         }
 
         main.post {
@@ -392,7 +427,7 @@ class ClipDraftCoordinator(
             }
 
             if (!freezeOk) {
-                resumeAfterRejectedLock(targets)
+                rejectLockPreparation(targets)
                 completed(false)
                 return@post
             }
@@ -419,14 +454,24 @@ class ClipDraftCoordinator(
             }
 
             if (toSave == null) {
-                resumeAfterRejectedLock(targets)
+                rejectLockPreparation(targets)
                 completed(false)
                 return@post
             }
 
             targets.forEach { autosave.removeCallbacksAndMessages(it.first) }
-            manager.executeDraftIo {
-                var ok = lease.isValid()
+            try {
+                manager.executeDraftIo {
+                val capturedTargetsStillCurrent = synchronized(lock) {
+                    lockPreparationActive && records.size == toSave.size &&
+                        toSave.all { candidate ->
+                            val record = records[candidate.sessionId]
+                            record != null && record.clipId == candidate.clipId &&
+                                record.frozen && record.generation == candidate.generation &&
+                                record.snapshot == candidate.snapshot
+                        }
+                }
+                var ok = lease.isValid() && capturedTargetsStillCurrent
                 for (candidate in toSave) {
                     if (!ok) break
                     try {
@@ -449,17 +494,26 @@ class ClipDraftCoordinator(
                         ok = false
                     }
                 }
-                if (ok) ok = lease.isValid() && !store.hasPendingTemps()
+                if (ok) {
+                    val noOutstandingSaves = synchronized(lock) {
+                        writing.isEmpty() && flushWaiters.isEmpty()
+                    }
+                    val noLegacySources = manager.draftStore().listLegacySources().isEmpty()
+                    ok = lease.isValid() && noOutstandingSaves && noLegacySources && !store.hasPendingTemps()
+                }
 
                 if (!ok) {
-                    synchronized(lock) { records.values.forEach { it.frozen = false } }
                     main.post {
-                        resumeAfterRejectedLock(targets)
+                        rejectLockPreparation(targets)
                         completed(false)
                     }
                 } else {
                     completed(true)
                 }
+                }
+            } catch (_: Exception) {
+                rejectLockPreparation(targets)
+                completed(false)
             }
         }
     }
@@ -696,8 +750,11 @@ class ClipDraftCoordinator(
         val controllers = synchronized(lock) {
             val refs = records.values.mapNotNull { it.controller }
             records.values.forEach { it.snapshot = null; it.controller = null }
+            val sessions = records.keys.toList()
+            sessions.forEach { autosave.removeCallbacksAndMessages(it) }
             records.clear()
             owners.clear()
+            lockPreparationActive = false
             flushWaiters.clear()
             forceAfterWrite.clear()
             refs
