@@ -655,10 +655,9 @@ class ClipEditActivity : Activity(), EditRequestTarget, ClipDraftCoordinator.Edi
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
 
-        // لا نضع أي مسودة محمية في Bundle، بما فيها NEW_CLIP والمقاطع غير ACTIVE.
-        if (protectedDraftSession || encryptedClip) {
-            return
-        }
+        // ACTIVE يحافظ على شرط الحماية القديم، والمسودات المحمية تشمل أيضًا NEW_CLIP.
+        if (encryptedClip) return
+        if (protectedDraftSession) return
 
         val map = snapshot()?.let { EditStateCodec.encode(it) } ?: return
 
@@ -736,6 +735,12 @@ class ClipEditActivity : Activity(), EditRequestTarget, ClipDraftCoordinator.Edi
         }
     }
 
+    private fun deleteLegacyDraftAfterSuccessfulSave() {
+        val id = clipId
+        val legacyStore = drafts
+        manager.run({ legacyStore.delete(id) }, { })
+    }
+
     private fun onSaveResult(result: UpdateResult?) {
         val switchTarget = session.saveTarget
 
@@ -747,6 +752,7 @@ class ClipEditActivity : Activity(), EditRequestTarget, ClipDraftCoordinator.Edi
 
         when (result) {
             is UpdateResult.Updated -> {
+                deleteLegacyDraftAfterSuccessfulSave()
                 if (ClipSwitchLogic.afterIndependentSave(result, session.switchRejectedDuringSave) == AfterSave.STAY) {
                     if (ClipEditLogic.isNewClip(clipId)) {
                         // صار المقطع موجودًا فعلًا: تتابع الشاشة على معرّفه الحقيقي لا على مفتاح الجديد،
@@ -761,6 +767,7 @@ class ClipEditActivity : Activity(), EditRequestTarget, ClipDraftCoordinator.Edi
             }
 
             is UpdateResult.MergedInto -> {
+                deleteLegacyDraftAfterSuccessfulSave()
                 toast(ClipEditMessages.MERGED)
                 finish()
             }
