@@ -43,7 +43,7 @@ data class ClipDraftRecord(
         const val CURRENT_FORMAT = 1
         private const val MAGIC = 0x41534452 // ASDR
         private const val HEADER_BYTES = 4 + 2 + 8 + 8 + 4 + 4 + 1 + 4 + 4
-        private const val MAX_FIELD_BYTES = 128L * 1024L * 1024L
+        private const val MAX_FIELD_BYTES = ClipLimits.MAX_TOTAL_BYTES
 
         fun fromSnapshot(snapshot: EditSnapshot, generation: Long): ClipDraftRecord =
             ClipDraftRecord(
@@ -145,6 +145,8 @@ data class ClipDraftRecord(
         private fun requireUtf8Length(value: String) {
             val size = utf8Length(value)
             require(size <= MAX_FIELD_BYTES) { "draft field too large" }
+            val stats = ClipLimits.statsOf(value)
+            require(ClipLimits.checkPerClip(stats) == null) { "draft field exceeds ClipLimits" }
         }
 
         private fun utf8Length(value: String): Long {
