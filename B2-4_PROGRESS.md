@@ -6,7 +6,8 @@
 - Baseline: `110e757ff0a8e0fb3ac54696807be2eb17ac5c8b`
 - W1/W2 tested implementation HEAD: `f6a636b500a40dbfafe502f42f94e56318db2723`.
 - W3 tested implementation HEAD: `f1f68cefbe431d155d4ba18420e91501b5f8f9d8`.
-- At W3 tested HEAD: **97 commits ahead, 0 behind** versus baseline.
+- W3 documentation closure HEAD: `d26c05de5b0bab58cc9bdc531b1ba1cee134adde` (`docs(B2-4 W3): record successful lock-session integration acceptance`).
+- At W3 tested HEAD: **97 commits ahead, 0 behind** versus baseline; current documentation closure HEAD: **98 commits ahead, 0 behind**.
 - Verified `main` HEAD remains exactly `110e757ff0a8e0fb3ac54696807be2eb17ac5c8b`.
 - W3 is recorded as technically accepted on its tested source HEAD; the final documentation-only closure commit and its verification follow this entry.
 - No replacement branch exists; no B2-5 work has started.
@@ -138,6 +139,12 @@ JVM tests in `VaultManagerTest.kt` include:
 - The Instrumentation recreation tests model process state loss by reconstructing managers/coordinators and restoring from encrypted disk. They do **not** kill/force-stop the Android OS process.
 - Manual phone validation has not been performed.
 - These limits remain assigned to W4 owner-device acceptance; they are not represented as passed W3 tests.
+
+### Documentation-only closure commit and CI runner note
+- Documentation closure commit: `d26c05de5b0bab58cc9bdc531b1ba1cee134adde`, parent is the tested W3 source HEAD `f1f68cefbe431d155d4ba18420e91501b5f8f9d8`.
+- Its only changed path is `B2-4_PROGRESS.md`; it does not change production or test source.
+- Follow-up Actions run [49251257910](https://github.com/ba4679731-dot/arabic-keyboard1/actions/runs/49251257910) targeted the documentation-only HEAD but failed before any job obtained a runner: all three jobs ended within two seconds, had `runner_id=0`, and contained no executed steps. The run reached attempt 3 with the same no-runner outcome.
+- Therefore the W3 acceptance counts above are attributed to the full successful source/test run [49249431058](https://github.com/ba4679731-dot/arabic-keyboard1/actions/runs/49249431058) on `f1f68cefbe431d155d4ba18420e91501b5f8f9d8`, not to the documentation-only commit. The doc commit contains no code or test changes.
 
 ### W3 source diff review
 Compared with the W3 reference baseline `f6a636b500a40dbfafe502f42f94e56318db2723`, the tested W3 source HEAD is **23 commits ahead, 0 behind**. The diff contains only:
