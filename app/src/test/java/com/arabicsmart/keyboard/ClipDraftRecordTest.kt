@@ -17,6 +17,8 @@ import java.io.IOException
 import java.io.InputStream
 import java.io.File
 import java.security.SecureRandom
+import java.security.MessageDigest
+import java.nio.ByteBuffer
 
 class ClipDraftRecordTest {
     @Rule @JvmField val temp = TemporaryFolder()
@@ -83,6 +85,13 @@ class EncryptedClipDraftStoreTest {
 
     private fun key() = ByteArray(AesGcm.KEY_BYTES).also(SecureRandom()::nextBytes)
 
+    private fun recoveryIdForTemp(file: File): Long {
+        val identity = "${file.name}:${file.length()}".toByteArray(Charsets.UTF_8)
+        val digest = MessageDigest.getInstance("SHA-256").digest(identity)
+        val unsigned = ByteBuffer.wrap(digest, 0, java.lang.Long.BYTES).long and Long.MAX_VALUE
+        return Long.MIN_VALUE + 1L + unsigned.coerceAtMost(Long.MAX_VALUE - 1L)
+    }
+
     @Test fun encryptedRoundTripAndWrongKeyRejected() {
         val store = EncryptedClipDraftStore(temp.root)
         val first = AesGcmKeyWrapper(key())
@@ -144,7 +153,7 @@ class EncryptedClipDraftStoreTest {
         assertFalse(recoveredBytes.toString(Charsets.ISO_8859_1).contains("recover this temporary draft"))
     }
 
-    @Test fun invalidAbandonedTempIsQuarantinedOnlyAfterAuthenticatedReadFails() {
+    @Test fun invalidAbandonedTempIsPreservedAsEncryptedRawRecoveryAfterGcmFailure() {
         val store = EncryptedClipDraftStore(temp.root)
         val wrapper = AesGcmKeyWrapper(key())
         val candidate = ClipDraftRecord.fromSnapshot(
@@ -159,14 +168,20 @@ class EncryptedClipDraftStoreTest {
         val corrupted = pending.readBytes()
         corrupted[corrupted.lastIndex] = (corrupted.last().toInt() xor 0x01).toByte()
         pending.writeBytes(corrupted)
+        val recoveryId = recoveryIdForTemp(pending)
 
         val report = store.reconcileAbandonedTemps(wrapper) { commit -> commit(); true }
         assertEquals(0, report.recovered)
         assertEquals(1, report.quarantined)
         assertEquals(0, report.stillActive)
         assertFalse(store.hasPendingTemps())
-        assertEquals(1, store.listRejectedTempFiles().size)
+        assertTrue(store.listRejectedTempFiles().isEmpty())
         assertFalse(store.hasDraft(86L))
+
+        val restoredRaw = ByteArrayOutputStream().also { output ->
+            store.openRawRecovery(recoveryId, 86L, wrapper).use { it.copyTo(output) }
+        }.toByteArray()
+        assertTrue(corrupted.contentEquals(restoredRaw))
     }
 
     @Test fun secondaryValidLegacyDraftCanBeStoredAsIndependentEncryptedRecovery() {
