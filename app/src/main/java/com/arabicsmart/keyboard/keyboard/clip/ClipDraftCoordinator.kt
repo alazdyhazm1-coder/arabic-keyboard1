@@ -364,11 +364,21 @@ class ClipDraftCoordinator(
     private fun rejectLockPreparation(
         targets: List<Triple<String, WeakReference<EditorController>?, EditSnapshot?>>
     ) {
-        synchronized(lock) {
+        // إعادة فتح المحررات وحدها لا تكفي: قد تكون جدولة autosave قد أزيلت قبل فشل
+        // التحقق/الكتابة، لذلك أعد جدولة كل جيل ما زال غير محفوظ بعد فك التجميد.
+        val retry = synchronized(lock) {
             lockPreparationActive = false
-            records.values.forEach { it.frozen = false }
+            records.values.mapNotNull { record ->
+                record.frozen = false
+                if (record.snapshot != null && record.generation > record.savedGeneration) {
+                    record.sessionId to record.generation
+                } else {
+                    null
+                }
+            }
         }
         resumeAfterRejectedLock(targets)
+        retry.forEach { (sessionId, generation) -> schedule(sessionId, generation) }
     }
 
     private fun resumeAfterRejectedLock(
@@ -498,7 +508,8 @@ class ClipDraftCoordinator(
                         }
                         if (ok) {
                             val noOutstandingSaves = synchronized(lock) {
-                                writing.isEmpty() && flushWaiters.isEmpty()
+                                writing.isEmpty() && flushWaiters.isEmpty() &&
+                                    forceAfterWrite.isEmpty()
                             }
                             val noLegacySources = manager.draftStore().listLegacySources().isEmpty()
                             ok = lease.isValid() && noOutstandingSaves &&
