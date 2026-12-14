@@ -205,7 +205,7 @@ class VaultManager internal constructor(
             }
         }
         try {
-            prep.prepareLock(lease, finishPreparation)
+            checkNotNull(prep) { "lock preparation unavailable" }.prepareLock(lease, finishPreparation)
         } catch (_: Exception) {
             if (completionClaimed.compareAndSet(false, true)) {
                 synchronized(sessionLock) {
