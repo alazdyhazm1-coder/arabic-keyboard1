@@ -192,6 +192,7 @@ class ClipEditActivity : Activity(), EditRequestTarget, ClipDraftCoordinator.Edi
                 when (result) {
                     is ClipDraftCoordinator.RestoreResult.Found -> {
                         session.olderDraft = result.snapshot
+                        session.draftGeneration = result.generation
                         restore(result.snapshot)
                         finishEditorLoad()
                     }
@@ -578,7 +579,7 @@ class ClipEditActivity : Activity(), EditRequestTarget, ClipDraftCoordinator.Edi
         protectedDraftSession = true
         session.protectedDraftSession = true
         val coordinator = app.draftCoordinator
-        if (!coordinator.register(session.sessionId, clipId, this)) {
+        if (!coordinator.register(session.sessionId, clipId, this, session.draftGeneration)) {
             loaded = false
             setEditable(false)
             toast("هذا المقطع مفتوح بالفعل في محرر آخر.")
