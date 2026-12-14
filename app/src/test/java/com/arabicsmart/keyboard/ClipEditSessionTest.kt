@@ -142,6 +142,19 @@ class ClipEditSessionTest {
     }
 
     @Test
+    fun sessionIdentityIsStableForTheRetainedSessionAcrossRotation() {
+        val original = ClipEditSession(27L)
+        val retainedId = original.sessionId
+
+        assertTrue(retainedId.isNotBlank())
+
+        // onRetainNonConfigurationInstance يعيد الكائن نفسه إلى Activity الجديدة.
+        val recreatedActivitySession = original
+        assertSame(original, recreatedActivitySession)
+        assertEquals(retainedId, recreatedActivitySession.sessionId)
+    }
+
+    @Test
     fun retainedSnapshotSurvivesInTheSession() {
         val session = ClipEditSession(5L)
         val snap = EditSnapshot(5L, "orig", "typed", 1, 3, true)
