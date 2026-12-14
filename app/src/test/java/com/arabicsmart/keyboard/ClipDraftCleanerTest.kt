@@ -33,7 +33,7 @@ class ClipDraftCleanerTest {
             ClipDraftCleaner.DraftFile("draft_22.tmp", now - 120_000L)
         )
 
-        val planned = ClipDraftCleaner.plan(files, setOf(21L), now, graceMs = 60_000L)
+        val planned = ClipDraftCleaner.plan(files, setOf(21L, 22L), now, graceMs = 60_000L)
 
         assertTrue(planned.isEmpty())
     }
