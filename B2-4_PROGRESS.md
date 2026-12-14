@@ -4,46 +4,48 @@
 - Repository: `ba4679731-dot/arabic-keyboard1`
 - Active branch: `phase8_3-b2-4-drafts-session`
 - Baseline: `110e757ff0a8e0fb3ac54696807be2eb17ac5c8b`
-- Implementation HEAD verified for this status snapshot: `9462198ce76740748b5a8caa50150a600913cc96`
-- Comparison from baseline to that HEAD: **54 commits ahead, 0 behind**.
+- Tested implementation HEAD for W1 closure: `0b730e5dd64d2a71ce81d9dc32e2046e15b550f1`
+- Comparison from baseline to that tested HEAD: **58 commits ahead, 0 behind**.
 - `main` is not modified; no replacement branch exists.
-- This progress-file update is a bookkeeping checkpoint based on that verified HEAD. W1 and W2 remain open until their focused behavioral tests and final CI pass.
+- This entry records the verified W1 acceptance run. W2 remains open; B2-4 is not complete.
 
 ## Current phase status
-B2-4 is **not complete**. W1 and W2 implementation wiring is present, but their behavioral acceptance is incomplete. W3 has not been started as a new work unit. No B2-5 work has started.
+B2-4 is **not complete**. W1 is closed as technically accepted on the tested HEAD below. W2 implementation is wired but its focused behavioral acceptance is still pending. W3 has not been started as a new work unit. No B2-5 work has started.
 
-## Latest verified CI at the implementation HEAD
-Workflow run [49228132412](https://github.com/ba4679731-dot/arabic-keyboard1/actions/runs/49228132412), commit `9462198ce76740748b5a8caa50150a600913cc96`:
-- Build debug APK: **success**; APK existence and upload steps succeeded.
+## Latest verified CI at the W1 acceptance HEAD
+Workflow run [49233046146](https://github.com/ba4679731-dot/arabic-keyboard1/actions/runs/49233046146), commit `0b730e5dd64d2a71ce81d9dc32e2046e15b550f1`:
+- Build debug APK: **success**; APK verification and upload steps succeeded.
 - JVM: **1182 tests, 1182 passed, 0 failures**.
-- Instrumentation API 29: job **success**, **64/64 passed**.
-- Instrumentation API 30: job **success**, **64/64 passed**.
-- All three Actions jobs completed successfully. This validates the current source at that HEAD, but it does not replace the missing focused behavioral coverage listed below.
+- Instrumentation API 29: **71 tests, 71 passed, 0 failures**.
+- Instrumentation API 30: **71 tests, 71 passed, 0 failures**.
+- All three Actions jobs completed successfully.
 
-## W1 — editor / coordinator integration
-Status: **implementation wired; focused behavioral acceptance still pending**.
+Earlier W1 verification runs:
+- [49230793996](https://github.com/ba4679731-dot/arabic-keyboard1/actions/runs/49230793996## W1 — editor / coordinator integration
+Status: **closed for technical acceptance** on tested HEAD `0b730e5dd64d2a71ce81d9dc32e2046e15b550f1`.
 
-Implemented in the current implementation HEAD:
+Implemented and verified:
 - Stable `ClipEditSession.sessionId` retained across configuration changes.
-- `ClipDraftCoordinator` registration uses weak editor-controller references and enforces a single active owner per `clipId`.
-- Text, selection/cursor, and first-tap changes publish snapshots; programmatic restoration suppresses false updates.
-- Autosave uses the existing `clip-io` executor, captures snapshot and generation together, serializes writes, and implements a one-second quiet delay with a five-second target deadline.
+- `ClipDraftCoordinator` uses weak editor-controller references and enforces one active owner per `clipId`.
+- Text, cursor/selection and first-tap changes publish snapshots; programmatic restoration suppresses false updates.
+- Autosave uses the existing `clip-io` executor, captures snapshot and generation together, serializes writes, waits one second after quiet, and exercises the five-second maximum-interval target during continuous input.
 - Protected editor sessions bypass the legacy plaintext draft writer.
-- Protected-session encrypted restoration is wired after migration/authentication; protected sessions including `NEW_CLIP` bypass direct legacy plaintext draft reads.
-- Persisted generation seeds a recreated editor session.
+- Protected-session encrypted restoration is wired after migration/authentication; protected sessions including `NEW_CLIP` bypass legacy plaintext reads.
+- Persisted generation seeds a newly created editor session.
 - Explicit discard is queued after prior writes; switching clips recalculates protection and waits for migration readiness.
+- Protected editor state is not serialized into `Bundle`; intents carry the clip ID, not draft text.
 
-Focused tests still required before W1 can be accepted:
-1. Competing editor registration for the same clip: reject/retire the second owner without letting it replace the active owner.
-2. Autosave occurs after the one-second quiet period; continuous edits exercise the five-second target without asserting a hard guarantee beyond storage throughput.
-3. Save operations do not overlap on the shared clip I/O queue.
-4. A stale/older generation cannot replace a newer committed draft.
-5. Encrypted restoration into a newly created editor session, including generation continuity.
-6. Exact selection/cursor preservation through save and restore.
-7. `NEW_CLIP` follows the same protected encrypted persistence path.
-8. Process-recreation/process-death restoration uses the encrypted store and does not rely on plaintext Bundle/Intent saved state.
+Focused instrumentation coverage added/verified in `VaultManagerInstrumentedTest`:
+1. `coordinatorRejectsASecondEditorOwnerForTheSameClip` — second editor cannot take ownership.
+2. `coordinatorAutosavesOnlyAfterTheQuietPeriod` — save does not happen at 450ms and does commit after the quiet period; saved generation and selection are checked.
+3. `coordinatorAutosavesDuringContinuousInputAtTheFiveSecondTarget` — saves while updates continue, then final flush preserves the latest text and cursor.
+4. `overlappingFlushRequestsAreSerializedAndOlderGenerationCannotWin` — queued flushes complete, newest generation/text/selection win.
+5. `coordinatorRestoresEncryptedDraftOnlyWithTheAuthenticatedSession` — restore verifies text, selection, generation and focus/IME exclusion.
+6. `newClipUsesTheSameEncryptedDraftCoordinatorPath` — `NEW_CLIP` persists and restores through encrypted storage.
+7. `recreatedVaultManagerAndCoordinatorRestoreWithoutRetainedEditorState` — reconstructs the vault manager and coordinator over the persisted encrypted store, reopens the vault, and verifies generation/text/selection without retained editor memory.
+8. `protectedEditorTextIsNotSerializedIntoTheActivityBundle` — invokes the protected Activity save-state branch and inspects serialized Bundle bytes for a secret editor string.
 
-Existing focused coverage at this HEAD includes the coordinator's authenticated-session restore test in `VaultManagerInstrumentedTest`, record serialization/snapshot conversion, and editor-session model tests. The coordinator instrumentation assertion verifies persisted text, generation, selection and first-tap state, and confirms focus/IME flags are not restored; it is not yet a full Activity/process-death lifecycle test.
+The manager/coordinator recreation test deliberately removes retained editor/session objects and reopens the authenticated vault, representing the process-restart storage path. It does **not** force-stop/kill the Android application process within the instrumentation runner. The Bundle-leak assertion is a separate actual-Activity lifecycle test. A literal force-stop/manual process-death exercise remains part of owner-side W4 device validation; this limitation is not represented as a test pass.
 
 Key files:
 - `app/src/main/java/com/arabicsmart/keyboard/keyboard/clip/ClipDraftCoordinator.kt`
@@ -113,11 +115,11 @@ Required on final HEAD:
 - manual phone testing by the project owner. No manual phone test is claimed here.
 
 ## Next exact steps
-1. Add focused W1 tests for owner contention, quiet-period autosave, serialized writes/generation race, selection and protected `NEW_CLIP` restoration. Add a lifecycle-level process-recreation assertion that proves the encrypted store is the source of truth, not Bundle/Intent text.
-2. Add W2 coordinator tests for interruption/restart/idempotence, BIN+TMP and TMP-only migration, corrupt raw recovery, source-delete failure/readiness, locked cleanup gating, and post-restart encrypted-temp reconciliation.
-3. Run the complete JVM suite and API 29/API 30 instrumentation after the focused tests are in place; inspect failures, fix production behavior rather than relaxing assertions.
-4. Review the complete diff, update this file with actual test names/counts and the resulting HEAD, and create a dedicated W1/W2 acceptance commit only if all focused and full CI checks pass.
-5. Only after W1/W2 closure, proceed to W3. Stop at B2-4; do not modify `main` or begin B2-5.
+1. W1 is closed on tested HEAD `0b730e5dd64d2a71ce81d9dc32e2046e15b550f1`; its tests and actual CI counts are recorded above. Do not reopen it unless a later W2 integration change regresses it.
+2. Add focused W2 coordinator tests for migration interruption/resume and idempotence, BIN+TMP and TMP-only inputs, corrupt raw recovery, source-delete failure/readiness, locked cleanup gating, and post-restart encrypted-temp reconciliation.
+3. Run the complete JVM suite and API 29/API 30 instrumentation on the W2 test HEAD; inspect failures and fix production behavior rather than relaxing assertions.
+4. Review the W2 diffs, update this file with actual test names/counts and the tested HEAD, then create a dedicated W2 closure commit. W1 closure is already recorded separately.
+5. Only after W2 closure, proceed to W3. Stop at B2-4; do not modify `main` or begin B2-5.
 
 ## Approved engineering decisions
 - Continue only on `phase8_3-b2-4-drafts-session`; baseline remains `110e757ff0a8e0fb3ac54696807be2eb17ac5c8b`.
