@@ -41,6 +41,7 @@ class ClipManager private constructor(context: Context) {
     private val maintenanceRequested = AtomicBoolean(false)
     private val initialStartRequested = AtomicBoolean(false)
     private val initialCleanupPending = AtomicBoolean(false)
+    @Volatile private var draftMaintenanceGate: ClipDraftMaintenanceGate? = null
 
     fun addChangeListener(listener: () -> Unit) {
         changeListeners.add(listener)
@@ -124,6 +125,17 @@ class ClipManager private constructor(context: Context) {
         return created
     }
 
+    /** يحقن بوابة جاهزية مسودات التحرير دون ربط ClipManager بمدير الخزنة. */
+    fun registerDraftMaintenanceGate(gate: ClipDraftMaintenanceGate) {
+        draftMaintenanceGate = gate
+        requestMaintenance()
+    }
+
+    /** يطلب إعادة تقييم التنظيف بعد اكتمال/تعثر ترحيل المسودات. */
+    internal fun onDraftMigrationStateChanged() {
+        requestMaintenance()
+    }
+
     /** يبدأ المصالحة الآمنة، ثم الترحيل فقط إن كانت الخزنة مفتوحة بجلسة صالحة. */
     fun start() {
         if (initialStartRequested.compareAndSet(false, true)) {
@@ -159,13 +171,16 @@ class ClipManager private constructor(context: Context) {
                         continue
                     }
 
-                    if (initialCleanupPending.compareAndSet(true, false)) {
+                    // لا نستهلك الطلب ولا ننظف ملفات legacy قبل اكتمال ترحيل مسودات المحرر.
+                    val cleanupAllowed = draftMaintenanceGate?.canCleanOrphanDrafts() == true
+                    if (cleanupAllowed && initialCleanupPending.compareAndSet(true, false)) {
                         try {
                             cleanOrphanDrafts(current.rowIds())
+                            backfillPreviewTails()
                         } catch (e: Exception) {
-                            // تعاد محاولة تنظيف المسودات في تشغيل لاحق.
+                            // إبقاء الطلب معلقًا لتتم إعادة المحاولة بعد معالجة الخطأ.
+                            initialCleanupPending.set(true)
                         }
-                        backfillPreviewTails()
                     }
 
                     if (current.migrationSessionOpen()) {
