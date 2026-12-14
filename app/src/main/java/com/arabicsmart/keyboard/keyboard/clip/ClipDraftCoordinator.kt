@@ -6,6 +6,7 @@ import android.os.SystemClock
 import com.arabicsmart.keyboard.vault.VaultLockLease
 import com.arabicsmart.keyboard.vault.VaultLockPreparation
 import com.arabicsmart.keyboard.vault.VaultManager
+import com.arabicsmart.keyboard.vault.VaultSession
 import java.lang.ref.WeakReference
 import java.io.File
 import java.io.IOException
@@ -60,6 +61,7 @@ class ClipDraftCoordinator(
 
     private enum class MigrationState { UNCHECKED, WAITING_FOR_UNLOCK, RUNNING, READY, FAILED, NOT_REQUIRED }
     @Volatile private var migrationState = MigrationState.UNCHECKED
+    @Volatile private var readySession: VaultSession? = null
     private val migrationWaiters = ArrayList<(Boolean) -> Unit>()
 
     /** لا يسمح بجلسة تحرير ثانية تملك clipId نفسه. */
@@ -449,9 +451,11 @@ class ClipDraftCoordinator(
         val configured = try { vaultManager.exists() } catch (_: Exception) { true }
         if (!configured) {
             migrationState = MigrationState.NOT_REQUIRED
+            readySession = null
             return true
         }
-        return migrationState == MigrationState.READY
+        val activeSession = vaultManager.currentSession() ?: return false
+        return migrationState == MigrationState.READY && readySession === activeSession
     }
 
     fun isMigrationReady(): Boolean = canCleanOrphanDrafts()
@@ -464,10 +468,16 @@ class ClipDraftCoordinator(
             return
         }
 
+        val activeSession = vaultManager.currentSession() ?: run {
+            main.post { completed(false) }
+            return
+        }
         var alreadyReady = false
         var shouldStart = false
         synchronized(lock) {
-            if (migrationState == MigrationState.READY || migrationState == MigrationState.NOT_REQUIRED) {
+            if ((migrationState == MigrationState.READY && readySession === activeSession) ||
+                migrationState == MigrationState.NOT_REQUIRED
+            ) {
                 alreadyReady = true
             } else {
                 // إعادة الفحص تحت القفل تمنع ضياع callback إذا اكتمل الترحيل بين الفحص والتسجيل.
@@ -505,7 +515,8 @@ class ClipDraftCoordinator(
         }
 
         synchronized(lock) {
-            if (migrationState == MigrationState.READY || migrationState == MigrationState.RUNNING) return
+            if (migrationState == MigrationState.RUNNING) return
+            if (migrationState == MigrationState.READY && readySession === session) return
             migrationState = MigrationState.RUNNING
         }
 
@@ -540,8 +551,14 @@ class ClipDraftCoordinator(
                 success = false
             }
 
-            completeMigration(if (success) MigrationState.READY else MigrationState.FAILED, success)
-            if (success) manager.onDraftMigrationStateChanged()
+            val sameAuthenticatedSession = vaultManager.currentSession() === session
+            if (success && sameAuthenticatedSession) readySession = session else readySession = null
+            val completedSuccessfully = success && sameAuthenticatedSession
+            completeMigration(
+                if (completedSuccessfully) MigrationState.READY else MigrationState.FAILED,
+                completedSuccessfully
+            )
+            if (completedSuccessfully) manager.onDraftMigrationStateChanged()
         }
     }
 
@@ -648,6 +665,7 @@ class ClipDraftCoordinator(
     private fun completeMigration(state: MigrationState, success: Boolean) {
         val callbacks = synchronized(lock) {
             migrationState = state
+            if (state != MigrationState.READY) readySession = null
             migrationWaiters.toList().also { migrationWaiters.clear() }
         }
         main.post { callbacks.forEach { callback -> try { callback(success) } catch (_: Exception) { } } }
