@@ -11,12 +11,14 @@ import com.arabicsmart.keyboard.clip.ClipDraftRecord
 import com.arabicsmart.keyboard.clip.EncryptedClipDraftStore
 import com.arabicsmart.keyboard.clip.EditSnapshot
 import com.arabicsmart.keyboard.clip.ClipManager
+import com.arabicsmart.keyboard.clip.ClipEditLogic
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.io.File
 import java.security.KeyStore
 import java.security.SecureRandom
 import java.util.concurrent.Executor
+import java.util.concurrent.atomic.AtomicBoolean
 import org.junit.After
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -210,6 +212,183 @@ class VaultManagerInstrumentedTest {
         assertEquals(snapshot.selStart, found.snapshot.selStart)
         assertEquals(snapshot.selEnd, found.snapshot.selEnd)
         assertTrue(found.snapshot.firstTapDone)
+        assertFalse(found.snapshot.hadFocus)
+        assertFalse(found.snapshot.imeShown)
+    }
+
+
+    private fun noOpEditorController(
+        snapshot: EditSnapshot? = null
+    ): ClipDraftCoordinator.EditorController = object : ClipDraftCoordinator.EditorController {
+        override fun freezeForVaultLock(): EditSnapshot? = snapshot
+        override fun resumeAfterVaultLockRejected() = Unit
+        override fun clearSensitiveEditorState() = Unit
+    }
+
+    @Test
+    fun coordinatorRejectsASecondEditorOwnerForTheSameClip() {
+        val dir = tempDir()
+        val vault = manager(dir, SoftDeviceProvider())
+        val coordinator = ClipDraftCoordinator(
+            ClipManager.get(context),
+            EncryptedClipDraftStore(File(dir, "clips")),
+            vault
+        )
+        val firstController = noOpEditorController()
+        val secondController = noOpEditorController()
+
+        assertTrue(coordinator.register("editor-one", 701L, firstController))
+        assertFalse(coordinator.register("editor-two", 701L, secondController))
+        assertFalse(coordinator.update("editor-two", EditSnapshot(701L, "o", "not-owner", 0, 0, false)))
+
+        // إعادة ربط المرجع الضعيف للجلسة نفسها مسموحة عند إعادة إنشاء الواجهة.
+        assertTrue(coordinator.register("editor-one", 701L, secondController))
+    }
+
+    @Test
+    fun coordinatorAutosavesOnlyAfterTheQuietPeriod() {
+        val dir = tempDir()
+        val vault = manager(dir, SoftDeviceProvider())
+        assertTrue(setup(vault).ok)
+        val store = EncryptedClipDraftStore(File(dir, "clips"))
+        val coordinator = ClipDraftCoordinator(ClipManager.get(context), store, vault)
+        assertTrue(coordinator.register("quiet-session", 702L, noOpEditorController()))
+
+        assertTrue(
+            coordinator.update(
+                "quiet-session",
+                EditSnapshot(702L, "original", "quiet-period", 2, 7, true)
+            )
+        )
+
+        Thread.sleep(450L)
+        assertFalse("autosave ran before the one-second quiet period", store.hasDraft(702L))
+
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(8)
+        while (!store.hasDraft(702L) && System.nanoTime() < deadline) {
+            Thread.sleep(40L)
+        }
+        assertTrue("autosave did not commit after the quiet period", store.hasDraft(702L))
+        val saved = store.read(702L, vault.currentSession()!!.keyWrapper())!!
+        assertEquals(1L, saved.generation)
+        assertEquals("quiet-period", saved.current)
+        assertEquals(2, saved.selStart)
+        assertEquals(7, saved.selEnd)
+    }
+
+    @Test
+    fun overlappingFlushRequestsAreSerializedAndOlderGenerationCannotWin() {
+        val dir = tempDir()
+        val vault = manager(dir, SoftDeviceProvider())
+        assertTrue(setup(vault).ok)
+        val clipManager = ClipManager.get(context)
+        val store = EncryptedClipDraftStore(File(dir, "clips"))
+        val coordinator = ClipDraftCoordinator(clipManager, store, vault)
+        assertTrue(coordinator.register("race-session", 703L, noOpEditorController()))
+
+        // احجز منفذ clip-io مؤقتًا حتى تصطف عمليتا flush قبل بدء الكتابة الأولى.
+        val ioEntered = CountDownLatch(1)
+        val releaseIo = CountDownLatch(1)
+        clipManager.executeDraftIo {
+            ioEntered.countDown()
+            releaseIo.await(10, TimeUnit.SECONDS)
+        }
+        assertTrue("clip-io blocker did not start", ioEntered.await(5, TimeUnit.SECONDS))
+
+        assertTrue(coordinator.update("race-session", EditSnapshot(703L, "o", "older", 1, 2, false)))
+        val callbacks = CountDownLatch(2)
+        val callbackFailed = AtomicBoolean(false)
+        coordinator.flush("race-session") { ok ->
+            if (!ok) callbackFailed.set(true)
+            callbacks.countDown()
+        }
+
+        assertTrue(coordinator.update("race-session", EditSnapshot(703L, "o", "newer-final", 4, 9, true)))
+        coordinator.flush("race-session") { ok ->
+            if (!ok) callbackFailed.set(true)
+            callbacks.countDown()
+        }
+
+        releaseIo.countDown()
+        assertTrue("serialized flush callbacks timed out", callbacks.await(20, TimeUnit.SECONDS))
+        assertFalse("a flush callback reported failure", callbackFailed.get())
+
+        val saved = store.read(703L, vault.currentSession()!!.keyWrapper())!!
+        assertEquals(2L, saved.generation)
+        assertEquals("newer-final", saved.current)
+        assertEquals(4, saved.selStart)
+        assertEquals(9, saved.selEnd)
+    }
+
+    @Test
+    fun newClipUsesTheSameEncryptedDraftCoordinatorPath() {
+        val dir = tempDir()
+        val vault = manager(dir, SoftDeviceProvider())
+        assertTrue(setup(vault).ok)
+        val store = EncryptedClipDraftStore(File(dir, "clips"))
+        val coordinator = ClipDraftCoordinator(ClipManager.get(context), store, vault)
+        val newClipId = ClipEditLogic.NEW_CLIP_KEY
+        assertTrue(coordinator.register("new-clip-session", newClipId, noOpEditorController()))
+
+        assertTrue(
+            coordinator.update(
+                "new-clip-session",
+                EditSnapshot(newClipId, "", "protected new clip", 3, 7, true)
+            )
+        )
+        val saved = CountDownLatch(1)
+        val success = AtomicBoolean(false)
+        coordinator.flush("new-clip-session") {
+            success.set(it)
+            saved.countDown()
+        }
+
+        assertTrue("NEW_CLIP encrypted flush timed out", saved.await(15, TimeUnit.SECONDS))
+        assertTrue(success.get())
+        val restored = store.read(newClipId, vault.currentSession()!!.keyWrapper())!!
+        assertEquals("protected new clip", restored.current)
+        assertEquals(3, restored.selStart)
+        assertEquals(7, restored.selEnd)
+    }
+
+    @Test
+    fun recreatedVaultManagerAndCoordinatorRestoreWithoutRetainedEditorState() {
+        val dir = tempDir()
+        val device = SoftDeviceProvider()
+        val firstManager = manager(dir, device)
+        assertTrue(setup(firstManager).ok)
+        val firstSession = firstManager.currentSession()!!
+        val store = EncryptedClipDraftStore(File(dir, "clips"))
+        val snapshot = EditSnapshot(704L, "stored original", "after recreation", 5, 9, true)
+        val record = ClipDraftRecord.fromSnapshot(snapshot, 12L)
+        store.write(record, firstSession.keyWrapper()) { commit ->
+            firstManager.commitDraftIfCurrent(firstSession, commit)
+        }
+
+        // إعادة بناء مدير الخزنة والمنسق تمثل فقدان كائنات الواجهة والجلسة القديمة.
+        firstManager.lock()
+        val recreatedManager = manager(dir, device)
+        assertEquals(VaultPhase.LOCKED, call { recreatedManager.refresh(it) }.state.phase)
+        assertTrue(call { recreatedManager.unlock("123456".toCharArray(), it) }.ok)
+        val recreatedCoordinator = ClipDraftCoordinator(
+            ClipManager.get(context),
+            EncryptedClipDraftStore(File(dir, "clips")),
+            recreatedManager
+        )
+        val latch = CountDownLatch(1)
+        var result: ClipDraftCoordinator.RestoreResult? = null
+        recreatedCoordinator.restoreEncryptedDraft(704L) {
+            result = it
+            latch.countDown()
+        }
+
+        assertTrue("recreated coordinator restore timed out", latch.await(10, TimeUnit.SECONDS))
+        val found = result as? ClipDraftCoordinator.RestoreResult.Found
+        assertNotNull(found)
+        assertEquals(12L, found!!.generation)
+        assertEquals("after recreation", found.snapshot.current)
+        assertEquals(5, found.snapshot.selStart)
+        assertEquals(9, found.snapshot.selEnd)
         assertFalse(found.snapshot.hadFocus)
         assertFalse(found.snapshot.imeShown)
     }
