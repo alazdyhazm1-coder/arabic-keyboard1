@@ -740,9 +740,7 @@ class ClipEditActivity : Activity(), EditRequestTarget, ClipDraftCoordinator.Edi
     }
 
     private fun deleteLegacyDraftAfterSuccessfulSave() {
-        val id = clipId
-        val legacyStore = drafts
-        manager.run({ legacyStore.delete(id) }, { })
+        manager.run({ drafts.delete(clipId) }, { })
     }
 
     private fun onSaveResult(result: UpdateResult?) {
