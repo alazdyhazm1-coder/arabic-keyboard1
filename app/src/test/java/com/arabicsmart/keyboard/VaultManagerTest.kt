@@ -13,6 +13,8 @@ import com.arabicsmart.keyboard.vault.VaultLockPreparation
 import com.arabicsmart.keyboard.vault.VaultOutcome
 import com.arabicsmart.keyboard.vault.VaultPhase
 import com.arabicsmart.keyboard.vault.VaultSession
+import com.arabicsmart.keyboard.vault.VaultRecord
+import com.arabicsmart.keyboard.vault.VaultStore
 import java.io.File
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executor
@@ -105,11 +107,12 @@ class VaultManagerTest {
             executor: Executor = Executor { it.run() },
             registerPreparation: Boolean = true,
             preparationSucceeds: Boolean = true,
-            deviceProvider: DeviceKeyProvider = device
+            deviceProvider: DeviceKeyProvider = device,
+            vaultStore: VaultStore = FileVaultStore(vaultFile)
         ): VaultManager {
             val manager = VaultManager(
                 dir,
-                FileVaultStore(vaultFile),
+                vaultStore,
                 FileAttemptStorage(attemptsFile),
                 pepper,
                 attemptsKey,
@@ -558,6 +561,86 @@ class VaultManagerTest {
         assertFalse("mismatched VMK must close the previous active session safely", activeSession.isOpen)
         assertNull("temporary mismatched session must never replace the active session", manager.currentSession())
         assertEquals(1, lockNotifications)
+    }
+
+    @Test
+    fun resetPinRejectsDifferentVaultIdAndNeverInstallsTheTemporarySession() {
+        val env = Env()
+        val rewritingStore = object : VaultStore {
+            private val delegate = FileVaultStore(env.vaultFile)
+            var rewriteVaultIdOnRead = false
+            var replacementVaultId: ByteArray? = null
+
+            private fun rewriteEnvelope(envelope: ByteArray, id: ByteArray): ByteArray =
+                envelope.copyOf().also { id.copyInto(it, destinationOffset = 11) }
+
+            override fun read(): ByteArray? {
+                val raw = delegate.read() ?: return null
+                if (!rewriteVaultIdOnRead) return raw
+                val replacement = replacementVaultId ?: return raw
+                val record = VaultRecord.decode(raw)
+                return VaultRecord(
+                    rewriteEnvelope(record.pinEnvelope, replacement),
+                    rewriteEnvelope(record.deviceEnvelope, replacement)
+                ).encode()
+            }
+
+            override fun write(data: ByteArray) = delegate.write(data)
+        }
+
+        var originalVaultId: ByteArray? = null
+        val rebindingDevice = object : DeviceKeyProvider {
+            override fun exists(): Boolean = env.device.exists()
+            override fun create() = env.device.create()
+            override fun delete() = env.device.delete()
+
+            override fun cipher(): EnvelopeCipher {
+                val delegate = env.device.cipher()
+                return object : EnvelopeCipher {
+                    override fun seal(aad: ByteArray, plain: ByteArray): ByteArray =
+                        delegate.seal(aad, plain)
+
+                    override fun open(aad: ByteArray, sealed: ByteArray): ByteArray {
+                        val originalId = originalVaultId
+                        if (!rewritingStore.rewriteVaultIdOnRead || originalId == null) {
+                            return delegate.open(aad, sealed)
+                        }
+                        val originalAad = aad.copyOf()
+                        originalId.copyInto(originalAad, destinationOffset = 11)
+                        return try {
+                            delegate.open(originalAad, sealed)
+                        } finally {
+                            originalAad.fill(0)
+                        }
+                    }
+                }
+            }
+        }
+
+        val manager = env.manager(
+            deviceProvider = rebindingDevice,
+            vaultStore = rewritingStore
+        )
+        assertTrue(env.setup(manager).ok)
+        val activeSession = manager.currentSession()!!
+        originalVaultId = activeSession.vaultId.copyOf()
+        val replacementId = activeSession.vaultId.copyOf().also {
+            it[0] = (it[0].toInt() xor 0x01).toByte()
+        }
+        rewritingStore.replacementVaultId = replacementId
+        var lockNotifications = 0
+        manager.addLockListener { lockNotifications++ }
+
+        rewritingStore.rewriteVaultIdOnRead = true
+        val outcome = call { manager.resetPin(pin("975311"), it) }
+
+        assertEquals(VaultError.CRYPTO_FAILURE, outcome.error)
+        assertFalse("different vaultId must close the previous active session safely", activeSession.isOpen)
+        assertNull("temporary session with another vaultId must never replace the active session", manager.currentSession())
+        assertEquals(1, lockNotifications)
+
+        originalVaultId?.fill(0)
+        replacementId.fill(0)
     }
 
     @Test
