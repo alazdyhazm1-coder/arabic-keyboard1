@@ -476,7 +476,7 @@ class ClipEditActivity : Activity(), EditRequestTarget, ClipDraftCoordinator.Edi
         original = snapshot.original
         firstTapDone = snapshot.firstTapDone
         suppressDraftUpdates = true
-        val startEnd = try {
+        val (start, end) = try {
             editText.setText(snapshot.current)
             ClipEditLogic.clampSelection(
                 snapshot.selStart,
@@ -484,13 +484,6 @@ class ClipEditActivity : Activity(), EditRequestTarget, ClipDraftCoordinator.Edi
                 editText.text.length
             )
         } finally { suppressDraftUpdates = false }
-        val (start, end) = startEnd
-
-        /* val (start, end) = ClipEditLogic.clampSelection(
-            snapshot.selStart,
-            snapshot.selEnd,
-            editText.text.length
-        ) */
 
         suppressDraftUpdates = true
         try { editText.setSelection(start, end) } finally { suppressDraftUpdates = false }
