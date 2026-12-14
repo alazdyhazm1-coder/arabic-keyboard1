@@ -52,13 +52,13 @@ android {
     }
 
     buildTypes {
-        // Debug builds and all JVM/Instrumentation tests remain independent of
-        // persistent signing secrets. Only the dedicated release job supplies them.
-        getByName("release") {
+        // The permanent signing identity is applied to the distributable debug APK
+        // only when the dedicated CI signing job supplies all three signing inputs.
+        // Ordinary debug builds and instrumentation tests retain the default debug key.
+        getByName("debug") {
             if (hasAllSigningInputs) {
                 signingConfig = signingConfigs.getByName("persistent")
             }
-            isMinifyEnabled = false
         }
     }
 
