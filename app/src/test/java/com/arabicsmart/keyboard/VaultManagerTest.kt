@@ -18,6 +18,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executor
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -103,7 +104,8 @@ class VaultManagerTest {
         fun manager(
             executor: Executor = Executor { it.run() },
             registerPreparation: Boolean = true,
-            preparationSucceeds: Boolean = true
+            preparationSucceeds: Boolean = true,
+            deviceProvider: DeviceKeyProvider = device
         ): VaultManager {
             val manager = VaultManager(
                 dir,
@@ -111,7 +113,7 @@ class VaultManagerTest {
                 FileAttemptStorage(attemptsFile),
                 pepper,
                 attemptsKey,
-                device,
+                deviceProvider,
                 { secure },
                 executor,
                 { it.run() },
@@ -142,6 +144,17 @@ class VaultManagerTest {
 
         op { result = it }
 
+        return result!!
+    }
+
+    private fun callAsync(op: ((VaultOutcome) -> Unit) -> Unit): VaultOutcome {
+        val latch = CountDownLatch(1)
+        var result: VaultOutcome? = null
+        op {
+            result = it
+            latch.countDown()
+        }
+        assertTrue("vault operation callback timed out", latch.await(30, TimeUnit.SECONDS))
         return result!!
     }
 
@@ -489,6 +502,206 @@ class VaultManagerTest {
 
         assertNull(m.currentSession())
         assertTrue(reached)
+    }
+
+
+    @Test
+    fun resetPinOnAnOpenVaultPreservesTheExactSessionObject() {
+        val env = Env()
+        val manager = env.manager()
+        assertTrue(env.setup(manager).ok)
+        val session = manager.currentSession()!!
+        val before = vmk(session)
+
+        val outcome = call { manager.resetPin(pin("246810"), it) }
+
+        assertTrue("resetPin failed: ${outcome.error}", outcome.ok)
+        assertSame("same VMK and vault must preserve the active session instance", session, manager.currentSession())
+        assertTrue(session.isOpen)
+        assertArrayEquals(before, vmk(session))
+    }
+
+    @Test
+    fun emergencyCloseInvalidatesSessionAndRejectsEveryLaterDraftCommit() {
+        val env = Env()
+        val manager = env.manager()
+        assertTrue(env.setup(manager).ok)
+        val session = manager.currentSession()!!
+        var notifications = 0
+        manager.addLockListener { notifications++ }
+        val committed = AtomicBoolean(false)
+
+        manager.emergencyClose()
+
+        assertFalse(session.isOpen)
+        assertNull(manager.currentSession())
+        assertFalse(manager.commitDraftIfCurrent(session) { committed.set(true) })
+        assertFalse(committed.get())
+        assertEquals(1, notifications)
+
+        manager.emergencyClose()
+        assertEquals("repeated emergency close must not duplicate close notification", 1, notifications)
+        assertFalse(manager.commitDraftIfCurrent(session) { committed.set(true) })
+    }
+
+    @Test
+    fun emergencyCloseInvalidatesAnOutstandingNaturalLockLeaseAndIgnoresLateCompletion() {
+        val env = Env()
+        val manager = env.manager(registerPreparation = false)
+        var lease: VaultLockLease? = null
+        var finish: ((Boolean) -> Unit)? = null
+        manager.registerLockPreparation(object : VaultLockPreparation {
+            override fun prepareLock(leaseValue: VaultLockLease, completed: (Boolean) -> Unit) {
+                lease = leaseValue
+                finish = completed
+            }
+        })
+        assertTrue(env.setup(manager).ok)
+        val session = manager.currentSession()!!
+        var notifications = 0
+        var callbackCount = 0
+        var outcome: VaultOutcome? = null
+        manager.addLockListener { notifications++ }
+
+        manager.lock {
+            callbackCount++
+            outcome = it
+        }
+
+        assertNull("public session must be hidden while lock preparation is pending", manager.currentSession())
+        assertTrue(lease!!.isValid())
+        manager.emergencyClose()
+
+        assertFalse(session.isOpen)
+        assertFalse(lease!!.isValid())
+        assertEquals(1, notifications)
+
+        // إكمال متأخر من المنسق لا يمكنه إغلاق جلسة أخرى أو تكرار الإشعار.
+        finish!!(true)
+        finish!!(false)
+        assertEquals(1, callbackCount)
+        assertEquals(VaultError.LOCK_PREPARATION_FAILED, outcome?.error)
+        assertEquals(1, notifications)
+        assertNull(manager.currentSession())
+    }
+
+    @Test
+    fun lockPreparationCompletionCallbackIsConsumedExactlyOnce() {
+        val env = Env()
+        val manager = env.manager(registerPreparation = false)
+        var finish: ((Boolean) -> Unit)? = null
+        manager.registerLockPreparation(object : VaultLockPreparation {
+            override fun prepareLock(lease: VaultLockLease, completed: (Boolean) -> Unit) {
+                finish = completed
+            }
+        })
+        assertTrue(env.setup(manager).ok)
+        val session = manager.currentSession()!!
+        var notifications = 0
+        var callbackCount = 0
+        var outcome: VaultOutcome? = null
+        manager.addLockListener { notifications++ }
+
+        manager.lock {
+            callbackCount++
+            outcome = it
+        }
+        finish!!(true)
+        finish!!(false)
+
+        assertFalse(session.isOpen)
+        assertNull(manager.currentSession())
+        assertEquals(1, notifications)
+        assertEquals(1, callbackCount)
+        assertNull(outcome?.error)
+    }
+
+    @Test
+    fun throwingLockPreparationFailsClosedWithoutClosingTheSession() {
+        val env = Env()
+        val manager = env.manager(registerPreparation = false)
+        manager.registerLockPreparation(object : VaultLockPreparation {
+            override fun prepareLock(lease: VaultLockLease, completed: (Boolean) -> Unit) {
+                throw IllegalStateException("injected preparation failure")
+            }
+        })
+        assertTrue(env.setup(manager).ok)
+        val session = manager.currentSession()!!
+        val before = vmk(session)
+
+        val outcome = call { manager.lock(it) }
+
+        assertEquals(VaultError.LOCK_PREPARATION_FAILED, outcome.error)
+        assertSame(session, manager.currentSession())
+        assertTrue(session.isOpen)
+        assertArrayEquals(before, vmk(session))
+    }
+
+    @Test
+    fun resetPinKeepsAutosaveCommitsAvailableAndRejectsNaturalLockUntilDone() {
+        val env = Env()
+        val resetEntered = CountDownLatch(1)
+        val releaseReset = CountDownLatch(1)
+        val blockReset = AtomicBoolean(false)
+        val blockingDevice = object : DeviceKeyProvider {
+            override fun exists(): Boolean = env.device.exists()
+            override fun create() = env.device.create()
+            override fun delete() = env.device.delete()
+            override fun cipher(): EnvelopeCipher {
+                val delegate = env.device.cipher()
+                return object : EnvelopeCipher {
+                    override fun seal(aad: ByteArray, plain: ByteArray): ByteArray =
+                        delegate.seal(aad, plain)
+
+                    override fun open(aad: ByteArray, sealed: ByteArray): ByteArray {
+                        if (blockReset.get()) {
+                            resetEntered.countDown()
+                            assertTrue("reset release timed out", releaseReset.await(20, TimeUnit.SECONDS))
+                        }
+                        return delegate.open(aad, sealed)
+                    }
+                }
+            }
+        }
+        val executor = Executors.newSingleThreadExecutor()
+        try {
+            val manager = env.manager(executor = executor, deviceProvider = blockingDevice)
+            assertTrue(callAsync { manager.beginSetup(it) }.ok)
+            assertTrue(callAsync { manager.completeSetup(pin(), it) }.ok)
+            val session = manager.currentSession()!!
+            val commitCount = AtomicBoolean(false)
+            blockReset.set(true)
+
+            val resetDone = CountDownLatch(1)
+            var resetOutcome: VaultOutcome? = null
+            manager.resetPin(pin("864209")) {
+                resetOutcome = it
+                resetDone.countDown()
+            }
+
+            assertTrue("resetPin did not reach the device unwrap operation", resetEntered.await(10, TimeUnit.SECONDS))
+            assertSame("current session must remain available while the VMK is being rewrapped", session, manager.currentSession())
+
+            assertTrue(
+                "draft commit should still be accepted with the unchanged VMK",
+                manager.commitDraftIfCurrent(session) { commitCount.set(true) }
+            )
+            assertTrue(commitCount.get())
+
+            val lockOutcome = call { manager.lock(it) }
+            assertEquals("natural lock must wait until resetPin finishes", VaultError.LOCK_PREPARATION_FAILED, lockOutcome.error)
+            assertSame(session, manager.currentSession())
+            assertTrue(session.isOpen)
+
+            releaseReset.countDown()
+            assertTrue("resetPin completion timed out", resetDone.await(15, TimeUnit.SECONDS))
+            assertTrue("resetPin failed: ${resetOutcome?.error}", resetOutcome!!.ok)
+            assertSame("same VMK reset must retain the current session instance", session, manager.currentSession())
+            assertTrue(session.isOpen)
+        } finally {
+            releaseReset.countDown()
+            executor.shutdownNow()
+        }
     }
 
     // ---------------- تغيير الرقم وإعادة التعيين ----------------
