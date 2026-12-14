@@ -353,9 +353,17 @@ class ClipDraftCoordinator(
         }
     }
 
+    private fun isMigrationReadyForLock(lease: VaultLockLease): Boolean {
+        val authenticatedSession = synchronized(lock) {
+            if (migrationState == MigrationState.READY) readySession else null
+        } ?: return false
+        return lease.isBoundTo(authenticatedSession)
+    }
+
     override fun prepareLock(lease: VaultLockLease, completed: (Boolean) -> Unit) {
-        // لا يمكن قفل الخزنة بينما مصادر المسودات القديمة غير مرحّلة أو الترحيل قيد التنفيذ.
-        if (!isMigrationReady()) {
+        // currentSession عامةً محجوبة أثناء PREPARING_LOCK؛ استخدم هوية الجلسة التي أكمل عليها الترحيل
+        // وتحقق من مطابقتها للـlease الحالي بدل فتح بوابة الجاهزية لجلسة قديمة.
+        if (!isMigrationReadyForLock(lease)) {
             completed(false)
             return
         }
