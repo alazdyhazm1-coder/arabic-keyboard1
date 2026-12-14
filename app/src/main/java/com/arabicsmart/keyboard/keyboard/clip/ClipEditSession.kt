@@ -1,5 +1,7 @@
 package com.arabicsmart.keyboard.clip
 
+import java.util.UUID
+
 /** منفّذ الحفظ: مستقل عن عمر شاشة التعديل (لا يلتقط Activity). */
 fun interface SaveRunner {
     fun run(clipId: Long, text: String, done: (UpdateResult?) -> Unit)
@@ -11,6 +13,12 @@ fun interface SaveRunner {
  * متعارضين. تُستدعى دوالها من الخيط الرئيسي فقط (نتيجة ClipManager تصل عليه).
  */
 class ClipEditSession(val clipId: Long) {
+
+    /** ثابت طوال جلسة التحرير، ويظل نفسه عبر onRetainNonConfigurationInstance. */
+    val sessionId: String = UUID.randomUUID().toString()
+
+    /** حماية مسودة المحرر مستقلة عن كون جسم المقطع ACTIVE مشفرًا. */
+    var protectedDraftSession: Boolean = false
 
     /** آخر حالة محتفظ بها عند إعادة الإنشاء (للنص الجاري تعديله). */
     var snapshot: EditSnapshot? = null
@@ -74,6 +82,7 @@ class ClipEditSession(val clipId: Long) {
         pending = null
         hasPending = false
         encryptedClip = false
+        protectedDraftSession = false
     }
 
     /** يبدأ الحفظ؛ false إن كان حفظ جاريًا (لا تكرار ولا تحديثات متعارضة). */
