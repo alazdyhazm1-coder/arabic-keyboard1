@@ -36,6 +36,18 @@ data class ClipDraftRecord(
 
     fun openInputStream(): InputStream = RecordInputStream(this)
 
+    /** يحول السجل الدائم إلى لقطة جلسة؛ خصائص التركيز وIME لا تُستعاد بعد موت العملية. */
+    fun toSnapshot(): EditSnapshot = EditSnapshot(
+        clipId = clipId,
+        original = original,
+        current = current,
+        selStart = selStart,
+        selEnd = selEnd,
+        firstTapDone = firstTapDone,
+        hadFocus = false,
+        imeShown = false
+    )
+
     fun serializedLength(): Long =
         HEADER_BYTES.toLong() + utf8Length(original) + utf8Length(current)
 
