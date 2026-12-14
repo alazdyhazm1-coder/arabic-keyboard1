@@ -182,6 +182,36 @@ class ClipEditActivity : Activity(), EditRequestTarget, ClipDraftCoordinator.Edi
     private fun continueEditorLoad(retained: EditSnapshot?, savedInstanceState: Bundle?) {
         if (isFinishing || isDestroyed) return
 
+        if (protectedDraftSession && retained == null) {
+            val coordinator = draftCoordinator ?: run {
+                closeWithMessage("تعذر استعادة المسودة المشفرة.")
+                return
+            }
+            coordinator.restoreEncryptedDraft(clipId) { result ->
+                if (isFinishing || isDestroyed || vaultLockInvalidated) return@restoreEncryptedDraft
+                when (result) {
+                    is ClipDraftCoordinator.RestoreResult.Found -> {
+                        session.olderDraft = result.snapshot
+                        restore(result.snapshot)
+                        finishEditorLoad()
+                    }
+                    ClipDraftCoordinator.RestoreResult.Missing -> {
+                        continueEditorLoadFromStorage(null, savedInstanceState)
+                    }
+                    ClipDraftCoordinator.RestoreResult.Failed -> {
+                        closeWithMessage("تعذر التحقق من المسودة المشفرة؛ لم يُفتح المحرر.")
+                    }
+                }
+            }
+            return
+        }
+
+        continueEditorLoadFromStorage(retained, savedInstanceState)
+    }
+
+    private fun continueEditorLoadFromStorage(retained: EditSnapshot?, savedInstanceState: Bundle?) {
+        if (isFinishing || isDestroyed) return
+
         @Suppress("DEPRECATION")
         val fromBundle = if (!protectedDraftSession && retained == null && savedInstanceState != null) {
             EditStateCodec.decode({ key -> savedInstanceState.get(key) }, clipId)
@@ -200,6 +230,10 @@ class ClipEditActivity : Activity(), EditRequestTarget, ClipDraftCoordinator.Edi
             loadFromStorage()
         }
 
+        finishEditorLoad()
+    }
+
+    private fun finishEditorLoad() {
         restorePendingDialog()
         // آخر خطوة: قد تصل هنا نتيجة حفظ انتهى أثناء غياب الشاشة (تدوير أثناء الحفظ).
         session.attach { result -> onSaveResult(result) }
@@ -390,14 +424,19 @@ class ClipEditActivity : Activity(), EditRequestTarget, ClipDraftCoordinator.Edi
                     store.delete(id)
                     LoadResult(null, ClipEditLogic.StartChoice.STORED, null, meta.storageState)
                 } else {
-                    val read = store.read(id)
+                    // الجلسات المحمية تستعيد المسودة المشفرة قبل الوصول إلى هنا؛ لا تقرأ ملفات legacy النصية.
+                    val read = if (protectedDraftSession) {
+                        ClipDraftStore.ReadResult.Missing
+                    } else {
+                        store.read(id)
+                    }
 
                     val draft = when (read) {
                         is ClipDraftStore.ReadResult.Valid -> read.draft
                         else -> null
                     }
 
-                    if (read is ClipDraftStore.ReadResult.Invalid) {
+                    if (!protectedDraftSession && read is ClipDraftStore.ReadResult.Invalid) {
                         store.delete(id)
                     }
 
@@ -441,14 +480,18 @@ class ClipEditActivity : Activity(), EditRequestTarget, ClipDraftCoordinator.Edi
      */
     private fun loadNewClip(id: Long, store: ClipDraftStore, token: Int) {
         manager.run<LoadResult>({ _ ->
-            val read = store.read(id)
+            val read = if (protectedDraftSession) {
+                ClipDraftStore.ReadResult.Missing
+            } else {
+                store.read(id)
+            }
 
             val draft = when (read) {
                 is ClipDraftStore.ReadResult.Valid -> read.draft
                 else -> null
             }
 
-            if (read is ClipDraftStore.ReadResult.Invalid) {
+            if (!protectedDraftSession && read is ClipDraftStore.ReadResult.Invalid) {
                 store.delete(id)
             }
 
