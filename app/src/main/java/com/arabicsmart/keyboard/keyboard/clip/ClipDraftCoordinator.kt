@@ -88,6 +88,36 @@ class ClipDraftCoordinator(
         return true
     }
 
+    /**
+     * استعادة المسودة المشفرة بعد المصادقة. لا يُقرأ أي ملف نصي legacy هنا؛
+     * وتُرفض النتيجة إذا تغيّرت جلسة الخزنة أثناء القراءة.
+     */
+    sealed class RestoreResult {
+        data class Found(val snapshot: EditSnapshot) : RestoreResult()
+        object Missing : RestoreResult()
+        object Failed : RestoreResult()
+    }
+
+    fun restoreEncryptedDraft(clipId: Long, completed: (RestoreResult) -> Unit) {
+        val session = vaultManager.currentSession()
+        if (session == null) {
+            main.post { completed(RestoreResult.Failed) }
+            return
+        }
+        manager.executeDraftIo {
+            val result = try {
+                val record = store.read(clipId, session.keyWrapper())
+                if (vaultManager.currentSession() !== session) RestoreResult.Failed
+                else if (record == null) RestoreResult.Missing
+                else if (record.clipId != clipId) RestoreResult.Failed
+                else RestoreResult.Found(record.toSnapshot())
+            } catch (_: Exception) {
+                RestoreResult.Failed
+            }
+            main.post { completed(result) }
+        }
+    }
+
     /** لا يقبل لقطة لمعرف مختلف عن ملكية الجلسة الحالية. */
     fun update(sessionId: String, snapshot: EditSnapshot): Boolean {
         val generation: Long
