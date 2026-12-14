@@ -364,17 +364,13 @@ class VaultManager internal constructor(
                         opened.close()
                         throw VaultException(VaultError.SESSION_CLOSED, "vault changed during device reset")
                     }
-                    val sameActiveMaterial = if (resetSession != null && resetSession.isOpen) {
-                        try {
-                            resetSession.sameMaterialAs(opened)
-                        } catch (error: Exception) {
-                            // قد يُبطل emergencyClose الجلسة القديمة بين فحص isOpen والمقارنة.
-                            // لا نترك الجلسة المؤقتة الحاملة لـVMK في الذاكرة عند فشل المقارنة.
-                            opened.close()
-                            throw error
-                        }
-                    } else {
-                        true
+                    val sameActiveMaterial = try {
+                        resetSession?.takeIf { it.isOpen }?.sameMaterialAs(opened) ?: true
+                    } catch (error: Exception) {
+                        // قد يُبطل emergencyClose الجلسة القديمة أثناء المقارنة.
+                        // لا نترك الجلسة المؤقتة الحاملة لـVMK في الذاكرة عند فشل المقارنة.
+                        opened.close()
+                        throw error
                     }
                     if (!sameActiveMaterial) {
                         opened.close()
