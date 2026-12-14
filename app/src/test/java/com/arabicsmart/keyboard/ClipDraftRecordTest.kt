@@ -37,6 +37,15 @@ class ClipDraftRecordTest {
         assertEquals(3, restored.selStart)
         assertEquals(current.length, restored.selEnd)
         assertTrue(restored.firstTapDone)
+
+        val snapshotAgain = restored.toSnapshot()
+        assertEquals(original, snapshotAgain.original)
+        assertEquals(current, snapshotAgain.current)
+        assertEquals(3, snapshotAgain.selStart)
+        assertEquals(current.length, snapshotAgain.selEnd)
+        assertTrue(snapshotAgain.firstTapDone)
+        assertFalse(snapshotAgain.hadFocus)
+        assertFalse(snapshotAgain.imeShown)
     }
 
     @Test fun rejectsTrailingBytesAndWrongIdentity() {
