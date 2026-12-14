@@ -279,6 +279,59 @@ class VaultManagerInstrumentedTest {
         assertEquals(7, saved.selEnd)
     }
 
+
+    @Test
+    fun coordinatorAutosavesDuringContinuousInputAtTheFiveSecondTarget() {
+        val dir = tempDir()
+        val vault = manager(dir, SoftDeviceProvider())
+        assertTrue(setup(vault).ok)
+        val store = EncryptedClipDraftStore(File(dir, "clips"))
+        val coordinator = ClipDraftCoordinator(ClipManager.get(context), store, vault)
+        assertTrue(coordinator.register("continuous-session", 705L, noOpEditorController()))
+
+        val startedAt = android.os.SystemClock.elapsedRealtime()
+        val deadline = startedAt + 8_500L
+        var updateIndex = 0
+        var firstCommitAt = -1L
+
+        // لا توجد فترة سكون هنا: يستمر تحديث المسودة كل 300ms طوال الاختبار.
+        while (android.os.SystemClock.elapsedRealtime() < deadline) {
+            val text = "continuous-$updateIndex"
+            assertTrue(
+                coordinator.update(
+                    "continuous-session",
+                    EditSnapshot(705L, "original", text, 0, text.length, true)
+                )
+            )
+            if (firstCommitAt < 0L && store.hasDraft(705L)) {
+                firstCommitAt = android.os.SystemClock.elapsedRealtime() - startedAt
+            }
+            updateIndex++
+            Thread.sleep(300L)
+        }
+
+        assertTrue(
+            "continuous edits never produced an autosave before typing stopped",
+            firstCommitAt >= 0L
+        )
+        assertTrue(
+            "the continuous-edit autosave missed the five-second target by too much: ${firstCommitAt}ms",
+            firstCommitAt <= 7_000L
+        )
+
+        val flushed = CountDownLatch(1)
+        val flushSucceeded = AtomicBoolean(false)
+        coordinator.flush("continuous-session") {
+            flushSucceeded.set(it)
+            flushed.countDown()
+        }
+        assertTrue("final continuous-edit flush timed out", flushed.await(15, TimeUnit.SECONDS))
+        assertTrue(flushSucceeded.get())
+        val saved = store.read(705L, vault.currentSession()!!.keyWrapper())!!
+        assertEquals("continuous-${updateIndex - 1}", saved.current)
+        assertEquals(saved.current.length, saved.selEnd)
+    }
+
     @Test
     fun overlappingFlushRequestsAreSerializedAndOlderGenerationCannotWin() {
         val dir = tempDir()
