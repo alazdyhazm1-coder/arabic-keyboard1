@@ -52,10 +52,13 @@ android {
     }
 
     buildTypes {
-        getByName("debug") {
+        // Debug builds and all JVM/Instrumentation tests remain independent of
+        // persistent signing secrets. Only the dedicated release job supplies them.
+        getByName("release") {
             if (hasAllSigningInputs) {
                 signingConfig = signingConfigs.getByName("persistent")
             }
+            isMinifyEnabled = false
         }
     }
 
