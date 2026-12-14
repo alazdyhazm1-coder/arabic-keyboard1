@@ -89,7 +89,9 @@ class ClipDraftStore(private val dir: File) {
         if (!isManagedLegacyFile(file, expectedClipId)) return ReadResult.Invalid
 
         return try {
-            FileInputStream(file).use { input -> parse(expectedClipId, file.length(), input) }
+            FileInputStream(file).use { input ->
+                parse(expectedClipId, file.length(), input) ?: ReadResult.Invalid
+            }
         } catch (_: Exception) {
             ReadResult.Invalid
         }
