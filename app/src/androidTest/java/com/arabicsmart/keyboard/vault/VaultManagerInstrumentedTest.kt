@@ -728,6 +728,43 @@ class VaultManagerInstrumentedTest {
         }
     }
 
+
+    @Test
+    fun migrationDoesNotBecomeReadyWhenFilesystemRefusesLegacySourceDeletion() {
+        val vaultDir = tempDir()
+        val vault = manager(vaultDir, SoftDeviceProvider())
+        assertTrue(setup(vault).ok)
+        val clipId = uniqueMigrationClipId()
+        val snapshot = EditSnapshot(clipId, "original", "verified before delete", 2, 9, true)
+        val legacyDir = appLegacyDraftDir()
+        val source = createLegacySource(clipId, "bin", snapshot)
+        val encryptedStore = EncryptedClipDraftStore(encryptedDraftRoot())
+        val coordinator = ClipDraftCoordinator(ClipManager.get(context), encryptedStore, vault)
+
+        try {
+            // اجعل مجلد المصدر للقراءة والتنفيذ فقط؛ يستطيع الترحيل قراءة BIN وكتابة النسخة
+            // المشفرة في مجلدها المنفصل، لكن unlink للمصدر يجب أن يفشل فعليًا.
+            assertTrue("could not change legacy directory permissions", legacyDir.setWritable(false, false))
+            assertFalse("legacy directory unexpectedly remained writable", legacyDir.canWrite())
+
+            assertFalse(
+                "migration must remain not-ready after the filesystem rejects source deletion",
+                awaitMigrationReady(coordinator)
+            )
+            assertTrue("failed source deletion should leave the legacy BIN for retry", source.exists())
+            assertFalse(coordinator.isMigrationReady())
+            assertFalse(coordinator.canCleanOrphanDrafts())
+
+            val verified = encryptedStore.read(clipId, vault.currentSession()!!.keyWrapper())
+            assertNotNull("encrypted primary should already be verified before deletion is attempted", verified)
+            assertEquals(snapshot.current, verified!!.current)
+        } finally {
+            legacyDir.setWritable(true, false)
+            source.delete()
+            deleteMigrationArtifacts(listOf(clipId))
+        }
+    }
+
     @Test
     fun orphanDraftCleanupGateRemainsClosedWhileVaultIsLocked() {
         val vaultDir = tempDir()
