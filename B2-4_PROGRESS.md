@@ -5,18 +5,19 @@
 - Active branch: `phase8_3-b2-4-drafts-session`
 - Baseline: `110e757ff0a8e0fb3ac54696807be2eb17ac5c8b`
 - W1/W2 tested implementation HEAD: `f6a636b500a40dbfafe502f42f94e56318db2723`.
-- W3 tested implementation HEAD: `f1f68cefbe431d155d4ba18420e91501b5f8f9d8`.
-- W3 documentation closure HEAD: `d26c05de5b0bab58cc9bdc531b1ba1cee134adde` (`docs(B2-4 W3): record successful lock-session integration acceptance`).
-- At W3 tested HEAD: **97 commits ahead, 0 behind** versus baseline; current documentation closure HEAD: **98 commits ahead, 0 behind**.
+- W3 core implementation/test HEAD with a successful full CI run: `f1f68cefbe431d155d4ba18420e91501b5f8f9d8`.
+- W3 follow-up source/test HEAD: `4de2c71a7910a6d8d9d3898df45569813ab34ddf` (adds an end-to-end encrypted-coordinator Autosave during `resetPin` test; its CI run is pending runner availability).
+- W3 documentation closure commit: `d26c05de5b0bab58cc9bdc531b1ba1cee134adde`; subsequent runner-note documentation commit: `5e52076dd889e30b9caaf0199ab004c7e6adfcc7`.
+- At the fully tested core HEAD: **97 commits ahead, 0 behind**; at current follow-up source/test HEAD: **100 commits ahead, 0 behind** versus baseline.
 - Verified `main` HEAD remains exactly `110e757ff0a8e0fb3ac54696807be2eb17ac5c8b`.
-- W3 is recorded as technically accepted on its tested source HEAD; the final documentation-only closure commit and its verification follow this entry.
+- W3 core paths passed the full suite on `f1f68ce`; final W3 acceptance remains open until the additional resetPin/Autosave integration test at `4de2c71` is executed successfully.
 - No replacement branch exists; no B2-5 work has started.
 
 ## Overall B2-4 status
 - **W1 — closed for technical acceptance.**
 - **W2 — closed for technical acceptance.**
-- **W3 — closed for technical acceptance** on tested source HEAD `f1f68cefbe431d155d4ba18420e91501b5f8f9d8`; CI run `49249431058` passed all three jobs.
-- W4 final integration/owner-device acceptance has **not started** and remains open. B2-4 must not be announced as fully complete until W4 passes.
+- **W3 — in progress / final acceptance pending.** Core vault-lock integration passed all three CI jobs on `f1f68cefbe431d155d4ba18420e91501b5f8f9d8`; a follow-up end-to-end resetPin/Autosave race test was added at `4de2c71a7910a6d8d9d3898df45569813ab34ddf`, but Actions has not assigned runners to validate that new head.
+- W4 final integration/owner-device acceptance has **not started** and remains open. B2-4 must not be announced as fully complete until W3 and W4 pass.
 - No manual phone test or literal Android force-stop test is claimed.
 
 ## Final verified CI for W1 + W2 — W3 reference baseline
@@ -92,7 +93,7 @@ Key W2 files exercised:
 - `app/src/main/java/com/arabicsmart/keyboard/ArabicSmartKeyboardApplication.kt`
 
 ## W3 — vault lock / restore integration
-Status: **closed for technical acceptance** on tested source HEAD `f1f68cefbe431d155d4ba18420e91501b5f8f9d8`.
+Status: **in progress; core CI passed on `f1f68cefbe431d155d4ba18420e91501b5f8f9d8`, but final acceptance awaits the additional resetPin/Autosave integration test at `4de2c71a7910a6d8d9d3898df45569813ab34ddf`.**
 
 ### Verified CI
 Workflow run [49249431058](https://github.com/ba4679731-dot/arabic-keyboard1/actions/runs/49249431058), tested source HEAD `f1f68cefbe431d155d4ba18420e91501b5f8f9d8`:
@@ -135,6 +136,13 @@ JVM tests in `VaultManagerTest.kt` include:
 - `resetPinKeepsAutosaveCommitsAvailableAndRejectsNaturalLockUntilDone` and `resetPinRequestedDuringNaturalLockCannotReplaceSessionOrInvalidateItsLease`.
 - `emergencyCloseInvalidatesSessionAndRejectsEveryLaterDraftCommit` and `emergencyCloseInvalidatesAnOutstandingNaturalLockLeaseAndIgnoresLateCompletion`.
 
+### Follow-up resetPin / Autosave race test — validation pending
+- Added `resetPinDuringEncryptedCoordinatorAutosaveKeepsSessionAndLatestGeneration` at source/test HEAD `4de2c71a7910a6d8d9d3898df45569813ab34ddf`.
+- The test first persists generation 11 through `ClipDraftCoordinator` and `EncryptedClipDraftStore`, holds `resetPin` during its device-envelope operation, updates the editor to generation 12, and waits for the coordinator's scheduled one-second encrypted Autosave on the existing `clip-io` queue. It then reads the encrypted record before releasing `resetPin` and asserts the same `VaultSession` object remains active and generation 12 is preserved afterward.
+- The test is present in the current Instrumentation source (44 test methods in `VaultManagerInstrumentedTest.kt`) but **has not been executed or passed**.
+- Actions run [49252525763](https://github.com/ba4679731-dot/arabic-keyboard1/actions/runs/49252525763) targeted this exact HEAD. Both attempt 1 and retry attempt 2 failed before runner allocation: all three jobs report `runner_id=0`, no runner name, and zero executed steps. This is an infrastructure/runner-start failure, not a reported test assertion or compilation result; the test outcome remains unknown.
+- Earlier core W3 run [49249431058](https://github.com/ba4679731-dot/arabic-keyboard1/actions/runs/49249431058) remains successful for HEAD `f1f68ce` (1193/1193 JVM, 92/92 API 29, 92/92 API 30), but it predates this additional test and must not be presented as validation of `4de2c71`.
+
 ### Known validation limits
 - The Instrumentation recreation tests model process state loss by reconstructing managers/coordinators and restoring from encrypted disk. They do **not** kill/force-stop the Android OS process.
 - Manual phone validation has not been performed.
@@ -158,6 +166,12 @@ Compared with the W3 reference baseline `f6a636b500a40dbfafe502f42f94e56318db272
 
 No changes were made to `main`. The existing `VaultLockPreparation` and `EncryptedClipDraftStore` contracts were reused; the W3 diff does not change their APIs or encryption format.
 
+
+### Current branch snapshot after follow-up test addition
+- Current branch HEAD: `4de2c71a7910a6d8d9d3898df45569813ab34ddf`.
+- Compared with the successful W3 core test HEAD `f1f68cefbe431d155d4ba18420e91501b5f8f9d8`, the only changed paths are `VaultManagerInstrumentedTest.kt` (one focused test plus helper executor injection) and this progress file.
+- Compared with the W3 reference baseline `f6a636b500a40dbfafe502f42f94e56318db2723`, current HEAD is 26 commits ahead, 0 behind. `main` remains `110e757ff0a8e0fb3ac54696807be2eb17ac5c8b`.
+
 ## W4 — final integration and acceptance
 Status: **not started as the final acceptance unit**.
 
@@ -169,10 +183,10 @@ Still required on final B2-4 HEAD:
 - Owner-side manual phone validation, including a literal process force-stop/restart. No manual phone validation is claimed here.
 
 ## Next exact steps
-1. W1, W2, and W3 are technically closed on their respective tested source heads; do not reopen them unless a later change produces a demonstrated regression.
-2. Begin W4 final integration/owner-device acceptance only after the user reviews and accepts the W3 closure record.
-3. W4 must still cover Android Keystore-backed scenarios, performance observations, final artifact/diff review, and owner-side manual phone plus literal force-stop/restart validation.
-4. Do not announce B2-4 complete, create a final ZIP, modify `main`, create another branch, or start B2-5 before W4 acceptance.
+1. W1 and W2 remain technically closed on their accepted tested heads; do not reopen them unless a later change causes a demonstrated regression.
+2. Complete CI execution for follow-up HEAD `4de2c71a7910a6d8d9d3898df45569813ab34ddf` when GitHub Actions can allocate runners. The full JVM, API 29, and API 30 suites must include the new resetPin/Autosave integration test.
+3. Only after that exact HEAD passes all three suites, record W3 as closed and provide the final W3 report for user review.
+4. W4 has not started; do not proceed to W4, announce B2-4 complete, create a final ZIP, modify `main`, create another branch, or start B2-5 until W3 is accepted and the user approves moving on.
 
 ## Approved engineering decisions
 - Continue only on `phase8_3-b2-4-drafts-session`; baseline remains `110e757ff0a8e0fb3ac54696807be2eb17ac5c8b`.
