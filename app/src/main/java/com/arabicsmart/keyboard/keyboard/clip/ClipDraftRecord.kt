@@ -113,7 +113,7 @@ data class ClipDraftRecord(
                 }
                 return output.toString()
             } finally {
-                chars.fill('\\u0000')
+                chars.fill('\u0000')
             }
         }
 
