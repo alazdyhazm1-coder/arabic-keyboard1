@@ -187,8 +187,21 @@ class ClipEditActivity : Activity(), EditRequestTarget, ClipDraftCoordinator.Edi
                 closeWithMessage("تعذر استعادة المسودة المشفرة.")
                 return
             }
+            val app = application as ArabicSmartKeyboardApplication
+            val expectedVaultSession = app.vaultManager.currentSession()
+            if (expectedVaultSession == null) {
+                closeWithMessage("تعذر استعادة المسودة المشفرة.")
+                return
+            }
             coordinator.restoreEncryptedDraft(clipId) { result ->
                 if (isFinishing || isDestroyed || vaultLockInvalidated) return@restoreEncryptedDraft
+                // قد تصل النتيجة بعد أن أُبطلت الجلسة عقب انتهاء القراءة وقبل تنفيذ callback على Main.
+                // لا نسمح لنتيجة قديمة بإعادة إنشاء نص أو حالة محرر بعد القفل.
+                if (app.vaultManager.currentSession() !== expectedVaultSession) {
+                    vaultLockInvalidated = true
+                    clearSensitiveEditorState()
+                    return@restoreEncryptedDraft
+                }
                 when (result) {
                     is ClipDraftCoordinator.RestoreResult.Found -> {
                         session.olderDraft = result.snapshot
@@ -807,6 +820,7 @@ class ClipEditActivity : Activity(), EditRequestTarget, ClipDraftCoordinator.Edi
     }
 
     private fun onSaveResult(result: UpdateResult?) {
+        if (vaultLockInvalidated || isFinishing || isDestroyed) return
         val switchTarget = session.saveTarget
 
         if (switchTarget != NO_ID) {
