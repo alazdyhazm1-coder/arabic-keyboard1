@@ -174,6 +174,11 @@ class VaultManager internal constructor(
                 operationState == VaultOperationState.PREPARING_LOCK &&
                     session === captured && sessionEpoch == epoch && captured.isOpen
             }
+            override fun isBoundTo(expected: VaultSession): Boolean = synchronized(sessionLock) {
+                operationState == VaultOperationState.PREPARING_LOCK &&
+                    session === captured && captured === expected &&
+                    sessionEpoch == epoch && captured.isOpen
+            }
             override fun commitVerifiedFile(commit: () -> Unit): Boolean = synchronized(sessionLock) {
                 if (operationState != VaultOperationState.PREPARING_LOCK ||
                     session !== captured || sessionEpoch != epoch || !captured.isOpen
