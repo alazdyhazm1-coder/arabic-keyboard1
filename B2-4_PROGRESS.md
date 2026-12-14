@@ -1,88 +1,85 @@
 # B2-4 Progress
 
-## Project identity
+## Repository and branch
 - Repository: `ba4679731-dot/arabic-keyboard1`
 - Active branch: `phase8_3-b2-4-drafts-session`
 - Baseline: `110e757ff0a8e0fb3ac54696807be2eb17ac5c8b`
-- Tested implementation HEAD for W1 closure: `0b730e5dd64d2a71ce81d9dc32e2046e15b550f1`
-- Comparison from baseline to that tested HEAD: **58 commits ahead, 0 behind**.
-- `main` is not modified; no replacement branch exists.
-- This entry records the verified W1 acceptance run. W2 remains open; B2-4 is not complete.
+- W1/W2 tested implementation HEAD: `a39475e18dc75899761d006e080f6bb29d19629b`
+- At that tested HEAD: **61 commits ahead, 0 behind** versus baseline.
+- Verified `main` HEAD remains exactly `110e757ff0a8e0fb3ac54696807be2eb17ac5c8b`.
+- The W1/W2 closure progress commit is documentation-only; the tested code/test HEAD above is unchanged.
+- No replacement branch exists; no B2-5 work has started.
 
-## Current phase status
-B2-4 is **not complete**. W1 is closed as technically accepted on the tested HEAD below. W2 implementation is wired but its focused behavioral acceptance is still pending. W3 has not been started as a new work unit. No B2-5 work has started.
+## Overall B2-4 status
+- **W1 — closed for technical acceptance.**
+- **W2 — closed for technical acceptance.**
+- W3 is now the next work unit and may proceed under the already approved design.
+- W4 final integration/owner-device acceptance is still open. B2-4 must not be announced as fully complete until W3 and W4 pass.
+- No manual phone test or literal Android force-stop test is claimed.
 
-## Latest verified CI at the W1 acceptance HEAD
-Workflow run [49233046146](https://github.com/ba4679731-dot/arabic-keyboard1/actions/runs/49233046146), commit `0b730e5dd64d2a71ce81d9dc32e2046e15b550f1`:
-- Build debug APK: **success**; APK verification and upload steps succeeded.
+## Final verified CI for W1 + W2
+Workflow run [49236028062](https://github.com/ba4679731-dot/arabic-keyboard1/actions/runs/49236028062), tested commit `a39475e18dc75899761d006e080f6bb29d19629b`:
+- Debug APK build, APK verification, and artifact upload: **success**.
+- Signed APK SHA-256: `5cdbc58c7fd1b6d4a8228196762b0278e5a02b9ff0f9aab790fc60f0292ddf6c`.
 - JVM: **1182 tests, 1182 passed, 0 failures**.
-- Instrumentation API 29: **71 tests, 71 passed, 0 failures**.
-- Instrumentation API 30: **71 tests, 71 passed, 0 failures**.
-- All three Actions jobs completed successfully.
+- Instrumentation API 29: **78 tests, 78 passed, 0 failures**.
+- Instrumentation API 30: **78 tests, 78 passed, 0 failures**.
+- All three Actions jobs completed with `success`.
 
-Earlier W1 verification runs:
-- [49230793996](https://github.com/ba4679731-dot/arabic-keyboard1/actions/runs/49230793996## W1 — editor / coordinator integration
-Status: **closed for technical acceptance** on tested HEAD `0b730e5dd64d2a71ce81d9dc32e2046e15b550f1`.
+W1's last dedicated acceptance run was [49233046146](https://github.com/ba4679731-dot/arabic-keyboard1/actions/runs/49233046146): 1182/1182 JVM, 71/71 API 29, 71/71 API 30, and successful APK build. The final W1+W2 run above reran the complete suites after the W2 tests were added.
+
+## W1 — editor / coordinator integration
+Status: **closed** on the verified W1 code/test HEAD `0b730e5dd64d2a71ce81d9dc32e2046e15b550f1`; included unchanged in the final W1+W2 test HEAD above.
 
 Implemented and verified:
-- Stable `ClipEditSession.sessionId` retained across configuration changes.
-- `ClipDraftCoordinator` uses weak editor-controller references and enforces one active owner per `clipId`.
-- Text, cursor/selection and first-tap changes publish snapshots; programmatic restoration suppresses false updates.
-- Autosave uses the existing `clip-io` executor, captures snapshot and generation together, serializes writes, waits one second after quiet, and exercises the five-second maximum-interval target during continuous input.
-- Protected editor sessions bypass the legacy plaintext draft writer.
-- Protected-session encrypted restoration is wired after migration/authentication; protected sessions including `NEW_CLIP` bypass legacy plaintext reads.
-- Persisted generation seeds a newly created editor session.
-- Explicit discard is queued after prior writes; switching clips recalculates protection and waits for migration readiness.
-- Protected editor state is not serialized into `Bundle`; intents carry the clip ID, not draft text.
+- Stable `ClipEditSession.sessionId` survives editor recreation/rotation.
+- `ClipDraftCoordinator` holds weak controller references and enforces one active editor owner per `clipId`.
+- Text, cursor/selection, and first-tap state are snapshotted; restoration does not restore focus or IME visibility.
+- Autosave uses the existing `clip-io` queue, serializes writes, uses snapshot+generation from one capture, saves after the one-second quiet period, and exercises the five-second continuous-edit target.
+- A stale generation cannot replace a newer saved generation.
+- Protected editors bypass plaintext legacy draft reads/writes.
+- Encrypted restore is bound to the current authenticated `VaultSession`.
+- `NEW_CLIP` uses the same protected encrypted persistence path.
+- Discard and clip switching preserve queue ordering and protection mode.
+- Protected editor text is excluded from the serialized Activity `Bundle`.
 
-Focused instrumentation coverage added/verified in `VaultManagerInstrumentedTest`:
-1. `coordinatorRejectsASecondEditorOwnerForTheSameClip` — second editor cannot take ownership.
-2. `coordinatorAutosavesOnlyAfterTheQuietPeriod` — save does not happen at 450ms and does commit after the quiet period; saved generation and selection are checked.
-3. `coordinatorAutosavesDuringContinuousInputAtTheFiveSecondTarget` — saves while updates continue, then final flush preserves the latest text and cursor.
-4. `overlappingFlushRequestsAreSerializedAndOlderGenerationCannotWin` — queued flushes complete, newest generation/text/selection win.
-5. `coordinatorRestoresEncryptedDraftOnlyWithTheAuthenticatedSession` — restore verifies text, selection, generation and focus/IME exclusion.
-6. `newClipUsesTheSameEncryptedDraftCoordinatorPath` — `NEW_CLIP` persists and restores through encrypted storage.
-7. `recreatedVaultManagerAndCoordinatorRestoreWithoutRetainedEditorState` — reconstructs the vault manager and coordinator over the persisted encrypted store, reopens the vault, and verifies generation/text/selection without retained editor memory.
-8. `protectedEditorTextIsNotSerializedIntoTheActivityBundle` — invokes the protected Activity save-state branch and inspects serialized Bundle bytes for a secret editor string.
+Focused tests in `app/src/androidTest/java/com/arabicsmart/keyboard/vault/VaultManagerInstrumentedTest.kt`:
+1. `coordinatorRejectsASecondEditorOwnerForTheSameClip`
+2. `coordinatorAutosavesOnlyAfterTheQuietPeriod`
+3. `coordinatorAutosavesDuringContinuousInputAtTheFiveSecondTarget`
+4. `overlappingFlushRequestsAreSerializedAndOlderGenerationCannotWin`
+5. `coordinatorRestoresEncryptedDraftOnlyWithTheAuthenticatedSession`
+6. `newClipUsesTheSameEncryptedDraftCoordinatorPath`
+7. `recreatedVaultManagerAndCoordinatorRestoreWithoutRetainedEditorState`
+8. `protectedEditorTextIsNotSerializedIntoTheActivityBundle`
 
-The manager/coordinator recreation test deliberately removes retained editor/session objects and reopens the authenticated vault, representing the process-restart storage path. It does **not** force-stop/kill the Android application process within the instrumentation runner. The Bundle-leak assertion is a separate actual-Activity lifecycle test. A literal force-stop/manual process-death exercise remains part of owner-side W4 device validation; this limitation is not represented as a test pass.
-
-Key files:
-- `app/src/main/java/com/arabicsmart/keyboard/keyboard/clip/ClipDraftCoordinator.kt`
-- `app/src/main/java/com/arabicsmart/keyboard/keyboard/clip/ClipDraftRecord.kt`
-- `app/src/main/java/com/arabicsmart/keyboard/keyboard/clip/ClipEditSession.kt`
-- `app/src/main/java/com/arabicsmart/keyboard/keyboard/settings/ClipEditActivity.kt`
-- `app/src/main/java/com/arabicsmart/keyboard/keyboard/settings/FlingEditText.kt`
-- `app/src/test/java/com/arabicsmart/keyboard/ClipDraftRecordTest.kt`
-- `app/src/test/java/com/arabicsmart/keyboard/ClipEditSessionTest.kt`
-- `app/src/androidTest/java/com/arabicsmart/keyboard/vault/VaultManagerInstrumentedTest.kt`
+Scope note: the recreation test discards the prior manager/coordinator/editor objects, reconstructs them, and restores from the encrypted files after vault authentication. It is a process-state-loss/restart simulation, not an Android OS force-stop of the instrumentation process. The separate Activity test serializes and scans the saved Bundle bytes. Literal force-stop/manual process-death validation remains in W4 owner-device checks.
 
 ## W2 — legacy migration and cleanup ordering
-Status: **migration implementation wired; restart/failure behavioral acceptance still pending**.
+Status: **closed** for technical acceptance on final tested HEAD `a39475e18dc75899761d006e080f6bb29d19629b`.
 
-Implemented in the current implementation HEAD:
-- Legacy `draft_<id>.bin` and `draft_<id>.tmp` sources are enumerated independently; `bin` is preferred as primary, while `tmp` is retained as a separate recovery candidate.
-- A valid tmp-only source can be restored when no bin exists.
-- Invalid legacy source bytes are retained through encrypted recovery handling.
-- Legacy source deletion follows encrypted-copy readback verification; deletion failure must block readiness.
-- Encrypted temporary files are reconciled after authenticated unlock; live temp files are excluded from reconciliation.
-- Maintenance cleanup is gated through `ClipDraftMaintenanceGate`, without a direct `ClipManager` → `VaultManager` dependency.
-- `initialCleanupPending` is consumed only after the gate permits cleanup.
-- Migration readiness is bound to the authenticated `VaultSession`; a locked vault cannot authorize orphan cleanup, and a newly authenticated session re-runs temp reconciliation.
+Implemented and verified:
+- Legacy `draft_<id>.bin` and `draft_<id>.tmp` are discovered independently, with BIN preferred as primary and TMP retained as a separate recovery candidate.
+- A valid TMP-only source is promoted to the encrypted primary draft.
+- Corrupt legacy source bytes are copied into encrypted raw-recovery storage; source deletion follows encrypted read-back verification.
+- A refused or failed source deletion leaves migration not-ready and keeps maintenance cleanup closed.
+- Orphan cleanup is denied while the vault is locked and until migration is ready for the exact authenticated session.
+- Abandoned encrypted temp files are reconciled on unlock using a newly created store/coordinator; valid temp files move to recovery, and the existing final draft remains intact.
+- Migration and maintenance continue to use the existing `clip-io` executor and injected `ClipDraftMaintenanceGate`; `ClipManager` has no direct `VaultManager` dependency.
+- Session-bound readiness causes a new authenticated session to rerun temp reconciliation rather than reuse a stale READY state.
 
-Focused tests still required before W2 can be accepted:
-1. Resume migration after process interruption, without losing a recoverable source.
-2. Restart migration repeatedly and prove idempotence/no duplicate recovery artifacts.
-3. Both `BIN` and `TMP`: publish BIN as primary and preserve TMP separately as recovery.
-4. TMP-only valid source restoration.
-5. Corrupt legacy input is preserved as an encrypted raw recovery object, with source deletion only after verified encrypted copy.
-6. Simulated source-delete failure keeps migration not-ready and prevents editor/cleanup admission.
-7. Maintenance/orphan cleanup is blocked while the vault is locked and until the current authenticated session is migration-ready.
-8. Abandoned encrypted temp reconciliation after application/process restart, with active write temps left untouched.
+Focused W2 tests in `VaultManagerInstrumentedTest`:
+1. `migrationChoosesBinAndPreservesTmpAcrossInterruptionAndRepeatedRestart` — stages already-verified encrypted primary and recovery copies while BIN/TMP sources remain, reconstructs the vault manager/coordinator, resumes migration, then repeats after another recreation and verifies no duplicate recovery record.
+2. `tmpOnlyLegacyDraftIsPromotedToTheEncryptedPrimaryDraft` — verifies the restored text and selection from a TMP-only source.
+3. `corruptLegacyDraftIsPreservedAsVerifiedEncryptedRawRecovery` — verifies the raw bytes by reading the decrypted recovery stream to EOF (including GCM verification), then confirms the plaintext source was removed.
+4. `migrationDoesNotBecomeReadyWhenLegacySourceDeletionIsRefused` — uses a legacy symlink that resolves outside the managed drafts directory; safe source deletion is refused, raw bytes are encrypted, and readiness remains closed.
+5. `migrationDoesNotBecomeReadyWhenFilesystemRefusesLegacySourceDeletion` — removes write permission from the legacy parent directory; the encrypted primary is written and verified, filesystem unlink fails, the BIN remains, and migration/cleanup remain not-ready.
+6. `orphanDraftCleanupGateRemainsClosedWhileVaultIsLocked` — cleanup is closed before migration, opens after successful readiness, and closes immediately after vault lock.
+7. `abandonedEncryptedTempIsReconciledAfterAuthenticatedManagerRecreation` — creates a valid encrypted temp candidate, reconstructs the manager/store/coordinator, and verifies it is moved to recovery without replacing the current final draft.
 
-Existing legacy-store unit tests cover source ordering (BIN before TMP), tmp-only candidate discovery, malformed legacy file rejection, and basic source-path protection. Those tests do not yet prove the full coordinator migration/restart/readiness behavior above.
+Scope note: the interruption/restart tests model durable on-disk migration checkpoints and reconstruct all manager/coordinator/store objects. They do not kill the Android OS process. The filesystem deletion test is a real permission-denied unlink attempt; the symlink test separately covers path-validation refusal. No encryption bounds, block sizes, AAD, or production limits were changed to make these tests pass.
 
-Key files:
+Key W2 files exercised:
 - `app/src/main/java/com/arabicsmart/keyboard/keyboard/clip/ClipDraftCoordinator.kt`
 - `app/src/main/java/com/arabicsmart/keyboard/keyboard/clip/ClipDraftStore.kt`
 - `app/src/main/java/com/arabicsmart/keyboard/keyboard/clip/ClipDraftCleaner.kt`
@@ -92,34 +89,36 @@ Key files:
 - `app/src/main/java/com/arabicsmart/keyboard/ArabicSmartKeyboardApplication.kt`
 
 ## W3 — vault lock / restore integration
-Status: **partially implemented; not accepted and not to be started until W1/W2 are closed**.
+Status: **next work unit; existing implementation is partial and is not yet accepted**.
 
-Existing code includes a lock-preparation contract, session epoch validation, encrypted draft flush before natural lock, and emergency invalidation paths. After W1/W2 acceptance, review and test:
-- multi-editor freeze and rollback;
-- null snapshot rejection;
-- write failure preserving the open VMK/session;
-- duplicate lock notification behavior;
-- resetPin during autosave;
-- emergency close invalidating in-flight writes and clearing editor state on Main Thread;
-- protected Bundle/`NEW_CLIP` handling under the real Activity lifecycle.
+Proceed with the approved design, without reopening architecture decisions. Focused validation and any necessary fixes:
+- Multiple registered editors freeze and snapshot in a deterministic order; a missing/null snapshot rejects natural lock and resumes all frozen editors.
+- Natural lock waits for draft writes, encrypted read-back, and verification of all GCM blocks before closing the vault session.
+- Any preparation/write/verification failure leaves VMK and the current session open and resumes editors.
+- Successful natural lock closes the session only after all preparations succeed.
+- Duplicate lock requests/notifications do not emit duplicate close notifications; listener exceptions are isolated.
+- Emergency close invalidates the session epoch immediately, clears editor state on Main Thread, and prevents pre-invalidation writes from committing.
+- `resetPin` preserves the session when `vaultId` and VMK are unchanged; mismatched vault material fails closed.
+- Autosave racing with `resetPin`, lock preparation, or emergency close is covered.
 
-## W4 — integration and final acceptance
-Status: **not started as a final acceptance unit**.
+Relevant existing implementation files include `VaultManager`, `VaultSession`, `VaultLockPreparation`, `ClipDraftCoordinator`, and Activity/editor integration. Do not introduce another executor or change encryption parameters.
 
-Required on final HEAD:
-- full JVM suite;
-- API 29 and API 30 instrumentation;
-- Android Keystore-backed migration, restore, lock, process recreation and resetPin scenarios;
-- performance observations within existing `ClipLimits`;
-- complete diff review, APK artifact verification, report, changed-files-only ZIP and SHA-256;
-- manual phone testing by the project owner. No manual phone test is claimed here.
+## W4 — final integration and acceptance
+Status: **not started as the final acceptance unit**.
+
+Still required on final B2-4 HEAD:
+- Full JVM suite plus API 29 and API 30 instrumentation after W3 changes.
+- Android Keystore-backed migration, restore, lock, resetPin and restart scenarios.
+- Performance observations against existing `ClipLimits`.
+- Complete final diff review, APK artifact verification, technical report, changed-files-only ZIP and SHA-256.
+- Owner-side manual phone validation, including a literal process force-stop/restart. No manual phone validation is claimed here.
 
 ## Next exact steps
-1. W1 is closed on tested HEAD `0b730e5dd64d2a71ce81d9dc32e2046e15b550f1`; its tests and actual CI counts are recorded above. Do not reopen it unless a later W2 integration change regresses it.
-2. Add focused W2 coordinator tests for migration interruption/resume and idempotence, BIN+TMP and TMP-only inputs, corrupt raw recovery, source-delete failure/readiness, locked cleanup gating, and post-restart encrypted-temp reconciliation.
-3. Run the complete JVM suite and API 29/API 30 instrumentation on the W2 test HEAD; inspect failures and fix production behavior rather than relaxing assertions.
-4. Review the W2 diffs, update this file with actual test names/counts and the tested HEAD, then create a dedicated W2 closure commit. W1 closure is already recorded separately.
-5. Only after W2 closure, proceed to W3. Stop at B2-4; do not modify `main` or begin B2-5.
+1. W1 and W2 are closed on the tested implementation HEAD `a39475e18dc75899761d006e080f6bb29d19629b`; do not reopen them unless W3 integration produces a regression.
+2. Begin W3 focused work on the current branch, starting with multi-editor freeze/rollback and natural-lock success/failure ordering.
+3. Add emergency-close epoch invalidation and `resetPin`-during-autosave coverage; fix production behavior rather than weakening assertions.
+4. Run full JVM/API 29/API 30 suites for W3, inspect the full diff, and update this file with actual results before a separate W3 commit.
+5. Continue to W4 only after W3 acceptance. Do not modify `main`, create another branch, or start B2-5.
 
 ## Approved engineering decisions
 - Continue only on `phase8_3-b2-4-drafts-session`; baseline remains `110e757ff0a8e0fb3ac54696807be2eb17ac5c8b`.
@@ -128,7 +127,7 @@ Required on final HEAD:
 - Protected draft payloads are written/read through `EncryptedClipDraftStore`; legacy `ClipDraftStore` is migration input and remains for unprotected editing only.
 - `ClipManager` must not depend directly on `VaultManager`; maintenance readiness is injected through a separate gate.
 - Continue using the existing `clip-io` executor; do not add executors or block across vault/clip queues.
-- No encryption algorithm, block size, or AAD changes.
+- No encryption algorithm, block size, AAD, or production limit changes.
 - Do not weaken or delete regression tests to hide failures.
-- Never delete a plaintext migration source before encrypted copy readback and verification.
-- Do not announce B2-4 complete or create a final ZIP until all acceptance criteria and tests pass.
+- Never delete a plaintext migration source before encrypted copy read-back and verification.
+- Do not announce B2-4 complete or create a final ZIP until W3 and W4 are accepted.
