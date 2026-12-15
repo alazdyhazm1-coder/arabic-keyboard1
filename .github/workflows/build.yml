@@ -104,7 +104,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Build debug APK
-        run: "$RUNNER_TEMP/gradle-429-retry.sh" :app:testDebugUnitTest :app:assembleDebug
+        run: $RUNNER_TEMP/gradle-429-retry.sh :app:testDebugUnitTest :app:assembleDebug
 
       - name: Summarize JVM test results
         if: always()
@@ -337,7 +337,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Compile instrumentation tests before booting the emulator
-        run: "$RUNNER_TEMP/gradle-429-retry.sh" :app:assembleDebugAndroidTest
+        run: $RUNNER_TEMP/gradle-429-retry.sh :app:assembleDebugAndroidTest
 
       - name: Enable KVM
         run: |
@@ -352,7 +352,7 @@ jobs:
           target: default
           arch: x86_64
           disable-animations: true
-          script: "$RUNNER_TEMP/gradle-429-retry.sh" :app:connectedDebugAndroidTest
+          script: $RUNNER_TEMP/gradle-429-retry.sh :app:connectedDebugAndroidTest
 
       - name: Diagnostics after a failed emulator run
         if: failure()
@@ -580,7 +580,7 @@ jobs:
           ANDROID_KEYSTORE_PATH: ${{ runner.temp }}/arabic-smart-keyboard-permanent.jks
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-        run: "$RUNNER_TEMP/gradle-429-retry.sh" :app:assembleDebug
+        run: $RUNNER_TEMP/gradle-429-retry.sh :app:assembleDebug
 
       - name: Verify APK signature, certificate, package, and version
         shell: bash
