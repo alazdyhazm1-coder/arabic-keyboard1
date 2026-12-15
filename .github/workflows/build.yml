@@ -228,15 +228,10 @@ jobs:
           retention-days: 14
 
   instrumented:
-    name: Instrumentation (API ${{ matrix.api-level }})
+    name: Instrumentation (API 29 then API 30)
     needs: build
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
-
-    strategy:
-      fail-fast: false
-      matrix:
-        api-level: [29, 30]
+    timeout-minutes: 120
 
     steps:
       - name: Check out source
@@ -261,7 +256,7 @@ jobs:
         uses: gradle/actions/setup-gradle@v6
         with:
           gradle-version: "9.9.3"
-          cache-read-only: true
+          cache-read-only: ${{ github.ref != 'refs/heads/phase8_3-b2-4-drafts-session' }}
 
       - name: Configure bounded HTTP 429 retry
         shell: bash
@@ -294,6 +289,105 @@ jobs:
           RETRY_SCRIPT
           chmod 700 "$RUNNER_TEMP/gradle-429-retry.sh"
 
+      - name: Configure per-API instrumentation report collector
+        shell: bash
+        run: |
+          cat > "$RUNNER_TEMP/collect-instrumentation-reports.sh" <<'REPORT_SCRIPT'
+          #!/usr/bin/env bash
+          set -euo pipefail
+
+          api="${1:?API level is required}"
+          if [[ "$api" != "29" && "$api" != "30" ]]; then
+            echo "::error::Unsupported API level: $api"
+            exit 2
+          fi
+
+          report_root="build/diagnostics/instrumentation/api-${api}"
+          mkdir -p "$report_root/reports" "$report_root/results"
+
+          if [[ -d app/build/reports/androidTests ]]; then
+            cp -a app/build/reports/androidTests/. "$report_root/reports/"
+          fi
+
+          if [[ -d app/build/outputs/androidTest-results ]]; then
+            cp -a app/build/outputs/androidTest-results/. "$report_root/results/"
+          fi
+
+          python3 - "$report_root" "$api" <<'PY'
+          import json
+          import os
+          import sys
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          report_root = Path(sys.argv[1])
+          api = sys.argv[2]
+          results_root = report_root / "results"
+          files = sorted(results_root.rglob("TEST-*.xml")) if results_root.exists() else []
+
+          totals = {
+              "tests": 0,
+              "failures": 0,
+              "errors": 0,
+              "skipped": 0,
+          }
+          parse_errors = []
+
+          for path in files:
+              try:
+                  root = ET.parse(path).getroot()
+              except (ET.ParseError, OSError) as exc:
+                  parse_errors.append(f"{path}: {exc}")
+                  continue
+
+              suites = [root] if root.tag == "testsuite" else list(root.iter("testsuite"))
+              for suite in suites:
+                  for key in totals:
+                      totals[key] += int(suite.get(key, 0))
+
+          passed = (
+              totals["tests"]
+              - totals["failures"]
+              - totals["errors"]
+              - totals["skipped"]
+          )
+
+          result = {
+              "api": api,
+              "result_files": len(files),
+              **totals,
+              "passed": passed,
+              "parse_errors": parse_errors,
+          }
+
+          (report_root / "summary.json").write_text(
+              json.dumps(result, indent=2) + "\n",
+              encoding="utf-8",
+          )
+
+          lines = [
+              f"### Instrumentation results - API {api}",
+              f"- Result files: {len(files)}",
+              f"- Tests: {totals['tests']}",
+              f"- Passed: {passed}",
+              f"- Failures: {totals['failures']}",
+              f"- Errors: {totals['errors']}",
+              f"- Skipped: {totals['skipped']}",
+              f"- XML parse errors: {len(parse_errors)}",
+          ]
+
+          if parse_errors:
+              lines.extend(["", "XML parse errors:", *parse_errors])
+
+          report = "\n".join(lines)
+          print(report)
+
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+              summary.write(report + "\n\n")
+          PY
+          REPORT_SCRIPT
+          chmod 700 "$RUNNER_TEMP/collect-instrumentation-reports.sh"
+
       - name: Verify selected Gradle version
         shell: bash
         run: |
@@ -318,7 +412,7 @@ jobs:
           set -euo pipefail
           VERSION_ATTEMPT="${GITHUB_RUN_ATTEMPT:-1}"
           if (( VERSION_ATTEMPT > 999 )); then
-            echo "::error::GITHUB_RUN_ATTEMPT exceeds the supported CI version range."
+            echo "::error::GITHUB_RUN_ATTEMPT exceeds the supported version range."
             exit 1
           fi
           VERSION_SEQUENCE=$((GITHUB_RUN_NUMBER * 1000 + VERSION_ATTEMPT))
@@ -345,17 +439,22 @@ jobs:
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
 
-      - name: Run instrumentation tests on the emulator
+      # API 29 runs first. Its failure is recorded but does not skip API 30.
+      - name: Run instrumentation tests on API 29
+        id: api29
+        timeout-minutes: 50
+        continue-on-error: true
         uses: reactivecircus/android-emulator-runner@v2.38.0
         with:
-          api-level: ${{ matrix.api-level }}
+          api-level: 29
           target: default
           arch: x86_64
           disable-animations: true
           script: $RUNNER_TEMP/gradle-429-retry.sh :app:connectedDebugAndroidTest
 
-      - name: Diagnostics after a failed emulator run
-        if: failure()
+      - name: Diagnostics after failed API 29 run
+        if: always() && steps.api29.outcome == 'failure'
+        continue-on-error: true
         shell: bash
         run: |
           df -h /
@@ -363,52 +462,156 @@ jobs:
           ls -la ~/.android/avd/test.avd 2>/dev/null || true
           ps aux | grep -i "[e]mulator" || true
 
-      - name: Summarize instrumentation results (API ${{ matrix.api-level }})
+      - name: Preserve and summarize API 29 reports
+        id: collect_api29
         if: always()
+        continue-on-error: true
         shell: bash
-        run: |
-          python3 - <<'PY'
-          import glob, os, xml.etree.ElementTree as ET
-          files = glob.glob("app/build/outputs/androidTest-results/**/TEST-*.xml", recursive=True)
-          tests = failures = errors = skipped = 0
-          for f in files:
-              root = ET.parse(f).getroot()
-              suites = [root] if root.tag == "testsuite" else list(root.iter("testsuite"))
-              for s in suites:
-                  tests += int(s.get("tests", 0))
-                  failures += int(s.get("failures", 0))
-                  errors += int(s.get("errors", 0))
-                  skipped += int(s.get("skipped", 0))
-          api = "${{ matrix.api-level }}"
-          lines = [
-              f"### Instrumentation results - API {api}",
-              f"- result files: {len(files)}",
-              f"- tests: {tests}",
-              f"- failures: {failures}",
-              f"- errors: {errors}",
-              f"- skipped (assumption not met, NOT verified): {skipped}",
-              f"- passed: {tests - failures - errors - skipped}",
-          ]
-          text = "\n".join(lines)
-          print(text)
-          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as out:
-              out.write(text + "\n")
-          if not files:
-              print("::error::No instrumentation result files were produced.")
-              raise SystemExit(1)
-          PY
+        run: bash "$RUNNER_TEMP/collect-instrumentation-reports.sh" 29
 
-      - name: Upload instrumentation reports on failure
-        if: failure()
+      - name: Upload API 29 instrumentation reports
+        id: upload_api29
+        if: always()
+        continue-on-error: true
         uses: actions/upload-artifact@v7.0.2
         with:
-          name: instrumentation-reports-api-${{ matrix.api-level }}
-          path: |
-            app/build/reports/androidTests/
-            app/build/outputs/androidTest-results/
-          if-no-files-found: warn
+          name: instrumentation-reports-api-29-${{ github.run_number }}-${{ github.run_attempt }}
+          path: build/diagnostics/instrumentation/api-29/
+          if-no-files-found: error
           retention-days: 14
 
+      # Clear only live result folders after the API 29 snapshot.
+      # Keep APK outputs and the shared Gradle User Home intact.
+      - name: Clear live API 29 result folders before API 30
+        id: clear_api30_results
+        if: always()
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf app/build/reports/androidTests app/build/outputs/androidTest-results
+
+      # API 30 runs on the same runner and reuses API 29's local Gradle dependencies.
+      - name: Run instrumentation tests on API 30
+        id: api30
+        timeout-minutes: 50
+        continue-on-error: true
+        uses: reactivecircus/android-emulator-runner@v2.38.0
+        with:
+          api-level: 30
+          target: default
+          arch: x86_64
+          disable-animations: true
+          script: $RUNNER_TEMP/gradle-429-retry.sh :app:connectedDebugAndroidTest
+
+      - name: Diagnostics after failed API 30 run
+        if: always() && steps.api30.outcome == 'failure'
+        continue-on-error: true
+        shell: bash
+        run: |
+          df -h /
+          ls -la ~/.android/avd 2>/dev/null || true
+          ls -la ~/.android/avd/test.avd 2>/dev/null || true
+          ps aux | grep -i "[e]mulator" || true
+
+      - name: Preserve and summarize API 30 reports
+        id: collect_api30
+        if: always()
+        continue-on-error: true
+        shell: bash
+        run: bash "$RUNNER_TEMP/collect-instrumentation-reports.sh" 30
+
+      - name: Upload API 30 instrumentation reports
+        id: upload_api30
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: instrumentation-reports-api-30-${{ github.run_number }}-${{ github.run_attempt }}
+          path: build/diagnostics/instrumentation/api-30/
+          if-no-files-found: error
+          retention-days: 14
+
+      # The job fails only after both API runs and both report uploads have been attempted.
+      - name: Enforce API 29 and API 30 results
+        if: always()
+        shell: bash
+        env:
+          API29_RUN_OUTCOME: ${{ steps.api29.outcome }}
+          API29_COLLECT_OUTCOME: ${{ steps.collect_api29.outcome }}
+          API29_UPLOAD_OUTCOME: ${{ steps.upload_api29.outcome }}
+          API30_RUN_OUTCOME: ${{ steps.api30.outcome }}
+          API30_COLLECT_OUTCOME: ${{ steps.collect_api30.outcome }}
+          API30_UPLOAD_OUTCOME: ${{ steps.upload_api30.outcome }}
+          API30_RESET_OUTCOME: ${{ steps.clear_api30_results.outcome }}
+        run: |
+          set -euo pipefail
+          failed=0
+
+          require_success() {
+            local label="$1"
+            local outcome="${2:-}"
+            if [[ "$outcome" != "success" ]]; then
+              echo "::error::$label did not succeed (outcome: ${outcome:-missing})."
+              return 1
+            fi
+          }
+
+          require_success "API 29 instrumentation" "$API29_RUN_OUTCOME" || failed=1
+          require_success "API 29 report collection" "$API29_COLLECT_OUTCOME" || failed=1
+          require_success "API 29 report upload" "$API29_UPLOAD_OUTCOME" || failed=1
+          require_success "API 29 result cleanup before API 30" "$API30_RESET_OUTCOME" || failed=1
+          require_success "API 30 instrumentation" "$API30_RUN_OUTCOME" || failed=1
+          require_success "API 30 report collection" "$API30_COLLECT_OUTCOME" || failed=1
+          require_success "API 30 report upload" "$API30_UPLOAD_OUTCOME" || failed=1
+
+          python3 - <<'PY' || failed=1
+          import json
+          import sys
+          from pathlib import Path
+
+          minimum_tests = 93
+          valid = True
+
+          for api in ("29", "30"):
+              path = Path(f"build/diagnostics/instrumentation/api-{api}/summary.json")
+
+              if not path.is_file():
+                  print(f"::error::API {api} summary.json is missing.")
+                  valid = False
+                  continue
+
+              try:
+                  result = json.loads(path.read_text(encoding="utf-8"))
+              except (OSError, json.JSONDecodeError) as exc:
+                  print(f"::error::API {api} summary could not be read: {exc}")
+                  valid = False
+                  continue
+
+              checks = {
+                  "result_files": result.get("result_files", 0) > 0,
+                  "tests": result.get("tests", 0) >= minimum_tests,
+                  "passed": result.get("passed", 0) >= minimum_tests,
+                  "failures": result.get("failures") == 0,
+                  "errors": result.get("errors") == 0,
+                  "skipped": result.get("skipped") == 0,
+                  "parse_errors": not result.get("parse_errors"),
+              }
+
+              print(f"API {api}: {json.dumps(result, sort_keys=True)}")
+
+              if not all(checks.values()):
+                  failed_checks = [name for name, ok in checks.items() if not ok]
+                  print(
+                      f"::error::API {api} report validation failed: "
+                      + ", ".join(failed_checks)
+                  )
+                  valid = False
+
+          sys.exit(0 if valid else 1)
+          PY
+
+          exit "$failed"
   signed-apk:
     name: Build and verify permanent-signed debug APK
     # Signing secrets and tag-write permission are restricted to a manual dispatch on this branch.
