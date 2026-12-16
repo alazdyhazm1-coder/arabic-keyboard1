@@ -108,7 +108,7 @@ jobs:
 
           set +e
           UTP_DIAGNOSTICS_PHASE=online gradle --no-daemon --console=plain --info --refresh-dependencies \
-            -I .github/scripts/resolve-utp.init.gradle.kts help >"$ONLINE_LOG" 2>&1
+            -I .github/scripts/resolve-utp.init.gradle.kts :app:verifyUtpDependencies >"$ONLINE_LOG" 2>&1
           online_status=$?
           set -e
           cat "$ONLINE_LOG"
@@ -140,7 +140,7 @@ jobs:
 
           set +e
           UTP_DIAGNOSTICS_PHASE=offline gradle --no-daemon --offline --console=plain --info \
-            -I .github/scripts/resolve-utp.init.gradle.kts help >"$OFFLINE_LOG" 2>&1
+            -I .github/scripts/resolve-utp.init.gradle.kts :app:verifyUtpDependencies >"$OFFLINE_LOG" 2>&1
           offline_status=$?
           set -e
           cat "$OFFLINE_LOG"
