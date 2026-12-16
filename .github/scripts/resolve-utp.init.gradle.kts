@@ -59,7 +59,7 @@ gradle.projectsEvaluated {
         )
     }
     println("UTP_DIAGNOSTICS: task-to-UTP configuration association verified through AGP task holder and AGP UTP dependency configuration")
-    println("UTP_DIAGNOSTICS: configuration = ${configuration.path}")
+    println("UTP_DIAGNOSTICS: configuration = ${app.path}:${configuration.name}")
     println("UTP_DIAGNOSTICS: direct dependencies = ${directCoordinates.joinToString()}")
 
     // Register a real task with a declared, lazily-resolved classpath input. Gradle
