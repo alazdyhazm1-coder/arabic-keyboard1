@@ -5,12 +5,179 @@ run-name: Validate ${{ github.ref_name }} @ ${{ github.sha }}
 on:
   push:
   workflow_dispatch:
+    inputs:
+      utp_diagnostics_only:
+        description: "Resolve AGP UTP dependencies online and offline without building or running emulators"
+        required: true
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 jobs:
+
+  utp-diagnostics:
+    name: Resolve AGP UTP dependencies (online and offline)
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.utp_diagnostics_only && github.ref == 'refs/heads/phase8_3-b2-4-drafts-session' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v7
+
+      - name: Set up Java
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: "9.9.3"
+          cache-read-only: ${{ github.ref != 'refs/heads/phase8_3-b2-4-drafts-session' && github.ref != 'refs/heads/main' }}
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          packages: platform-tools
+
+      - name: Install SDK packages
+        run: sdkmanager "platforms;android-35" "build-tools;36.0.0"
+
+      - name: Resolve and verify UTP dependencies online, then offline
+        id: utp_resolution
+        shell: bash
+        run: |
+          set -euo pipefail
+          REPORT_DIR="build/diagnostics/utp"
+          mkdir -p "$REPORT_DIR"
+          ONLINE_LOG="$REPORT_DIR/online-gradle.log"
+          OFFLINE_LOG="$REPORT_DIR/offline-gradle.log"
+          ORIGINAL_HOSTS="$RUNNER_TEMP/utp-diagnostics-hosts.original"
+          sudo cp -p /etc/hosts "$ORIGINAL_HOSTS"
+
+          restore_hosts() {
+            local status=$?
+            if ! sudo cp -p "$ORIGINAL_HOSTS" /etc/hosts; then
+              echo "::error::Could not restore the original /etc/hosts file."
+              status=1
+            fi
+            exit "$status"
+          }
+          trap restore_hosts EXIT
+
+          # A proxy would bypass /etc/hosts, so refuse an unverifiable network test.
+          for variable in HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy; do
+            if [[ -n "${!variable:-}" ]]; then
+              echo "::error::Proxy variable $variable is set; refusing an unverifiable host-block test."
+              exit 1
+            fi
+          done
+          for options_variable in JAVA_TOOL_OPTIONS JDK_JAVA_OPTIONS _JAVA_OPTIONS GRADLE_OPTS; do
+            if [[ "${!options_variable:-}" =~ -D(https?\.proxyHost|socksProxyHost)= ]]; then
+              echo "::error::$options_variable contains a JVM proxy setting."
+              exit 1
+            fi
+          done
+          for properties_file in "$HOME/.gradle/gradle.properties" "$GITHUB_WORKSPACE/gradle.properties"; do
+            if [[ -f "$properties_file" ]] && grep -Eiq '^[[:space:]]*systemProp\.(https?\.proxyHost|socksProxyHost)[[:space:]]*=' "$properties_file"; then
+              echo "::error::$properties_file configures a proxy."
+              exit 1
+            fi
+          done
+
+          printf '\n127.0.0.1 repo.maven.apache.org repo1.maven.org\n' | sudo tee -a /etc/hosts >/dev/null
+          export NO_PROXY="*"
+          export no_proxy="*"
+
+          for host in repo.maven.apache.org repo1.maven.org; do
+            resolved="$(getent ahostsv4 "$host" | awk '{print $1}' | sort -u)"
+            if [[ "$resolved" != "127.0.0.1" ]]; then
+              echo "::error::$host was not blocked by /etc/hosts (resolved: ${resolved:-none})."
+              exit 1
+            fi
+            if curl --noproxy '*' --connect-timeout 2 --max-time 3 -sSI "https://$host/maven2/org/junit/platform/junit-platform-launcher/1.13.3/junit-platform-launcher-1.13.3.pom" >/dev/null 2>&1; then
+              echo "::error::$host remained reachable despite the hosts-file block."
+              exit 1
+            fi
+            echo "UTP_NETWORK_BLOCKED $host -> $resolved"
+          done
+
+          set +e
+          UTP_DIAGNOSTICS_PHASE=online gradle --no-daemon --console=plain --info --refresh-dependencies \
+            -I .github/scripts/resolve-utp.init.gradle.kts help >"$ONLINE_LOG" 2>&1
+          online_status=$?
+          set -e
+          cat "$ONLINE_LOG"
+          if (( online_status != 0 )); then
+            echo "::error::Online UTP dependency resolution failed (exit $online_status). Offline resolution will not run."
+            exit "$online_status"
+          fi
+          grep -Fq "UTP_DIAGNOSTICS_PHASE=online" "$ONLINE_LOG"
+          grep -Fq "UTP_DIAGNOSTICS: all required artifacts verified" "$ONLINE_LOG"
+
+          for artifact_path in \
+            "org/junit/platform/junit-platform-launcher/1.13.3/junit-platform-launcher-1.13.3.jar" \
+            "org/junit/platform/junit-platform-engine/1.13.3/junit-platform-engine-1.13.3.jar" \
+            "org/jetbrains/kotlin/kotlin-stdlib/2.2.10/kotlin-stdlib-2.2.10.jar"; do
+            if ! grep -Fq "https://maven-central.storage-download.googleapis.com/maven2/$artifact_path" "$ONLINE_LOG"; then
+              echo "::error::No Gradle download record proves that $artifact_path came from the configured Maven Central mirror."
+              exit 1
+            fi
+          done
+
+          if grep -Eiq 'https?://(repo\.maven\.apache\.org|repo1\.maven\.org)' "$ONLINE_LOG"; then
+            echo "::error::The online Gradle log contains a direct Maven Central host reference."
+            exit 1
+          fi
+          if grep -Eiq 'status code 429|HTTP 429|Too Many Requests' "$ONLINE_LOG"; then
+            echo "::error::The online Gradle log contains an HTTP 429 response."
+            exit 1
+          fi
+
+          set +e
+          UTP_DIAGNOSTICS_PHASE=offline gradle --no-daemon --offline --console=plain --info \
+            -I .github/scripts/resolve-utp.init.gradle.kts help >"$OFFLINE_LOG" 2>&1
+          offline_status=$?
+          set -e
+          cat "$OFFLINE_LOG"
+          if (( offline_status != 0 )); then
+            echo "::error::Offline UTP dependency resolution failed (exit $offline_status)."
+            exit "$offline_status"
+          fi
+          grep -Fq "UTP_DIAGNOSTICS_PHASE=offline" "$OFFLINE_LOG"
+          grep -Fq "UTP_DIAGNOSTICS: all required artifacts verified" "$OFFLINE_LOG"
+
+          grep '^UTP_COMPONENT' "$ONLINE_LOG" >"$REPORT_DIR/online-components.txt"
+          grep '^UTP_COMPONENT' "$OFFLINE_LOG" >"$REPORT_DIR/offline-components.txt"
+          grep '^UTP_ARTIFACT' "$ONLINE_LOG" >"$REPORT_DIR/online-artifacts.txt"
+          grep '^UTP_ARTIFACT' "$OFFLINE_LOG" >"$REPORT_DIR/offline-artifacts.txt"
+          test -s "$REPORT_DIR/online-components.txt"
+          test -s "$REPORT_DIR/online-artifacts.txt"
+          cmp "$REPORT_DIR/online-components.txt" "$REPORT_DIR/offline-components.txt"
+          cmp "$REPORT_DIR/online-artifacts.txt" "$REPORT_DIR/offline-artifacts.txt"
+
+          {
+            echo "UTP online/offline dependency manifests are identical."
+            echo "Resolved components: $(wc -l < "$REPORT_DIR/online-components.txt")"
+            echo "Resolved artifact files: $(wc -l < "$REPORT_DIR/online-artifacts.txt")"
+            echo "Maven Central direct hosts blocked and mirror download URLs verified."
+          } | tee "$REPORT_DIR/acceptance-summary.txt"
+
+      - name: Upload UTP diagnostic evidence
+        if: always()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: utp-dependency-diagnostics-${{ github.run_number }}-${{ github.run_attempt }}
+          path: build/diagnostics/utp/
+          if-no-files-found: warn
+          retention-days: 14
+
   build:
+    if: ${{ !inputs.utp_diagnostics_only }}
     name: Build debug APK
     runs-on: ubuntu-24.04
 
@@ -29,37 +196,6 @@ jobs:
         with:
           gradle-version: "9.9.3"
           cache-read-only: ${{ github.ref != 'refs/heads/phase8_3-b2-4-drafts-session' && github.ref != 'refs/heads/main' }}
-
-      - name: Configure bounded HTTP 429 retry
-        shell: bash
-        run: |
-          cat > "$RUNNER_TEMP/gradle-429-retry.sh" <<'RETRY_SCRIPT'
-          #!/usr/bin/env bash
-          set -euo pipefail
-          max_attempts=4
-          for ((attempt = 1; attempt <= max_attempts; attempt++)); do
-            log_file="$RUNNER_TEMP/gradle-429-attempt-${attempt}.log"
-            status=0
-            set +e
-            gradle --no-daemon --console=plain "$@" 2>&1 | tee "$log_file"
-            status=${PIPESTATUS[0]}
-            set -e
-            if (( status == 0 )); then
-              exit 0
-            fi
-            if ! grep -Eiq 'status code 429|HTTP 429|Too Many Requests' "$log_file"; then
-              exit "$status"
-            fi
-            if (( attempt == max_attempts )); then
-              echo "::error::Gradle still received HTTP 429 after ${max_attempts} attempts."
-              exit "$status"
-            fi
-            delay_seconds=$((attempt * 15))
-            echo "::warning::Gradle received HTTP 429; retrying in ${delay_seconds}s (attempt $((attempt + 1))/${max_attempts})."
-            sleep "$delay_seconds"
-          done
-          RETRY_SCRIPT
-          chmod 700 "$RUNNER_TEMP/gradle-429-retry.sh"
 
       - name: Verify selected Gradle version
         shell: bash
@@ -104,7 +240,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Build debug APK
-        run: $RUNNER_TEMP/gradle-429-retry.sh :app:testDebugUnitTest :app:assembleDebug :app:assembleDebugAndroidTest
+        run: gradle --no-daemon --console=plain :app:testDebugUnitTest :app:assembleDebug :app:assembleDebugAndroidTest
 
       - name: Summarize JVM test results
         if: always()
@@ -228,6 +364,7 @@ jobs:
           retention-days: 14
 
   instrumented:
+    if: ${{ !inputs.utp_diagnostics_only }}
     name: Instrumentation (API 29 then API 30)
     needs: build
     runs-on: ubuntu-24.04
@@ -257,37 +394,6 @@ jobs:
         with:
           gradle-version: "9.9.3"
           cache-read-only: ${{ github.ref != 'refs/heads/phase8_3-b2-4-drafts-session' }}
-
-      - name: Configure bounded HTTP 429 retry
-        shell: bash
-        run: |
-          cat > "$RUNNER_TEMP/gradle-429-retry.sh" <<'RETRY_SCRIPT'
-          #!/usr/bin/env bash
-          set -euo pipefail
-          max_attempts=4
-          for ((attempt = 1; attempt <= max_attempts; attempt++)); do
-            log_file="$RUNNER_TEMP/gradle-429-attempt-${attempt}.log"
-            status=0
-            set +e
-            gradle --no-daemon --console=plain "$@" 2>&1 | tee "$log_file"
-            status=${PIPESTATUS[0]}
-            set -e
-            if (( status == 0 )); then
-              exit 0
-            fi
-            if ! grep -Eiq 'status code 429|HTTP 429|Too Many Requests' "$log_file"; then
-              exit "$status"
-            fi
-            if (( attempt == max_attempts )); then
-              echo "::error::Gradle still received HTTP 429 after ${max_attempts} attempts."
-              exit "$status"
-            fi
-            delay_seconds=$((attempt * 15))
-            echo "::warning::Gradle received HTTP 429; retrying in ${delay_seconds}s (attempt $((attempt + 1))/${max_attempts})."
-            sleep "$delay_seconds"
-          done
-          RETRY_SCRIPT
-          chmod 700 "$RUNNER_TEMP/gradle-429-retry.sh"
 
       - name: Configure per-API instrumentation report collector
         shell: bash
@@ -431,7 +537,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Compile instrumentation tests before booting the emulator
-        run: $RUNNER_TEMP/gradle-429-retry.sh :app:assembleDebugAndroidTest
+        run: gradle --no-daemon --console=plain :app:assembleDebugAndroidTest
 
       - name: Enable KVM
         run: |
@@ -450,7 +556,7 @@ jobs:
           target: default
           arch: x86_64
           disable-animations: true
-          script: $RUNNER_TEMP/gradle-429-retry.sh :app:connectedDebugAndroidTest
+          script: gradle --no-daemon --console=plain :app:connectedDebugAndroidTest
 
       - name: Diagnostics after failed API 29 run
         if: always() && steps.api29.outcome == 'failure'
@@ -502,7 +608,7 @@ jobs:
           target: default
           arch: x86_64
           disable-animations: true
-          script: $RUNNER_TEMP/gradle-429-retry.sh :app:connectedDebugAndroidTest
+          script: gradle --no-daemon --console=plain :app:connectedDebugAndroidTest
 
       - name: Diagnostics after failed API 30 run
         if: always() && steps.api30.outcome == 'failure'
@@ -615,7 +721,7 @@ jobs:
   signed-apk:
     name: Build and verify permanent-signed debug APK
     # Signing secrets and tag-write permission are restricted to a manual dispatch on this branch.
-    if: github.ref == 'refs/heads/phase8_3-b2-4-drafts-session' && github.event_name == 'workflow_dispatch'
+    if: ${{ github.ref == 'refs/heads/phase8_3-b2-4-drafts-session' && github.event_name == 'workflow_dispatch' && !inputs.utp_diagnostics_only }}
     needs: [build, instrumented]
     runs-on: ubuntu-24.04
     concurrency:
@@ -642,37 +748,6 @@ jobs:
         with:
           gradle-version: "9.9.3"
           cache-read-only: ${{ github.ref != 'refs/heads/phase8_3-b2-4-drafts-session' && github.ref != 'refs/heads/main' }}
-
-      - name: Configure bounded HTTP 429 retry
-        shell: bash
-        run: |
-          cat > "$RUNNER_TEMP/gradle-429-retry.sh" <<'RETRY_SCRIPT'
-          #!/usr/bin/env bash
-          set -euo pipefail
-          max_attempts=4
-          for ((attempt = 1; attempt <= max_attempts; attempt++)); do
-            log_file="$RUNNER_TEMP/gradle-429-attempt-${attempt}.log"
-            status=0
-            set +e
-            gradle --no-daemon --console=plain "$@" 2>&1 | tee "$log_file"
-            status=${PIPESTATUS[0]}
-            set -e
-            if (( status == 0 )); then
-              exit 0
-            fi
-            if ! grep -Eiq 'status code 429|HTTP 429|Too Many Requests' "$log_file"; then
-              exit "$status"
-            fi
-            if (( attempt == max_attempts )); then
-              echo "::error::Gradle still received HTTP 429 after ${max_attempts} attempts."
-              exit "$status"
-            fi
-            delay_seconds=$((attempt * 15))
-            echo "::warning::Gradle received HTTP 429; retrying in ${delay_seconds}s (attempt $((attempt + 1))/${max_attempts})."
-            sleep "$delay_seconds"
-          done
-          RETRY_SCRIPT
-          chmod 700 "$RUNNER_TEMP/gradle-429-retry.sh"
 
       - name: Set up Android SDK
         uses: android-actions/setup-android@v4
@@ -783,7 +858,7 @@ jobs:
           ANDROID_KEYSTORE_PATH: ${{ runner.temp }}/arabic-smart-keyboard-permanent.jks
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-        run: $RUNNER_TEMP/gradle-429-retry.sh :app:assembleDebug
+        run: gradle --no-daemon --console=plain :app:assembleDebug
 
       - name: Verify APK signature, certificate, package, and version
         shell: bash
