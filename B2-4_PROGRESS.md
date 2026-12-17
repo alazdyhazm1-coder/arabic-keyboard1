@@ -432,3 +432,9 @@ JVM:
 - Do not weaken or delete regression tests to hide failures.
 - Never delete a plaintext migration source before encrypted copy read-back and verification.
 - Do not announce B2-4 complete or create a final ZIP until W3 and W4 are accepted.
+
+
+## Final package artifact
+- `B2-4_FINAL_PATCH.zip` contains the 30 repository paths changed relative to the accepted baseline.
+- SHA-256: `8fef908fdd6dda8449b93cca57e0070d3848383943c534242c6c6ecff3e4eda1` (467527 bytes).
+- `B2-4_FINAL_REPORT.md` is separate and is not included in the ZIP.

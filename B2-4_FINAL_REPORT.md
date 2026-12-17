@@ -70,3 +70,11 @@ Actions run [49910085612](https://github.com/alazdyhazm1-coder/arabic-keyboard1/
 - لم يُنشأ فرع بديل، ولم يحدث دمج، ولم يبدأ B2-5.
 
 **الخلاصة:** W1 وW2 وW3 وW4 مقبولة؛ B2-4 مغلقة ضمن النطاق المتفق عليه. ملف ZIP النهائي يحتوي فقط الملفات الثلاثين الجديدة أو المعدّلة قياسًا إلى نقطة الأساس، دون .git أو ملفات بناء أو APK أو مفاتيح توقيع أو سجلات Actions أو التقرير النهائي المستقل.
+
+
+## Final patch archive
+- File: `B2-4_FINAL_PATCH.zip`
+- Contents: exactly 30 added/modified repository paths compared with baseline `110e757ff0a8e0fb3ac54696807be2eb17ac5c8b`; no deleted paths.
+- SHA-256: `8fef908fdd6dda8449b93cca57e0070d3848383943c534242c6c6ecff3e4eda1`
+- Archive size: 467527 bytes.
+- The report and archive itself are outside the archive.
