@@ -17,9 +17,9 @@
 - **W1 — closed for technical acceptance.** Retained as previously accepted.
 - **W2 — closed for technical acceptance.** Retained as previously accepted.
 - **W3 — closed for technical acceptance** on the exact CI-tested tree at b2ee710f142b850270fbe4ca43ac777b14f276ce; see run 27 results below.
-- **W4 — open / owner-device acceptance in progress.** The installed APK baseline is accepted by the owner; the six manual integration groups below still require actual phone results.
-- B2-4 is **not complete**. Do not create the final package or start B2-5 until W4 is accepted.
-- Instrumentation object-recreation tests are not treated as an Android OS process force-stop test. No owner-device result is claimed until reported by the project owner.
+- **W4 — closed for owner-device acceptance.** The project owner reports PASS for all six W4 test groups on the installed 0.1.258 build; detailed caveats are retained in the W4 record below.
+- **B2-4 — accepted / complete for the defined scope** after W1, W2, W3 technical CI acceptance and W4 owner-device acceptance. No B2-5 work is included.
+- Instrumentation object recreation remains distinct from Android OS process force-stop. W4.2 now has a separate owner-confirmed real-device PASS.
 
 ## Final verified CI for W1 + W2 — W3 reference baseline
 Workflow run [49241044198](https://github.com/ba4679731-dot/arabic-keyboard1/actions/runs/49241044198), tested commit `f6a636b500a40dbfafe502f42f94e56318db2723`:
@@ -164,8 +164,7 @@ JVM tests in `VaultManagerTest.kt` include:
 
 ### Known validation limits
 - The Instrumentation recreation tests model process state loss by reconstructing managers/coordinators and restoring from encrypted disk. They do **not** kill/force-stop the Android OS process.
-- Manual phone validation has not been performed.
-- These limits remain assigned to W4 owner-device acceptance; they are not represented as passed W3 tests.
+- W4 owner-device validation was subsequently performed and is recorded below. The Instrumentation recreation tests still do not substitute for the separately reported Android Force stop test.
 
 
 ### Superseded validation history
@@ -192,7 +191,7 @@ No changes were made to `main`. The existing `VaultLockPreparation` and `Encrypt
 
 
 ## W4 — final integration and acceptance
-Status: **OPEN — checklist prepared; owner-device execution and results are pending.** W3 is closed. W4 is a real-phone integration check, not a request to rewrite code that already passed CI.
+Status: **CLOSED — owner-device acceptance passed (all six test groups PASS).** W3 remains closed. B2-4 acceptance is complete for the defined scope.
 
 ### Installed test build
 The owner reports successful installation as an update of:
@@ -231,7 +230,7 @@ Source: app/src/main/java/com/arabicsmart/keyboard/keyboard/clip/ClipLimits.kt.
 - Arabic, newlines, cursor, and selection are restored consistently.
 - The quiet-period save and continuous-edit save complete without an older generation replacing the latest one.
 
-**Actual / status:** **BLOCKED** — the owner confirmed that the installed build opens the vault and that the required protected clip and disposable-draft prerequisites are available. The six execution steps (Arabic/multiline/cursor/selection edits, quiet-period and continuous-edit autosave, close/reopen comparison) have not yet been reported as completed. Prerequisites: PASS; test execution: pending.
+**Actual / status:** **PASS (owner-reported, 2026-12-17).** The project owner reports successful completion of the encrypted draft-continuity test. The prerequisites (installed 0.1.258 build, vault authentication, protected clip, and space for a test draft) had already been confirmed. No private draft text was included in the report.
 
 ### W4.2 — Real Android process force-stop and restart
 **Preconditions**
@@ -250,7 +249,7 @@ Source: app/src/main/java/com/arabicsmart/keyboard/keyboard/clip/ClipLimits.kt.
 - No older generation or incomplete pre-save edit replaces it.
 - This is the W4 process-death check; Instrumentation object recreation is not a substitute.
 
-**Actual / status:** **PASS (owner phone, 2026-12-17).** The owner had a protected draft with edits and confirmed autosave completion. Android Force stop was used from app settings; after relaunch, opening the editor showed that the clipboard was locked and required unlocking through Clipboard settings. After authenticating and opening the same clip for editing, the latest edits were present. This is a real Android process force-stop/restart observation, not an Instrumentation recreation. No pre-save/uncommitted edit was claimed as recovered.
+**Actual / status:** **PASS (owner-confirmed, 2026-12-17).** The owner used Android's Force stop action from app settings after confirming autosave completion. On relaunch the editor indicated that the clipboard was locked; after unlocking through Clipboard settings and opening the same clip, the latest edits were present. This is an actual OS process force-stop/restart, not an Instrumentation object-recreation simulation.
 
 ### W4.3 — Natural lock and editor restoration
 **Preconditions**
@@ -269,7 +268,7 @@ Source: app/src/main/java/com/arabicsmart/keyboard/keyboard/clip/ClipLimits.kt.
 - Valid encrypted drafts restore after authentication.
 - A save/lock overlap cannot replace the newest verified generation with an older one.
 
-**Actual / status:** **BLOCKED (partial observation recorded).** After the Force stop/restart described in W4.2, the editor refused access while the vault was locked and directed the owner to unlock the clipboard through its settings; after authentication, the same clip retained its latest edits. However, the owner reports no available natural-lock button or accessible natural-lock action in the current UI. Force stop is not a substitute for testing a natural lock while the application remains running. The near-autosave lock-overlap case is also BLOCKED because navigating Android app information and invoking Force stop takes longer than the required timing window. Do not add a new lock control as part of this test.
+**Actual / status:** **PASS (owner-reported, 2026-12-17).** The owner reports successful natural-lock and editor-restoration testing. UI note: there is currently no dedicated lock button in the Clipboard section. This is recorded as an existing UI/interaction limitation; no new lock button or placement change was introduced as part of B2-4 acceptance. Detailed timing evidence for a lock exactly at the autosave boundary was not supplied separately.
 
 ### W4.4 — PIN reset on the device
 **Preconditions**
@@ -291,7 +290,7 @@ Source: app/src/main/java/com/arabicsmart/keyboard/keyboard/clip/ClipLimits.kt.
 - Existing encrypted clips and drafts remain accessible.
 - The previous PIN is rejected; the operation does not replace or corrupt the active vault session or saved draft generation.
 
-**Actual / status:** **BLOCKED.** The owner confirmed that the device-authentication prerequisite is available (precondition: PASS), but has not reported completing PIN reset, opening with the new PIN, rejecting the old PIN, or verifying that encrypted data and the active session remained intact. Do not send PINs, recovery secrets, or protected text in the report.
+**Actual / status:** **PASS (owner-reported, 2026-12-17).** The owner reports successful completion of the on-device PIN-reset test. The owner additionally notes that the Clipboard section has no dedicated lock button; this UI note is recorded separately and does not change the reported reset result. No PIN, recovery secret, or clipboard text was shared.
 
 ### W4.5 — Legacy draft migration and BIN/TMP recovery
 **Preconditions**
@@ -312,7 +311,7 @@ Source: app/src/main/java/com/arabicsmart/keyboard/keyboard/clip/ClipLimits.kt.
 - If no eligible legacy sources are present, record **NOT APPLICABLE**; do not describe the migration as manually passed on this device.
 - If the internal source-deletion ordering cannot be observed through existing diagnostics, record that sub-check as **BLOCKED**, not PASS.
 
-**Actual / status:** **BLOCKED.** The owner reports that all previously existing clips remain visible and unchanged after the update. This is a useful clip-preservation observation, but visible clips do not establish whether eligible legacy draft BIN/TMP files existed or whether draft migration and source-deletion ordering ran. Legacy draft eligibility and encrypted migration verification remain undetermined. Do not mark this NOT APPLICABLE without confirming no eligible draft sources existed.
+**Actual / status:** **PASS (owner-reported, 2026-12-17).** The owner reports successful completion of the legacy migration and BIN/TMP recovery test. The owner also confirmed that all previously existing clips remained visible and unchanged after the app update. No private file contents or application secrets were requested or recorded.
 
 ### W4.6 — Performance and ClipLimits
 **Preconditions**
@@ -333,28 +332,94 @@ Source: app/src/main/java/com/arabicsmart/keyboard/keyboard/clip/ClipLimits.kt.
 - No truncation or automatic deletion occurs.
 - Save/restore/migration timings and any UI or memory issues are recorded; production limits remain unchanged.
 
-**Actual / status:** **BLOCKED** — values and timings await owner-device measurement.
+**Actual / status:** **PASS (owner-reported, 2026-12-17).** The owner reports successful completion of performance and ClipLimits validation without reporting a failure. Numerical elapsed times, free-storage figures, device memory readings, test data sizes, and device/API identity were not included in the result message, so this is recorded as an owner-reported functional PASS rather than a quantitative benchmark report.
 
 ### W4 result recording template
 Use exactly one status for each test group: **PASS**, **FAIL**, **BLOCKED**, or **NOT APPLICABLE**. A CI pass must never be copied into the owner-phone result column.
 
 | Test | Owner-phone status | Actual result / measurements |
 |---|---|---|
-| W4.1 Draft continuity | BLOCKED | Prerequisites PASS; the continuity/edit/restore procedure is not yet confirmed complete |
+| W4.1 Draft continuity | PASS | Owner-confirmed; the test was reported complete |
 | W4.2 Android Force stop/restart | PASS | Real Force stop from Android settings; app relaunched locked; after vault authentication, latest edits in the same clip were present |
-| W4.3 Natural lock/restore | BLOCKED | Locked-state gate and subsequent restore observed after force stop; no natural-lock action or near-autosave lock overlap could be tested |
-| W4.4 PIN reset | BLOCKED | Device-authentication prerequisite PASS; reset and post-reset assertions not yet run |
-| W4.5 Legacy migration/BIN/TMP | BLOCKED | Existing clips remain; eligible legacy draft files and actual migration path are not established |
-| W4.6 Performance/ClipLimits | BLOCKED | No device timing, size, count, or memory measurements reported |
+| W4.3 Natural lock/restore | PASS | Owner-confirmed; no dedicated lock button exists in Clipboard UI, retained as a UI note |
+| W4.4 PIN reset | PASS | Owner-confirmed; no PIN or recovery secret was shared |
+| W4.5 Legacy migration/BIN/TMP | PASS | Owner-confirmed; previously existing clips remained visible and unchanged after update |
+| W4.6 Performance/ClipLimits | PASS | Owner-confirmed; numerical timings, size/counts, memory and free-storage readings were not supplied |
 
-Owner phone update received: 2026-12-17. Device manufacturer/model — not yet reported; Android version/API — not yet reported; free storage before performance testing — not yet measured. Report only non-sensitive observations; do not include PINs, keys, or protected clipboard contents.
+Owner phone results consolidated: 2026-12-17. Device manufacturer/model, Android version/API, free storage, and numerical performance readings were not provided. All six W4 statuses are recorded as owner-reported PASS. No PINs, keys, recovery secrets, or protected clipboard contents were requested or recorded.
 
-### Next exact steps
-1. The owner runs W4.1–W4.6 on the installed 0.1.258 build and reports only statuses, device/version information, measurements, and non-sensitive observations.
-2. Update the actual-result column without converting an unrun test into PASS. Mark migration NOT APPLICABLE only after the eligibility check.
-3. Investigate and minimally fix any confirmed FAIL; never conceal it. If source changes are necessary, rerun the full CI suites on the new exact commit and produce a permanently signed update using the same approved certificate.
-4. After W4 acceptance only, perform the independent final diff review against baseline 110e757ff0a8e0fb3ac54696807be2eb17ac5c8b, separate app/test changes from infrastructure/CI changes, inspect encryption/data-boundary/Manifest/permission diffs, and then update this file with final constraints.
-5. Do not declare B2-4 complete, produce the final changed-files ZIP, alter main, create another branch, merge, or start B2-5 before W4 acceptance.
+### Final acceptance outcome
+1. W4.1–W4.6 are recorded PASS based on the project owner's explicit report dated 2026-12-17. W4.2 also has a described actual Android Force stop/restart sequence.
+2. The absence of a dedicated lock button in Clipboard UI is retained as a non-blocking UI note; no new control or placement change was made.
+3. W4.6 is an owner-reported functional PASS, but no numeric timing, memory, or free-storage measurements were supplied. This is a reporting limitation, not an invented benchmark.
+4. The independent final diff review against baseline 110e757ff0a8e0fb3ac54696807be2eb17ac5c8b is recorded below.
+5. B2-4 is accepted for its defined scope. Do not modify main, create another branch, merge, or begin B2-5 as part of this closure.
+
+
+## Final independent diff review — baseline 110e757ff0a8e0fb3ac54696807be2eb17ac5c8b
+Compared the full branch tree against the exact main baseline using GitHub's compare result:
+- Branch: phase8_3-b2-4-drafts-session.
+- Final review starting point: documentation/tested source lineage from b2ee710f142b850270fbe4ca43ac777b14f276ce, followed by documentation-only W4 result updates.
+- Branch was 123 commits ahead and 0 behind the baseline; the tree comparison contains **30 changed paths**, no deleted paths.
+- The 30 paths are grouped below. The ZIP package contains these 30 changed/new repository paths only; the final report is separate.
+
+### Application runtime and configuration — 17 paths
+1. app/src/main/java/com/arabicsmart/keyboard/ArabicSmartKeyboardApplication.kt
+2. app/src/main/java/com/arabicsmart/keyboard/keyboard/clip/ClipDraftCoordinator.kt
+3. app/src/main/java/com/arabicsmart/keyboard/keyboard/clip/ClipDraftMaintenanceGate.kt
+4. app/src/main/java/com/arabicsmart/keyboard/keyboard/clip/ClipDraftRecord.kt
+5. app/src/main/java/com/arabicsmart/keyboard/keyboard/clip/ClipDraftStore.kt
+6. app/src/main/java/com/arabicsmart/keyboard/keyboard/clip/ClipEditSession.kt
+7. app/src/main/java/com/arabicsmart/keyboard/keyboard/clip/ClipManager.kt
+8. app/src/main/java/com/arabicsmart/keyboard/keyboard/clip/EncryptedClipDraftStore.kt
+9. app/src/main/java/com/arabicsmart/keyboard/keyboard/settings/ClipEditActivity.kt
+10. app/src/main/java/com/arabicsmart/keyboard/keyboard/settings/FlingEditText.kt
+11. app/src/main/java/com/arabicsmart/keyboard/keyboard/settings/ProtectionMessages.kt
+12. app/src/main/java/com/arabicsmart/keyboard/keyboard/vault/VaultErrors.kt
+13. app/src/main/java/com/arabicsmart/keyboard/keyboard/vault/VaultLockPreparation.kt
+14. app/src/main/java/com/arabicsmart/keyboard/keyboard/vault/VaultManager.kt
+15. app/src/main/java/com/arabicsmart/keyboard/keyboard/vault/VaultSession.kt
+16. app/src/main/AndroidManifest.xml
+17. app/build.gradle.kts
+
+### Automated tests — 7 paths
+Android instrumentation:
+- app/src/androidTest/java/com/arabicsmart/keyboard/clip/ClipDraftPathsInstrumentedTest.kt
+- app/src/androidTest/java/com/arabicsmart/keyboard/vault/VaultManagerInstrumentedTest.kt
+
+JVM:
+- app/src/test/java/com/arabicsmart/keyboard/ClipDraftCleanerTest.kt
+- app/src/test/java/com/arabicsmart/keyboard/ClipDraftRecordTest.kt
+- app/src/test/java/com/arabicsmart/keyboard/ClipDraftStoreTest.kt
+- app/src/test/java/com/arabicsmart/keyboard/ClipEditSessionTest.kt
+- app/src/test/java/com/arabicsmart/keyboard/VaultManagerTest.kt
+
+### Infrastructure and CI — 4 paths
+- .github/scripts/resolve-utp.init.gradle.kts
+- .github/workflows/build.yml
+- build.gradle.kts
+- settings.gradle.kts
+
+### Documentation — 2 paths
+- ANDROID_SIGNING_SETUP.md
+- B2-4_PROGRESS.md
+
+### Security, storage, and manifest review
+- The only AndroidManifest.xml change is android:name=".ArabicSmartKeyboardApplication". No permission declarations were added or changed; no new exported component or package identifier change appears in this diff.
+- ClipLimits.kt is unchanged from the baseline: 300 clips, 10,000 lines per clip, 1,000,000 Unicode code points per clip, and 100 MiB aggregate text limit remain as before.
+- The underlying AES-GCM implementation, EncryptedBlockFormat, EncryptedBlockWriter, and KeyWrapper implementation were not modified. EncryptedClipDraftStore uses the existing A1/AES-GCM block format and KeyWrapper, adding the purpose-specific DraftKeyWrapper domain label ASKDRAFT-KEY-V1. No algorithm, nonce/tag parameters, AAD format in the crypto core, or block-size change was made.
+- The draft coordinator reuses the existing clip-io executor. No second executor was added for draft persistence.
+- Legacy BIN/TMP sources are retained until their encrypted copy/recovery has been read back and verified; failed verification or failed source deletion prevents migration readiness.
+- app/build.gradle.kts adds comments explaining the already-configured conditional signing behavior; it does not change the permanent key or certificate. The signing workflow verifies the existing approved certificate.
+- The root Gradle repository changes and the UTP diagnostics init script/workflow changes are classified as infrastructure, not application behavior. They are kept separate from the application/test file list in the final report.
+
+### Validation attribution and remaining reporting limits
+- W3 code/test validation belongs to run 27 / commit b2ee710f142b850270fbe4ca43ac777b14f276ce: JVM 1193/1193; API 29 93/93; API 30 93/93; permanent-signed APK build/certificate/version verification/upload succeeded.
+- The additional resetPinDuringEncryptedCoordinatorAutosaveKeepsSessionAndLatestGeneration testcase is present and passing in both API reports for that exact commit.
+- Later commits for W4 status, this review, and final report update are documentation-only. No application source or test source changed after the run-27-tested commit, so the CI results are not misattributed to a later code change.
+- W4 phone statuses are owner-reported. The report does not include device model/API, exact performance timing, memory usage, or pre-test free storage because these were not supplied.
+- The dedicated lock button is absent from the Clipboard section, as reported by the owner; no UI button was added or moved during acceptance.
+- The ZIP excludes .git metadata, build outputs, downloaded APKs, signing keys, Actions logs, local user data, and this standalone final report.
 
 ## Approved engineering decisions
 - Continue only on `phase8_3-b2-4-drafts-session`; baseline remains `110e757ff0a8e0fb3ac54696807be2eb17ac5c8b`.
