@@ -1,24 +1,25 @@
 # B2-4 Progress
 
+
 ## Repository and branch
-- Repository: `ba4679731-dot/arabic-keyboard1`
-- Active branch: `phase8_3-b2-4-drafts-session`
-- Baseline: `110e757ff0a8e0fb3ac54696807be2eb17ac5c8b`
-- W1/W2 tested implementation HEAD: `f6a636b500a40dbfafe502f42f94e56318db2723`.
-- W3 core implementation/test HEAD with a successful full CI run: `f1f68cefbe431d155d4ba18420e91501b5f8f9d8`.
-- W3 follow-up source/test HEAD: `4de2c71a7910a6d8d9d3898df45569813ab34ddf` (adds an end-to-end encrypted-coordinator Autosave during `resetPin` test; its CI run is pending runner availability).
-- W3 documentation closure commit: `d26c05de5b0bab58cc9bdc531b1ba1cee134adde`; subsequent runner-note documentation commit: `5e52076dd889e30b9caaf0199ab004c7e6adfcc7`.
-- At the fully tested core HEAD: **97 commits ahead, 0 behind**; at current follow-up source/test HEAD: **100 commits ahead, 0 behind** versus baseline.
-- Verified `main` HEAD remains exactly `110e757ff0a8e0fb3ac54696807be2eb17ac5c8b`.
-- W3 core paths passed the full suite on `f1f68ce`; final W3 acceptance remains open until the additional resetPin/Autosave integration test at `4de2c71` is executed successfully.
-- No replacement branch exists; no B2-5 work has started.
+- Repository: alazdyhazm1-coder/arabic-keyboard1 (working mirror; the original repository is out of scope).
+- Active branch: phase8_3-b2-4-drafts-session.
+- Required comparison baseline: 110e757ff0a8e0fb3ac54696807be2eb17ac5c8b.
+- W3 full CI validation commit: b2ee710f142b850270fbe4ca43ac777b14f276ce.
+- W3 acceptance workflow: run 27, https://github.com/alazdyhazm1-coder/arabic-keyboard1/actions/runs/49910085612, event workflow_dispatch, conclusion success.
+- The W3 follow-up resetPin/Autosave test is included and passed in both API 29 and API 30 XML reports; do not attribute this result to any earlier commit.
+- Owner-confirmed installed update for W4: versionName 0.1.258, versionCode 100258, applicationId com.arabicsmart.keyboard, permanent certificate SHA-256 5284b49d28dd510904cd19c4740c721009a7054d99923e6cbd777c9cc4e5fffb.
+- W4 APK artifact: arabic-smart-keyboard-signed-apk-27-1 (artifact ID 17051743032).
+- main remains 110e757ff0a8e0fb3ac54696807be2eb17ac5c8b. No alternate branch, merge, or B2-5 work is in scope.
+
 
 ## Overall B2-4 status
-- **W1 — closed for technical acceptance.**
-- **W2 — closed for technical acceptance.**
-- **W3 — in progress / final acceptance pending.** Core vault-lock integration passed all three CI jobs on `f1f68cefbe431d155d4ba18420e91501b5f8f9d8`; a follow-up end-to-end resetPin/Autosave race test was added at `4de2c71a7910a6d8d9d3898df45569813ab34ddf`, but Actions has not assigned runners to validate that new head.
-- W4 final integration/owner-device acceptance has **not started** and remains open. B2-4 must not be announced as fully complete until W3 and W4 pass.
-- No manual phone test or literal Android force-stop test is claimed.
+- **W1 — closed for technical acceptance.** Retained as previously accepted.
+- **W2 — closed for technical acceptance.** Retained as previously accepted.
+- **W3 — closed for technical acceptance** on the exact CI-tested tree at b2ee710f142b850270fbe4ca43ac777b14f276ce; see run 27 results below.
+- **W4 — open / owner-device acceptance in progress.** The installed APK baseline is accepted by the owner; the six manual integration groups below still require actual phone results.
+- B2-4 is **not complete**. Do not create the final package or start B2-5 until W4 is accepted.
+- Instrumentation object-recreation tests are not treated as an Android OS process force-stop test. No owner-device result is claimed until reported by the project owner.
 
 ## Final verified CI for W1 + W2 — W3 reference baseline
 Workflow run [49241044198](https://github.com/ba4679731-dot/arabic-keyboard1/actions/runs/49241044198), tested commit `f6a636b500a40dbfafe502f42f94e56318db2723`:
@@ -92,18 +93,35 @@ Key W2 files exercised:
 - `app/src/main/java/com/arabicsmart/keyboard/keyboard/clip/EncryptedClipDraftStore.kt`
 - `app/src/main/java/com/arabicsmart/keyboard/ArabicSmartKeyboardApplication.kt`
 
-## W3 — vault lock / restore integration
-Status: **in progress; core CI passed on `f1f68cefbe431d155d4ba18420e91501b5f8f9d8`, but final acceptance awaits the additional resetPin/Autosave integration test at `4de2c71a7910a6d8d9d3898df45569813ab34ddf`.**
 
-### Verified CI
-Workflow run [49249431058](https://github.com/ba4679731-dot/arabic-keyboard1/actions/runs/49249431058), tested source HEAD `f1f68cefbe431d155d4ba18420e91501b5f8f9d8`:
-- Build debug APK, APK existence, signature verification, and artifact upload: **success**.
-- JVM: **1193 tests, 1193 passed, 0 failures, 0 errors, 0 skipped**.
-- Instrumentation API 29: **92 tests, 92 passed, 0 failures, 0 errors, 0 skipped**.
-- Instrumentation API 30: **92 tests, 92 passed, 0 failures, 0 errors, 0 skipped**.
-- All three Actions jobs completed with `success`.
-- APK SHA-256: `998063da5bbfa032e5bc52bb05a9356e494b5af1215ae40cf1680c1701ff1862`.
-- Signing certificate SHA-256: `5284b49d28dd510904cd19c4740c721009a7054d99923e6cbd777c9cc4e5fffb`.
+## W3 — vault lock / restore integration
+Status: **CLOSED — technical acceptance passed** on commit b2ee710f142b850270fbe4ca43ac777b14f276ce.
+
+### Verified CI — workflow run 27
+Workflow: [49910085612](https://github.com/alazdyhazm1-coder/arabic-keyboard1/actions/runs/49910085612)  
+Repository: alazdyhazm1-coder/arabic-keyboard1  
+Branch: phase8_3-b2-4-drafts-session  
+Event: workflow_dispatch  
+Head SHA: b2ee710f142b850270fbe4ca43ac777b14f276ce  
+Conclusion: success.
+
+| Suite / job | Result | Evidence |
+|---|---:|---|
+| JVM | 1193 / 1193 passed; 0 failures, 0 errors | Build debug APK job summary and JVM report artifact 17050158193 |
+| Instrumentation API 29 | 93 / 93 passed; 0 failures, 0 errors, 0 skipped | Report artifact 17051483767 |
+| Instrumentation API 30 | 93 / 93 passed; 0 failures, 0 errors, 0 skipped | Report artifact 17050678334 |
+| Permanent-signed APK build, certificate/package/version verification, upload | success | Signed APK artifact 17051743032 |
+
+The test resetPinDuringEncryptedCoordinatorAutosaveKeepsSessionAndLatestGeneration appears in the XML test case list for **both** API 29 and API 30, and each report records it as a passing testcase. The two report suites each contain 44 cases in VaultManagerInstrumentedTest; total instrumentation count per API is 93.
+
+The signing job verified the configured and output APK certificate against SHA-256 5284b49d28dd510904cd19c4740c721009a7054d99923e6cbd777c9cc4e5fffb, and checked applicationId com.arabicsmart.keyboard, versionName 0.1.258, and versionCode 100258 before upload. The owner subsequently confirmed that this APK installed successfully as an update over the previous installed version. This installation confirmation is an owner-reported fact, not an emulator result.
+
+Artifacts:
+- API 29 reports: instrumentation-reports-api-29-27-1, ID 17051483767, GitHub digest sha256:dd5611432f4907bc282845aff828b6b0c87c6bfa571c6832601b22c25412dfd2.
+- API 30 reports: instrumentation-reports-api-30-27-1, ID 17050678334, GitHub digest sha256:691d5cb34dc6ac8ac60732450dedddff808ca4be6eb137f4391c0f9eae15efb1.
+- Permanent-signed APK: arabic-smart-keyboard-signed-apk-27-1, ID 17051743032, GitHub digest sha256:c76e3eac473a7e2dd6fc172045adb093aaad6524c9af96d09f188e171db74727.
+
+W3 closes the technical CI acceptance gate. It does **not** close W4: device-level persistence after an actual Android force-stop, owner-phone lock/reset/migration behavior, and measured device performance remain manual acceptance items.
 
 ### Production changes
 Changes were limited to the vault/draft/editor integration:
@@ -136,23 +154,22 @@ JVM tests in `VaultManagerTest.kt` include:
 - `resetPinKeepsAutosaveCommitsAvailableAndRejectsNaturalLockUntilDone` and `resetPinRequestedDuringNaturalLockCannotReplaceSessionOrInvalidateItsLease`.
 - `emergencyCloseInvalidatesSessionAndRejectsEveryLaterDraftCommit` and `emergencyCloseInvalidatesAnOutstandingNaturalLockLeaseAndIgnoresLateCompletion`.
 
-### Follow-up resetPin / Autosave race test — validation pending
-- Added `resetPinDuringEncryptedCoordinatorAutosaveKeepsSessionAndLatestGeneration` at source/test HEAD `4de2c71a7910a6d8d9d3898df45569813ab34ddf`.
-- The test first persists generation 11 through `ClipDraftCoordinator` and `EncryptedClipDraftStore`, holds `resetPin` during its device-envelope operation, updates the editor to generation 12, and waits for the coordinator's scheduled one-second encrypted Autosave on the existing `clip-io` queue. It then reads the encrypted record before releasing `resetPin` and asserts the same `VaultSession` object remains active and generation 12 is preserved afterward.
-- The test is present in the current Instrumentation source (44 test methods in `VaultManagerInstrumentedTest.kt`) but **has not been executed or passed**.
-- Actions run [49252525763](https://github.com/ba4679731-dot/arabic-keyboard1/actions/runs/49252525763) targeted this exact HEAD. Both attempt 1 and retry attempt 2 failed before runner allocation: all three jobs report `runner_id=0`, no runner name, and zero executed steps. This is an infrastructure/runner-start failure, not a reported test assertion or compilation result; the test outcome remains unknown.
-- Earlier core W3 run [49249431058](https://github.com/ba4679731-dot/arabic-keyboard1/actions/runs/49249431058) remains successful for HEAD `f1f68ce` (1193/1193 JVM, 92/92 API 29, 92/92 API 30), but it predates this additional test and must not be presented as validation of `4de2c71`.
+
+### Follow-up resetPin / Autosave race test — PASS
+- Test: resetPinDuringEncryptedCoordinatorAutosaveKeepsSessionAndLatestGeneration.
+- Exact validated commit: b2ee710f142b850270fbe4ca43ac777b14f276ce.
+- API 29 report 17051483767: testcase present; suite has 93 tests, 0 failures, 0 errors, 0 skipped.
+- API 30 report 17050678334: testcase present; suite has 93 tests, 0 failures, 0 errors, 0 skipped.
+- The result is attributed to workflow run 27 / commit b2ee710f142b850270fbe4ca43ac777b14f276ce only. It must not be attributed to the older f1f68ce or 4de2c71 validation records.
 
 ### Known validation limits
 - The Instrumentation recreation tests model process state loss by reconstructing managers/coordinators and restoring from encrypted disk. They do **not** kill/force-stop the Android OS process.
 - Manual phone validation has not been performed.
 - These limits remain assigned to W4 owner-device acceptance; they are not represented as passed W3 tests.
 
-### Documentation-only closure commit and CI runner note
-- Documentation closure commit: `d26c05de5b0bab58cc9bdc531b1ba1cee134adde`, parent is the tested W3 source HEAD `f1f68cefbe431d155d4ba18420e91501b5f8f9d8`.
-- Its only changed path is `B2-4_PROGRESS.md`; it does not change production or test source.
-- Follow-up Actions run [49251257910](https://github.com/ba4679731-dot/arabic-keyboard1/actions/runs/49251257910) targeted the documentation-only HEAD but failed before any job obtained a runner: all three jobs ended within two seconds, had `runner_id=0`, and contained no executed steps. The run reached attempt 3 with the same no-runner outcome.
-- Therefore the W3 acceptance counts above are attributed to the full successful source/test run [49249431058](https://github.com/ba4679731-dot/arabic-keyboard1/actions/runs/49249431058) on `f1f68cefbe431d155d4ba18420e91501b5f8f9d8`, not to the documentation-only commit. The doc commit contains no code or test changes.
+
+### Superseded validation history
+Earlier notes in this file recorded the follow-up resetPin/Autosave test as pending because Actions had not allocated runners for earlier attempts. Those notes are superseded by workflow run 27. Run 27 executed the exact current validation commit b2ee710f142b850270fbe4ca43ac777b14f276ce and both emulator reports explicitly contain the test as passed.
 
 ### W3 source diff review
 Compared with the W3 reference baseline `f6a636b500a40dbfafe502f42f94e56318db2723`, the tested W3 source HEAD is **23 commits ahead, 0 behind**. The diff contains only:
@@ -167,26 +184,177 @@ Compared with the W3 reference baseline `f6a636b500a40dbfafe502f42f94e56318db272
 No changes were made to `main`. The existing `VaultLockPreparation` and `EncryptedClipDraftStore` contracts were reused; the W3 diff does not change their APIs or encryption format.
 
 
-### Current branch snapshot after follow-up test addition
-- Current branch HEAD: `4de2c71a7910a6d8d9d3898df45569813ab34ddf`.
-- Compared with the successful W3 core test HEAD `f1f68cefbe431d155d4ba18420e91501b5f8f9d8`, the only changed paths are `VaultManagerInstrumentedTest.kt` (one focused test plus helper executor injection) and this progress file.
-- Compared with the W3 reference baseline `f6a636b500a40dbfafe502f42f94e56318db2723`, current HEAD is 26 commits ahead, 0 behind. `main` remains `110e757ff0a8e0fb3ac54696807be2eb17ac5c8b`.
+
+### W3 accepted snapshot
+- W3 tested commit: b2ee710f142b850270fbe4ca43ac777b14f276ce.
+- W3 acceptance evidence: workflow run 27, JVM 1193/1193, API 29 93/93, API 30 93/93, permanent-signing verification and upload successful.
+- Both main and the original repository remain outside the scope of changes. main is still 110e757ff0a8e0fb3ac54696807be2eb17ac5c8b.
+
 
 ## W4 — final integration and acceptance
-Status: **not started as the final acceptance unit**.
+Status: **OPEN — checklist prepared; owner-device execution and results are pending.** W3 is closed. W4 is a real-phone integration check, not a request to rewrite code that already passed CI.
 
-Still required on final B2-4 HEAD:
-- Full JVM suite plus API 29 and API 30 instrumentation after W3 changes.
-- Android Keystore-backed migration, restore, lock, resetPin and restart scenarios.
-- Performance observations against existing `ClipLimits`.
-- Complete final diff review, APK artifact verification, technical report, changed-files-only ZIP and SHA-256.
-- Owner-side manual phone validation, including a literal process force-stop/restart. No manual phone validation is claimed here.
+### Installed test build
+The owner reports successful installation as an update of:
+- Artifact: arabic-smart-keyboard-signed-apk-27-1 (run 27, artifact ID 17051743032).
+- versionName: 0.1.258.
+- versionCode: 100258.
+- applicationId: com.arabicsmart.keyboard.
+- Permanent certificate SHA-256: 5284b49d28dd510904cd19c4740c721009a7054d99923e6cbd777c9cc4e5fffb.
+- Update installation: **PASS (owner-confirmed)**. This confirms the build/update baseline only; it is not a pass for the six W4 test groups.
 
-## Next exact steps
-1. W1 and W2 remain technically closed on their accepted tested heads; do not reopen them unless a later change causes a demonstrated regression.
-2. Complete CI execution for follow-up HEAD `4de2c71a7910a6d8d9d3898df45569813ab34ddf` when GitHub Actions can allocate runners. The full JVM, API 29, and API 30 suites must include the new resetPin/Autosave integration test.
-3. Only after that exact HEAD passes all three suites, record W3 as closed and provide the final W3 report for user review.
-4. W4 has not started; do not proceed to W4, announce B2-4 complete, create a final ZIP, modify `main`, create another branch, or start B2-5 until W3 is accepted and the user approves moving on.
+### ClipLimits — production values read from source
+Source: app/src/main/java/com/arabicsmart/keyboard/keyboard/clip/ClipLimits.kt.
+- Maximum clip count: **300**.
+- Maximum lines per clip: **10,000**.
+- Maximum Unicode code points per clip: **1,000,000**.
+- Maximum aggregate content bytes: **100 MiB = 104,857,600 bytes**.
+- checkPerClip enforces the line/code-point limits; checkCapacity considers clip count and aggregate bytes. The validation rejects excess; the source comment explicitly says there is no truncation or automatic deletion.
+- Do not change any production limit to make W4 pass. For large-data measurements, use disposable test content and proceed in stages. Do not fill the live vault or approach the aggregate byte ceiling unless there is sufficient free storage and the owner has confirmed the test data is expendable. Stop on abnormal lag, memory pressure, or storage warnings.
+
+### W4.1 — Encrypted draft continuity
+**Preconditions**
+- The installed build above is active and the vault can be opened through the normal authentication path.
+- Have one existing protected clip and room to create one disposable protected draft. Do not use private or irreplaceable content.
+- Record device model and Android version; do not record or share the PIN.
+
+**Steps**
+1. Open the vault using the usual authentication.
+2. Create a protected draft; enter Arabic text with multiple lines. Include punctuation and a short mixed Arabic/Latin segment.
+3. Move the cursor to several positions, select a range, replace selected text, and continue editing.
+4. Stop typing and wait beyond the designed one-second quiet/debounce period; then continue editing without a long pause for a continuous-edit interval up to the designed five-second save target. Stop and allow the save operation to settle.
+5. Open an existing protected clip, make comparable edits, and allow autosave to settle.
+6. Close each editor normally, reopen it, and compare the latest text, cursor position, and selection state with the state at the last completed save.
+
+**Expected**
+- The newly created and existing protected drafts restore the latest completed generation.
+- Arabic, newlines, cursor, and selection are restored consistently.
+- The quiet-period save and continuous-edit save complete without an older generation replacing the latest one.
+
+**Actual / status:** **BLOCKED** — awaiting owner-device execution; no phone result has been reported.
+
+### W4.2 — Real Android process force-stop and restart
+**Preconditions**
+- W4.1 has produced a protected draft whose autosave completion has been confirmed.
+- The owner knows the ordinary app-launch and vault-authentication route. No PIN is to be shared.
+
+**Steps**
+1. Make a small, identifiable change to a protected draft.
+2. Wait until the autosave has completed; do not proceed while the save is still pending.
+3. Open Android Settings → Apps → Arabic Smart Keyboard → Force stop. Use the actual Android **Force stop** action; do not substitute Back, closing the editor, dismissing the keyboard, swiping away Recents, or screen rotation.
+4. Launch the application again, authenticate normally, and open the same protected draft.
+5. Compare the restored text and latest saved state with the version whose save had completed before the force-stop.
+
+**Expected**
+- The last generation whose autosave completed before Force stop is restored.
+- No older generation or incomplete pre-save edit replaces it.
+- This is the W4 process-death check; Instrumentation object recreation is not a substitute.
+
+**Actual / status:** **BLOCKED** — awaiting literal Android Force stop and restart on the owner's phone.
+
+### W4.3 — Natural lock and editor restoration
+**Preconditions**
+- At least one protected draft is open and contains a completed autosave.
+- Use only the currently implemented lock mechanism in the existing clipboard area.
+
+**Steps**
+1. With the protected editor open, make a small edit and allow autosave to begin/complete.
+2. Trigger the existing natural-lock action. Do not add a lock button or change its placement/design.
+3. While locked, inspect the editor surface and verify sensitive text/state is cleared.
+4. Authenticate again and reopen the same protected draft.
+5. Repeat once with the lock initiated close to an autosave boundary, then reopen after authentication.
+
+**Expected**
+- Sensitive editor state is cleared on lock.
+- Valid encrypted drafts restore after authentication.
+- A save/lock overlap cannot replace the newest verified generation with an older one.
+
+**Actual / status:** **BLOCKED** — awaiting owner-device execution.
+
+### W4.4 — PIN reset on the device
+**Preconditions**
+- The existing device-authentication method required by the approved reset flow is available.
+- The owner can create a new local PIN without disclosing either old or new PIN.
+
+**Steps**
+1. Start the already-approved “forgot PIN” / PIN reset path.
+2. Complete the device authentication prompt.
+3. Set a new PIN locally.
+4. Open the vault using the new PIN.
+5. Verify previous protected clips and drafts remain accessible and readable.
+6. Verify the old PIN is rejected according to the existing reset behavior.
+7. Confirm the open vault session remains usable and no draft returns to an older generation.
+
+**Expected**
+- Device authentication authorizes reset.
+- The new PIN unlocks the existing vault.
+- Existing encrypted clips and drafts remain accessible.
+- The previous PIN is rejected; the operation does not replace or corrupt the active vault session or saved draft generation.
+
+**Actual / status:** **BLOCKED** — awaiting owner-device execution. Do not send PINs, recovery secrets, or protected text in the report.
+
+### W4.5 — Legacy draft migration and BIN/TMP recovery
+**Preconditions**
+- First determine whether the device actually contains eligible legacy draft sources from an earlier app version.
+- Do not create synthetic legacy files inside the real app data directory. Do not manually delete, rename, or modify any source file to force migration.
+
+**Steps**
+1. Open the vault through the normal application flow and allow its existing migration/recovery logic to run.
+2. Establish whether eligible legacy draft_<id>.bin or draft_<id>.tmp sources actually exist, using only existing app diagnostics or information normally exposed by the app.
+3. If eligible sources exist, verify their content is available after migration through the normal UI.
+4. Where the app exposes diagnostics, verify the encrypted copy is written and read-back-verified before the legacy source is removed; verify BIN/TMP candidates and recovery behavior follow W2 rules.
+5. Do not attempt to access private app storage through root, third-party tools, or destructive manual operations merely to force this test.
+
+**Expected**
+- Existing eligible drafts become available from encrypted storage.
+- A legacy source is not deleted before encrypted copy verification.
+- BIN/TMP recovery does not replace a valid final draft with a stale/incomplete candidate.
+- If no eligible legacy sources are present, record **NOT APPLICABLE**; do not describe the migration as manually passed on this device.
+- If the internal source-deletion ordering cannot be observed through existing diagnostics, record that sub-check as **BLOCKED**, not PASS.
+
+**Actual / status:** **BLOCKED** — awaiting initial device eligibility check. Change to **NOT APPLICABLE** only after confirming that no eligible legacy files are present.
+
+### W4.6 — Performance and ClipLimits
+**Preconditions**
+- Record device manufacturer/model, Android version/API, free storage before testing, and whether the phone is otherwise idle.
+- Use disposable test data only. Keep existing personal clips and drafts intact.
+- Have sufficient free storage before attempting aggregate-size testing. Do not continue through warning signs or out-of-memory behavior.
+
+**Steps**
+1. **Ordinary profile:** use a protected draft of approximately 10–20 lines and 1,000–5,000 Unicode code points. Measure save completion and restore time; note any UI freeze.
+2. **Per-clip near-limit profile:** in disposable content, approach (but do not exceed) about 80–90% of the limits: approximately 8,000–9,000 lines and/or 800,000–900,000 Unicode code points. Test the line and code-point dimensions separately if combining them creates excessive memory pressure. Verify exact content after encrypted save and restore.
+3. **Clip-count profile:** only if safe and practical with disposable content, approach 240–270 clips out of 300. Record the count and any degradation.
+4. **Aggregate-storage profile:** only if there is ample free storage and the data is disposable, approach approximately 80–90 MiB of the 100 MiB aggregate ceiling. Do not approach the actual ceiling or exceed it on the live vault. If this cannot be done safely, mark this sub-check BLOCKED.
+5. Measure elapsed time for save, restore, and migration if migration is applicable. Observe UI responsiveness, abnormal memory growth, application restarts, storage warnings, and any visible data loss.
+
+**Expected**
+- Ordinary data saves/restores without noticeable interruption.
+- Near-limit data below the configured caps remains intact through encrypted save/restore, with no older-generation overwrite.
+- No truncation or automatic deletion occurs.
+- Save/restore/migration timings and any UI or memory issues are recorded; production limits remain unchanged.
+
+**Actual / status:** **BLOCKED** — values and timings await owner-device measurement.
+
+### W4 result recording template
+Use exactly one status for each test group: **PASS**, **FAIL**, **BLOCKED**, or **NOT APPLICABLE**. A CI pass must never be copied into the owner-phone result column.
+
+| Test | Owner-phone status | Actual result / measurements |
+|---|---|---|
+| W4.1 Draft continuity | BLOCKED | Not yet run |
+| W4.2 Android Force stop/restart | BLOCKED | Not yet run |
+| W4.3 Natural lock/restore | BLOCKED | Not yet run |
+| W4.4 PIN reset | BLOCKED | Not yet run |
+| W4.5 Legacy migration/BIN/TMP | BLOCKED | Check eligibility first; then PASS / FAIL / NOT APPLICABLE / BLOCKED |
+| W4.6 Performance/ClipLimits | BLOCKED | Record times, data sizes/counts, free storage, observed lag/memory issues |
+
+Device record: manufacturer/model — not yet reported; Android version/API — not yet reported; free storage before test — not yet measured. Do not include PINs, keys, or protected clipboard contents.
+
+### Next exact steps
+1. The owner runs W4.1–W4.6 on the installed 0.1.258 build and reports only statuses, device/version information, measurements, and non-sensitive observations.
+2. Update the actual-result column without converting an unrun test into PASS. Mark migration NOT APPLICABLE only after the eligibility check.
+3. Investigate and minimally fix any confirmed FAIL; never conceal it. If source changes are necessary, rerun the full CI suites on the new exact commit and produce a permanently signed update using the same approved certificate.
+4. After W4 acceptance only, perform the independent final diff review against baseline 110e757ff0a8e0fb3ac54696807be2eb17ac5c8b, separate app/test changes from infrastructure/CI changes, inspect encryption/data-boundary/Manifest/permission diffs, and then update this file with final constraints.
+5. Do not declare B2-4 complete, produce the final changed-files ZIP, alter main, create another branch, merge, or start B2-5 before W4 acceptance.
 
 ## Approved engineering decisions
 - Continue only on `phase8_3-b2-4-drafts-session`; baseline remains `110e757ff0a8e0fb3ac54696807be2eb17ac5c8b`.
