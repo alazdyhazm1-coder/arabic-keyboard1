@@ -231,7 +231,7 @@ Source: app/src/main/java/com/arabicsmart/keyboard/keyboard/clip/ClipLimits.kt.
 - Arabic, newlines, cursor, and selection are restored consistently.
 - The quiet-period save and continuous-edit save complete without an older generation replacing the latest one.
 
-**Actual / status:** **BLOCKED** — awaiting owner-device execution; no phone result has been reported.
+**Actual / status:** **BLOCKED** — the owner confirmed that the installed build opens the vault and that the required protected clip and disposable-draft prerequisites are available. The six execution steps (Arabic/multiline/cursor/selection edits, quiet-period and continuous-edit autosave, close/reopen comparison) have not yet been reported as completed. Prerequisites: PASS; test execution: pending.
 
 ### W4.2 — Real Android process force-stop and restart
 **Preconditions**
@@ -250,7 +250,7 @@ Source: app/src/main/java/com/arabicsmart/keyboard/keyboard/clip/ClipLimits.kt.
 - No older generation or incomplete pre-save edit replaces it.
 - This is the W4 process-death check; Instrumentation object recreation is not a substitute.
 
-**Actual / status:** **BLOCKED** — awaiting literal Android Force stop and restart on the owner's phone.
+**Actual / status:** **PASS (owner phone, 2026-12-17).** The owner had a protected draft with edits and confirmed autosave completion. Android Force stop was used from app settings; after relaunch, opening the editor showed that the clipboard was locked and required unlocking through Clipboard settings. After authenticating and opening the same clip for editing, the latest edits were present. This is a real Android process force-stop/restart observation, not an Instrumentation recreation. No pre-save/uncommitted edit was claimed as recovered.
 
 ### W4.3 — Natural lock and editor restoration
 **Preconditions**
@@ -269,7 +269,7 @@ Source: app/src/main/java/com/arabicsmart/keyboard/keyboard/clip/ClipLimits.kt.
 - Valid encrypted drafts restore after authentication.
 - A save/lock overlap cannot replace the newest verified generation with an older one.
 
-**Actual / status:** **BLOCKED** — awaiting owner-device execution.
+**Actual / status:** **BLOCKED (partial observation recorded).** After the Force stop/restart described in W4.2, the editor refused access while the vault was locked and directed the owner to unlock the clipboard through its settings; after authentication, the same clip retained its latest edits. However, the owner reports no available natural-lock button or accessible natural-lock action in the current UI. Force stop is not a substitute for testing a natural lock while the application remains running. The near-autosave lock-overlap case is also BLOCKED because navigating Android app information and invoking Force stop takes longer than the required timing window. Do not add a new lock control as part of this test.
 
 ### W4.4 — PIN reset on the device
 **Preconditions**
@@ -291,7 +291,7 @@ Source: app/src/main/java/com/arabicsmart/keyboard/keyboard/clip/ClipLimits.kt.
 - Existing encrypted clips and drafts remain accessible.
 - The previous PIN is rejected; the operation does not replace or corrupt the active vault session or saved draft generation.
 
-**Actual / status:** **BLOCKED** — awaiting owner-device execution. Do not send PINs, recovery secrets, or protected text in the report.
+**Actual / status:** **BLOCKED.** The owner confirmed that the device-authentication prerequisite is available (precondition: PASS), but has not reported completing PIN reset, opening with the new PIN, rejecting the old PIN, or verifying that encrypted data and the active session remained intact. Do not send PINs, recovery secrets, or protected text in the report.
 
 ### W4.5 — Legacy draft migration and BIN/TMP recovery
 **Preconditions**
@@ -312,7 +312,7 @@ Source: app/src/main/java/com/arabicsmart/keyboard/keyboard/clip/ClipLimits.kt.
 - If no eligible legacy sources are present, record **NOT APPLICABLE**; do not describe the migration as manually passed on this device.
 - If the internal source-deletion ordering cannot be observed through existing diagnostics, record that sub-check as **BLOCKED**, not PASS.
 
-**Actual / status:** **BLOCKED** — awaiting initial device eligibility check. Change to **NOT APPLICABLE** only after confirming that no eligible legacy files are present.
+**Actual / status:** **BLOCKED.** The owner reports that all previously existing clips remain visible and unchanged after the update. This is a useful clip-preservation observation, but visible clips do not establish whether eligible legacy draft BIN/TMP files existed or whether draft migration and source-deletion ordering ran. Legacy draft eligibility and encrypted migration verification remain undetermined. Do not mark this NOT APPLICABLE without confirming no eligible draft sources existed.
 
 ### W4.6 — Performance and ClipLimits
 **Preconditions**
@@ -340,14 +340,14 @@ Use exactly one status for each test group: **PASS**, **FAIL**, **BLOCKED**, or 
 
 | Test | Owner-phone status | Actual result / measurements |
 |---|---|---|
-| W4.1 Draft continuity | BLOCKED | Not yet run |
-| W4.2 Android Force stop/restart | BLOCKED | Not yet run |
-| W4.3 Natural lock/restore | BLOCKED | Not yet run |
-| W4.4 PIN reset | BLOCKED | Not yet run |
-| W4.5 Legacy migration/BIN/TMP | BLOCKED | Check eligibility first; then PASS / FAIL / NOT APPLICABLE / BLOCKED |
-| W4.6 Performance/ClipLimits | BLOCKED | Record times, data sizes/counts, free storage, observed lag/memory issues |
+| W4.1 Draft continuity | BLOCKED | Prerequisites PASS; the continuity/edit/restore procedure is not yet confirmed complete |
+| W4.2 Android Force stop/restart | PASS | Real Force stop from Android settings; app relaunched locked; after vault authentication, latest edits in the same clip were present |
+| W4.3 Natural lock/restore | BLOCKED | Locked-state gate and subsequent restore observed after force stop; no natural-lock action or near-autosave lock overlap could be tested |
+| W4.4 PIN reset | BLOCKED | Device-authentication prerequisite PASS; reset and post-reset assertions not yet run |
+| W4.5 Legacy migration/BIN/TMP | BLOCKED | Existing clips remain; eligible legacy draft files and actual migration path are not established |
+| W4.6 Performance/ClipLimits | BLOCKED | No device timing, size, count, or memory measurements reported |
 
-Device record: manufacturer/model — not yet reported; Android version/API — not yet reported; free storage before test — not yet measured. Do not include PINs, keys, or protected clipboard contents.
+Owner phone update received: 2026-12-17. Device manufacturer/model — not yet reported; Android version/API — not yet reported; free storage before performance testing — not yet measured. Report only non-sensitive observations; do not include PINs, keys, or protected clipboard contents.
 
 ### Next exact steps
 1. The owner runs W4.1–W4.6 on the installed 0.1.258 build and reports only statuses, device/version information, measurements, and non-sensitive observations.
