@@ -175,7 +175,12 @@ private class FakeBodies(private val events: MutableList<String>) : ClipBodies {
         temps.remove(name)
     }
 
-    override fun readText(name: String): String? = bodies[name]
+    val readTextNames = ArrayList<String>()
+
+    override fun readText(name: String): String? {
+        readTextNames.add(name)
+        return bodies[name]
+    }
 
     override fun openSource(name: String): ClipByteSource? {
         openSourceNames.add(name)
@@ -550,5 +555,108 @@ class ClipRepositoryTest {
 
         assertTrue(plan is TextChunks.ChunkPlan.Ready)
         assertEquals(text, (plan as TextChunks.ChunkPlan.Ready).chunks.joinToString(""))
+    }
+
+    @Test
+    fun updateTextRejectsPendingWithoutReadingOrReplacingItsMigrationFiles() {
+        val pendingId = 9101L
+        val source = "migration-source.txt"
+        val destination = "migration-target.enc"
+        bodies.bodies[source] = "old plaintext source"
+        storage.rows.add(
+            ClipMeta(
+                id = pendingId, createdAt = 1L, updatedAt = 1L,
+                pinned = false, pinPos = 0, lineCount = 1,
+                charCount = 20, byteCount = 20L, preview = "old",
+                bodyFile = source, storageState = StorageState.PENDING,
+                pendingKind = PendingKind.MIGRATE,
+                pendingSource = source, pendingDest = destination
+            )
+        )
+
+        assertEquals(
+            com.arabicsmart.keyboard.clip.UpdateResult.Failed,
+            repo.updateText(pendingId, "replacement")
+        )
+        assertEquals(source, storage.get(pendingId)!!.bodyFile)
+        assertEquals(destination, storage.get(pendingId)!!.pendingDest)
+        assertEquals("old plaintext source", bodies.bodies[source])
+        assertTrue(bodies.readTextNames.isEmpty())
+        assertEquals(0, bodies.bodies.keys.count { it.startsWith("c") })
+    }
+
+    @Test
+    fun deleteRejectsPendingAndPreservesItsMigrationSource() {
+        val pendingId = 9102L
+        val source = "pending-delete-source.txt"
+        bodies.bodies[source] = "source bytes"
+        storage.rows.add(
+            ClipMeta(
+                id = pendingId, createdAt = 1L, updatedAt = 1L,
+                pinned = false, pinPos = 0, lineCount = 1,
+                charCount = 12, byteCount = 12L, preview = "source",
+                bodyFile = source, storageState = StorageState.PENDING,
+                pendingKind = PendingKind.MIGRATE,
+                pendingSource = source, pendingDest = "pending-delete-target.enc"
+            )
+        )
+
+        repo.delete(pendingId)
+
+        assertEquals(pendingId, storage.get(pendingId)!!.id)
+        assertEquals("source bytes", bodies.bodies[source])
+    }
+
+    @Test
+    fun deleteManyReportSkipsPendingAndPreservesItsMigrationSource() {
+        val pendingId = 9103L
+        val source = "pending-many-source.txt"
+        bodies.bodies[source] = "source bytes"
+        storage.rows.add(
+            ClipMeta(
+                id = pendingId, createdAt = 1L, updatedAt = 1L,
+                pinned = false, pinPos = 0, lineCount = 1,
+                charCount = 12, byteCount = 12L, preview = "source",
+                bodyFile = source, storageState = StorageState.PENDING,
+                pendingKind = PendingKind.MIGRATE,
+                pendingSource = source, pendingDest = "pending-many-target.enc"
+            )
+        )
+
+        val report = repo.deleteManyReport(listOf(pendingId))
+
+        assertTrue(report.deleted.isEmpty())
+        assertEquals(0, report.skippedLocked)
+        assertEquals(pendingId, storage.get(pendingId)!!.id)
+        assertEquals("source bytes", bodies.bodies[source])
+    }
+
+    @Test
+    fun duplicateComparisonNeverReadsPendingMigrationCandidateBody() {
+        val legacyId = (repo.save("original") as SaveResult.Saved).id
+        val pendingId = 9104L
+        val pendingBody = "pending-duplicate-source.txt"
+        val replacement = "replacement text"
+        bodies.bodies[pendingBody] = replacement
+        storage.rows.add(
+            ClipMeta(
+                id = pendingId, createdAt = 1L, updatedAt = 1L,
+                pinned = false, pinPos = 0, lineCount = 1,
+                charCount = replacement.length,
+                byteCount = replacement.toByteArray(Charsets.UTF_8).size.toLong(),
+                preview = replacement, bodyFile = pendingBody,
+                storageState = StorageState.PENDING,
+                pendingKind = PendingKind.MIGRATE,
+                pendingSource = pendingBody, pendingDest = "pending-duplicate-target.enc"
+            )
+        )
+        storage.hashes[pendingId] = "h:$replacement"
+
+        val result = repo.updateText(legacyId, replacement)
+
+        assertEquals(com.arabicsmart.keyboard.clip.UpdateResult.Updated(legacyId), result)
+        assertFalse(bodies.readTextNames.contains(pendingBody))
+        assertEquals(replacement, bodies.bodies[storage.get(legacyId)!!.bodyFile])
+        assertEquals(pendingBody, storage.get(pendingId)!!.bodyFile)
     }
 }

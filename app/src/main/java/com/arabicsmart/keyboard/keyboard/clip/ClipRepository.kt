@@ -20,10 +20,9 @@ class ClipRepository(
 ) {
 
     /** هل تُسمح العملية التنظيمية على [meta]؟ المقفل يتطلب تصريحًا صالحًا لمعرّفه من [authority]. */
-    private fun allowed(meta: ClipMeta): Boolean = !meta.locked || authority?.hasGrant(meta.id) == true
-
-    /** المقاطع المشفرة النشطة لا يقرؤها هذا المستودع (تُقرأ عبر SecureClipRepository بمفاتيحها). */
-    private fun isEncrypted(meta: ClipMeta): Boolean = meta.storageState == StorageState.ACTIVE
+    private fun allowed(meta: ClipMeta): Boolean =
+        meta.storageState == StorageState.LEGACY_PLAINTEXT &&
+            (!meta.locked || authority?.hasGrant(meta.id) == true)
 
     /**
      * تسلسل الحفظ الذري: ملف مؤقت ثم إعادة تسمية ذرية ثم سجل القاعدة.
@@ -103,7 +102,7 @@ class ClipRepository(
     fun updateText(id: Long, text: String): UpdateResult {
         val meta = storage.get(id) ?: return UpdateResult.NotFound
 
-        if (isEncrypted(meta) || !allowed(meta)) {
+        if (meta.storageState != StorageState.LEGACY_PLAINTEXT || !allowed(meta)) {
             return UpdateResult.Failed
         }
 
@@ -124,6 +123,11 @@ class ClipRepository(
 
         try {
             for (candidate in ClipOrdering.sorted(storage.findAllByHash(hash))) {
+                // لا يقرأ المستودع القديم إلا أجسام LEGACY المسموح بها؛ لا نلمس مصدر ترحيل PENDING.
+                if (candidate.storageState != StorageState.LEGACY_PLAINTEXT || !allowed(candidate)) {
+                    continue
+                }
+
                 // التجزئة وحدها لا تكفي: يُقارن المحتوى الفعلي.
                 val body = try {
                     bodies.readText(candidate.bodyFile)
@@ -469,17 +473,12 @@ class ClipRepository(
         quietly { deleteFilesOf(meta) }
     }
 
-    /** يحذف ملفات المقطع حسب حالته المسجلة (قديم صريح أو مشفر أو ترحيل معلق). */
+    /** يحذف جسم LEGACY فقط؛ سجلات الترحيل ومصادرها ووجهاتها ليست ملكًا لهذا المستودع. */
     private fun deleteFilesOf(meta: ClipMeta) {
-        if (isEncrypted(meta)) {
-            enc?.delete(meta.bodyFile)
-        } else {
-            bodies.deleteBody(meta.bodyFile)
-            meta.pendingDest?.let {
-                enc?.delete(it)
-                enc?.deleteTemp(it)
-            }
+        if (meta.storageState != StorageState.LEGACY_PLAINTEXT) {
+            return
         }
+        bodies.deleteBody(meta.bodyFile)
     }
 
     fun deleteMany(ids: Collection<Long>) {
@@ -500,7 +499,9 @@ class ClipRepository(
     fun deleteManyReport(ids: Collection<Long>): DeleteReport {
         val found = ids.distinct().mapNotNull { storage.get(it) }
         val metas = found.filter { allowed(it) }
-        val skipped = found.size - metas.size
+        val skipped = found.count {
+            it.storageState == StorageState.LEGACY_PLAINTEXT && it.locked && !allowed(it)
+        }
 
         if (metas.isEmpty()) {
             return DeleteReport(emptyList(), skipped)
