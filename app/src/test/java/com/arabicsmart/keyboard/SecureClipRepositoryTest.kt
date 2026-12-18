@@ -241,6 +241,7 @@ class SecureClipRepositoryTest {
         })
         val pending = f.storage.get(id)!!
         assertEquals(StorageState.PENDING, pending.storageState)
+        assertFalse(f.authority.isAllowed(pending, null))
         assertEquals(text, f.legacyBodies.readText(pending.bodyFile))
 
         assertEquals(
