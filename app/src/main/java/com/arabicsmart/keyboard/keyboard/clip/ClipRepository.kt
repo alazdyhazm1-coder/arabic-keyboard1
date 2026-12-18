@@ -327,7 +327,15 @@ class ClipRepository(
      * الملفات اليتيمة). يعيد عدد الصفوف المعالجة؛ 0 يعني الانتهاء.
      */
     fun backfillPreviewTails(limit: Int = BACKFILL_BATCH): Int {
-        val pending = storage.all().filter { it.previewTail == null }.take(limit)
+        // صيانة LEGACY فقط: لا نقرأ مصدر PENDING/MIGRATE أو ACTIVE، ولا نستخدم المنحة الفردية
+        // كتصريح ضمني لمهمة خلفية. يُحدَّث الصف لاحقًا بشرط الحالة نفسها في SQLite.
+        val pending = storage.all()
+            .filter {
+                it.storageState == StorageState.LEGACY_PLAINTEXT &&
+                    !it.locked &&
+                    it.previewTail == null
+            }
+            .take(limit)
 
         if (pending.isEmpty()) {
             return 0
@@ -356,7 +364,10 @@ class ClipRepository(
     fun readText(id: Long): String? {
         val meta = storage.get(id) ?: return null
 
-        if (isEncrypted(meta) || !allowed(meta)) {
+        if (meta.storageState == StorageState.PENDING) {
+            throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NOT_READY)
+        }
+        if (meta.storageState != StorageState.LEGACY_PLAINTEXT || !allowed(meta)) {
             return null
         }
 
@@ -369,7 +380,10 @@ class ClipRepository(
     fun openBody(id: Long): ClipByteSource? {
         val meta = storage.get(id) ?: return null
 
-        if (isEncrypted(meta) || !allowed(meta)) {
+        if (meta.storageState == StorageState.PENDING) {
+            throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NOT_READY)
+        }
+        if (meta.storageState != StorageState.LEGACY_PLAINTEXT || !allowed(meta)) {
             return null
         }
 

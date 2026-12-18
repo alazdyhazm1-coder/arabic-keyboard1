@@ -25,7 +25,10 @@ class ClipAccessDeniedException(val reason: Reason, message: String? = null) : E
         NO_GRANT,
 
         /** انتهت مدة تصريح الوصول. */
-        GRANT_EXPIRED
+        GRANT_EXPIRED,
+
+        /** المقطع في حالة انتقال أو حالة تخزين غير قابلة للوصول. */
+        NOT_READY
     }
 }
 
@@ -113,6 +116,15 @@ class ClipAccessAuthority(private val clock: () -> Long) {
      * تصريحًا صالحًا لمعرّفه. LEGACY غير المقفل يبقى متاحًا وفق سياسة التوافق.
      */
     fun requireAccess(meta: ClipMeta, session: VaultSession? = null) {
+        if (meta.storageState != StorageState.LEGACY_PLAINTEXT &&
+            meta.storageState != StorageState.ACTIVE
+        ) {
+            throw ClipAccessDeniedException(
+                ClipAccessDeniedException.Reason.NOT_READY,
+                "clip storage state is not readable"
+            )
+        }
+
         if (meta.locked) {
             if (!hasGrant(meta.id)) {
                 throw ClipAccessDeniedException(
@@ -165,11 +177,11 @@ class ClipAccessAuthority(private val clock: () -> Long) {
         }
 
     /** تحقق لا يرمي: هل يُسمح بالعملية على [meta] الآن؟ */
-    fun isAllowed(meta: ClipMeta, session: VaultSession? = null): Boolean = when {
-        meta.locked -> hasGrant(meta.id)
-        meta.storageState == StorageState.ACTIVE -> session?.isOpen == true
-        meta.storageState == StorageState.PENDING -> false
-        else -> true
+    fun isAllowed(meta: ClipMeta, session: VaultSession? = null): Boolean = when (meta.storageState) {
+        StorageState.LEGACY_PLAINTEXT -> !meta.locked || hasGrant(meta.id)
+        StorageState.ACTIVE -> if (meta.locked) hasGrant(meta.id) else session?.isOpen == true
+        StorageState.PENDING -> false
+        else -> false
     }
 
     /** بوابة فتح المفاتيح لمقطع ACTIVE قائم. */

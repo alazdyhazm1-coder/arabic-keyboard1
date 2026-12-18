@@ -48,7 +48,8 @@ object ClipMessages {
     fun accessDenied(reason: ClipAccessDeniedException.Reason): String = when (reason) {
         ClipAccessDeniedException.Reason.NO_SESSION -> VAULT_LOCKED
         ClipAccessDeniedException.Reason.NO_GRANT, ClipAccessDeniedException.Reason.GRANT_EXPIRED -> CLIP_LOCKED
-        ClipAccessDeniedException.Reason.NOT_ENCRYPTED -> ACCESS_DENIED
+        ClipAccessDeniedException.Reason.NOT_ENCRYPTED,
+        ClipAccessDeniedException.Reason.NOT_READY -> ACCESS_DENIED
     }
 
     fun rejected(violation: ClipLimits.Violation): String = when (violation) {

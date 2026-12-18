@@ -1,13 +1,16 @@
 package com.arabicsmart.keyboard
 
 import com.arabicsmart.keyboard.clip.ClipBodies
+import com.arabicsmart.keyboard.clip.ClipByteSource
 import com.arabicsmart.keyboard.clip.ClipLimits
 import com.arabicsmart.keyboard.clip.ClipMeta
 import com.arabicsmart.keyboard.clip.ClipReconciler
 import com.arabicsmart.keyboard.clip.ClipRepository
 import com.arabicsmart.keyboard.clip.ClipStorage
 import com.arabicsmart.keyboard.clip.NewRow
+import com.arabicsmart.keyboard.clip.PendingKind
 import com.arabicsmart.keyboard.clip.SaveResult
+import com.arabicsmart.keyboard.clip.StorageState
 import com.arabicsmart.keyboard.clip.TextChunks
 import java.io.IOException
 import org.junit.Assert.assertEquals
@@ -21,6 +24,7 @@ private class FakeStorage(private val events: MutableList<String>) : ClipStorage
     val hashes = HashMap<Long, String>()
     var nextId = 1L
     var failInsert = false
+    val previewTailUpdateIds = ArrayList<Long>()
 
     override fun count(): Int = rows.size
     override fun totalBytes(): Long = rows.sumOf { it.byteCount }
@@ -109,7 +113,16 @@ private class FakeStorage(private val events: MutableList<String>) : ClipStorage
     override fun maxActionAt(): Long = rows.maxOfOrNull { it.lastActionAt } ?: 0L
 
     override fun setPreviewTails(tails: List<Pair<Long, String>>) {
-        for ((id, tail) in tails) replace(id) { it.copy(previewTail = tail) }
+        for ((id, tail) in tails) {
+            val row = get(id) ?: continue
+            if (row.storageState == StorageState.LEGACY_PLAINTEXT &&
+                !row.locked &&
+                row.previewTail == null
+            ) {
+                previewTailUpdateIds.add(id)
+                replace(id) { it.copy(previewTail = tail) }
+            }
+        }
     }
 
     override fun deleteMany(ids: Collection<Long>) {
@@ -127,6 +140,7 @@ private class FakeBodies(private val events: MutableList<String>) : ClipBodies {
     var failCommit = false
     var listNull = false
     var extra = 0L
+    val openSourceNames = ArrayList<String>()
 
     override fun newFinalName(): String = "c${counter++}.txt"
 
@@ -162,6 +176,21 @@ private class FakeBodies(private val events: MutableList<String>) : ClipBodies {
     }
 
     override fun readText(name: String): String? = bodies[name]
+
+    override fun openSource(name: String): ClipByteSource? {
+        openSourceNames.add(name)
+        val bytes = bodies[name]?.toByteArray(Charsets.UTF_8) ?: return null
+        return object : ClipByteSource {
+            override val length: Long = bytes.size.toLong()
+            override fun read(position: Long, buffer: ByteArray, offset: Int, count: Int): Int {
+                if (position >= bytes.size) return -1
+                val n = minOf(count, bytes.size - position.toInt())
+                System.arraycopy(bytes, position.toInt(), buffer, offset, n)
+                return n
+            }
+            override fun close() {}
+        }
+    }
 
     override fun listFiles(): List<ClipReconciler.FileInfo>? {
         if (listNull) return null
@@ -405,6 +434,86 @@ class ClipRepositoryTest {
         repo.reconcile()
 
         assertEquals(2, storage.rows.size)
+    }
+
+    @Test
+    fun backfillPreviewTailsReadsAndWritesOnlyUnlockedLegacyRows() {
+        val legacyText = "L".repeat(220)
+        val legacyId = (repo.save(legacyText) as SaveResult.Saved).id
+        val legacy = storage.get(legacyId)!!
+        storage.rows[storage.rows.indexOfFirst { it.id == legacyId }] =
+            legacy.copy(previewTail = null)
+
+        val pendingId = 9001L
+        val pendingBody = "pending-migration.txt"
+        bodies.bodies[pendingBody] = "P".repeat(220)
+        storage.rows.add(
+            ClipMeta(
+                id = pendingId,
+                createdAt = 1L,
+                updatedAt = 1L,
+                pinned = false,
+                pinPos = 0,
+                lineCount = 1,
+                charCount = 220,
+                byteCount = 220L,
+                preview = "[…]",
+                bodyFile = pendingBody,
+                previewTail = null,
+                storageState = StorageState.PENDING,
+                pendingKind = PendingKind.MIGRATE,
+                pendingSource = pendingBody,
+                pendingDest = "pending.enc"
+            )
+        )
+
+        val activeId = 9002L
+        val activeBody = "active-legacy-name.txt"
+        bodies.bodies[activeBody] = "A".repeat(220)
+        storage.rows.add(
+            ClipMeta(
+                id = activeId,
+                createdAt = 1L,
+                updatedAt = 1L,
+                pinned = false,
+                pinPos = 0,
+                lineCount = 1,
+                charCount = 220,
+                byteCount = 220L,
+                preview = "[…]",
+                bodyFile = activeBody,
+                previewTail = null,
+                storageState = StorageState.ACTIVE
+            )
+        )
+
+        val lockedLegacyId = 9003L
+        val lockedBody = "locked-legacy.txt"
+        bodies.bodies[lockedBody] = "K".repeat(220)
+        storage.rows.add(
+            ClipMeta(
+                id = lockedLegacyId,
+                createdAt = 1L,
+                updatedAt = 1L,
+                pinned = false,
+                pinPos = 0,
+                lineCount = 1,
+                charCount = 220,
+                byteCount = 220L,
+                preview = "[…]",
+                bodyFile = lockedBody,
+                previewTail = null,
+                locked = true
+            )
+        )
+
+        assertEquals(1, repo.backfillPreviewTails())
+        assertEquals(listOf(legacy.bodyFile), bodies.openSourceNames)
+        assertEquals(listOf(legacyId), storage.previewTailUpdateIds)
+        assertTrue(storage.get(legacyId)!!.previewTail?.isNotEmpty() == true)
+        assertNull(storage.get(pendingId)!!.previewTail)
+        assertNull(storage.get(activeId)!!.previewTail)
+        assertNull(storage.get(lockedLegacyId)!!.previewTail)
     }
 
     @Test

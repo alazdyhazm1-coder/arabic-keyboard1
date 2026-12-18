@@ -228,7 +228,13 @@ class SqliteClipStorage(dbFile: File) : ClipStorage, SecureRowStorage, ClipMigra
         for ((id, tail) in tails) {
             val values = ContentValues()
             values.put("preview_tail", tail)
-            db.update("clips", values, "id = ?", arrayOf(id.toString()))
+            // لا تعتمد نتيجة حساب الذيل إن انتقل الصف إلى ACTIVE/PENDING أو تغيّرت معاينته.
+            db.update(
+                "clips",
+                values,
+                "id = ? AND storage_state = ? AND locked = 0 AND preview_tail IS NULL",
+                arrayOf(id.toString(), StorageState.LEGACY_PLAINTEXT.toString())
+            )
         }
     }
 

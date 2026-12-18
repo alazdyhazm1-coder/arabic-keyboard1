@@ -224,6 +224,51 @@ class SecureClipRepositoryTest {
     }
 
     @Test
+    fun pendingMigrationCannotReadTheLegacySourceThroughEitherRepository() {
+        val f = Fixture()
+        val text = "PENDING-MIGRATE-LEGACY-SOURCE"
+        val id = f.legacyClip(text)
+        val before = f.storage.get(id)!!
+        assertEquals(text, f.legacyBodies.readText(before.bodyFile))
+
+        assertTrue(f.storage.inTransaction {
+            f.storage.beginMigration(
+                id,
+                ByteArray(16) { (it + 1).toByte() },
+                before.bodyFile,
+                f.enc.newFileName()
+            )
+        })
+        val pending = f.storage.get(id)!!
+        assertEquals(StorageState.PENDING, pending.storageState)
+        assertEquals(text, f.legacyBodies.readText(pending.bodyFile))
+
+        assertEquals(
+            ClipAccessDeniedException.Reason.NOT_READY,
+            denied { f.authority.requireAccess(pending, null) }
+        )
+        assertEquals(
+            ClipAccessDeniedException.Reason.NOT_READY,
+            denied { f.secure().openBody(id, null) }
+        )
+        assertEquals(
+            ClipAccessDeniedException.Reason.NOT_READY,
+            denied { f.secure().readText(id, null) }
+        )
+        assertEquals(
+            ClipAccessDeniedException.Reason.NOT_READY,
+            denied { f.legacyRepo.openBody(id) }
+        )
+        assertEquals(
+            ClipAccessDeniedException.Reason.NOT_READY,
+            denied { f.legacyRepo.readText(id) }
+        )
+
+        // مصدر LEGACY يظل موجودًا للتعافي، لكنه لا يعود قابلًا للقراءة عبر المستودعين.
+        assertEquals(text, f.legacyBodies.readText(before.bodyFile))
+    }
+
+    @Test
     fun duplicateDetectionWorksAmongAccessibleClipsAndAcrossFormats() {
         val f = Fixture()
         val repo = f.secure()

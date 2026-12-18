@@ -401,8 +401,11 @@ class SecureClipRepository(
 
         authority.requireAccess(meta, session)
 
-        if (meta.storageState != StorageState.ACTIVE) {
+        if (meta.storageState == StorageState.LEGACY_PLAINTEXT) {
             return legacyBodies.openSource(meta.bodyFile)
+        }
+        if (meta.storageState != StorageState.ACTIVE) {
+            throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NOT_READY)
         }
 
         val keys = authority.openKeys(meta, session)
