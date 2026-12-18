@@ -175,11 +175,14 @@ class VaultManager internal constructor(
         if (current?.accessIdentity !== token.sessionIdentity) {
             throw VaultAccessTokenRejectedException("vault session was replaced")
         }
-        if (requireOpenSession) {
-            val opened = current
-                ?: throw VaultAccessTokenRejectedException("no current vault session")
-            opened.withOpen(block)
+        // إذا كانت التذكرة ملتقطة أثناء وجود جلسة، أمسك قفل الجلسة حتى للأثر
+        // المعتمد على منحة فردية؛ فـVaultSession.close() متاح مباشرةً ولا يمر دائمًا بالمدير.
+        if (current != null) {
+            current.withOpen(block)
+        } else if (requireOpenSession) {
+            throw VaultAccessTokenRejectedException("no current vault session")
         } else {
+            // المنحة الفردية الصادرة والخزنة مقفلة لا تعتمد على جلسة VMK.
             block()
         }
     }

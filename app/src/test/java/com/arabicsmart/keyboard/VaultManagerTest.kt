@@ -813,6 +813,61 @@ class VaultManagerTest {
     }
 
     @Test
+    fun grantScopedEffectAlsoSerializesWithDirectSessionClose() {
+        val env = Env()
+        val manager = env.manager()
+        assertTrue(env.setup(manager).ok)
+        val original = manager.currentSession()!!
+        val token = manager.captureClipAccessToken(original)
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val closeStarted = CountDownLatch(1)
+        val closeCompleted = CountDownLatch(1)
+
+        val effect = Thread {
+            manager.withClipAccessToken(token, requireOpenSession = false) {
+                entered.countDown()
+                check(release.await(5, TimeUnit.SECONDS))
+            }
+        }
+        effect.start()
+        assertTrue(entered.await(3, TimeUnit.SECONDS))
+
+        val closer = Thread {
+            closeStarted.countDown()
+            original.close()
+            closeCompleted.countDown()
+        }
+        closer.start()
+        assertTrue(closeStarted.await(3, TimeUnit.SECONDS))
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3)
+        while (closer.state != Thread.State.BLOCKED && System.nanoTime() < deadline) {
+            Thread.yield()
+        }
+        assertEquals(Thread.State.BLOCKED, closer.state)
+        assertEquals(1L, closeCompleted.count)
+
+        release.countDown()
+        effect.join(3_000L)
+        closer.join(3_000L)
+        assertFalse(effect.isAlive)
+        assertFalse(closer.isAlive)
+        assertFalse(original.isOpen)
+        assertEquals(0L, closeCompleted.count)
+
+        var laterEffectRan = false
+        try {
+            manager.withClipAccessToken(token, requireOpenSession = false) {
+                laterEffectRan = true
+            }
+            fail("grant token tied to the closed session must be rejected")
+        } catch (_: VaultAccessTokenRejectedException) {
+            // expected
+        }
+        assertFalse(laterEffectRan)
+    }
+
+    @Test
     fun resetPinOnAnOpenVaultPreservesTheExactSessionObject() {
         val env = Env()
         val manager = env.manager()
