@@ -261,9 +261,25 @@ class ClipAccessAuthority internal constructor(
             }
             val token = issued.vaultToken
                 ?: throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NO_SESSION)
+            val protectedEffect = {
+                // Re-read the grant only after the vault manager/session lock is held.
+                // currentGrant() enforces now < expiresAt and wipes/removes an expired DEK.
+                val validatedGrant = currentGrant(issued.clipId)
+                    ?: throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NO_GRANT)
+                if (validatedGrant.generation != issued.grantGeneration ||
+                    validatedGrant.expiresAt != issued.grantExpiresAt ||
+                    !sameVaultGeneration(issued.vaultToken, validatedGrant.vaultToken)
+                ) {
+                    throw ClipAccessDeniedException(
+                        ClipAccessDeniedException.Reason.NO_GRANT,
+                        "access grant expired, was revoked, or was replaced"
+                    )
+                }
+                block()
+            }
             return (vaultGuard
                 ?: throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NO_SESSION))
-                .withCurrent(token, requireOpenSession = false, block = block)
+                .withCurrent(token, requireOpenSession = false, block = protectedEffect)
         }
 
         if (meta.storageState == StorageState.ACTIVE) {

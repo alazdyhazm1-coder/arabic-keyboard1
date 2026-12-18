@@ -12,6 +12,7 @@ import com.arabicsmart.keyboard.vault.VaultSessionAccessToken
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -26,6 +27,8 @@ class ClipAccessAuthorityTest {
 
     private class FakeVaultGuard : ClipVaultAccessGuard {
         private val lock = Any()
+        @Volatile
+        var beforeProtectedBlock: (() -> Unit)? = null
         private var epoch = 1L
         private var current: VaultSession? = null
         private var transitioning = false
@@ -69,6 +72,8 @@ class ClipAccessAuthorityTest {
             ) {
                 throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NO_SESSION)
             }
+            // Test-controlled pause after acquiring the shared vault lock, before the protected block.
+            beforeProtectedBlock?.invoke()
             if (requireOpenSession) {
                 val opened = current
                     ?: throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NO_SESSION)
@@ -260,6 +265,72 @@ class ClipAccessAuthorityTest {
         val afterTicket = authority.issueTicket(locked, ClipAccessOperation.COPY)
         clock.now = 1_021L
         denied { authority.withAuthorizedEffect(afterTicket, locked, ClipAccessOperation.COPY) {} }
+    }
+
+    @Test
+    fun grantExpiryWhileWaitingForVaultLockPreventsEffectAndWipesStoredDek() {
+        val clock = Clock()
+        val guard = FakeVaultGuard()
+        val authority = ClipAccessAuthority(clock::read, guard)
+        val locked = meta(locked = true)
+        val suppliedDek = ByteArray(32) { 0x5A }
+        authority.grantLocked(7L, suppliedDek, 10L)
+        val ticket = authority.issueTicket(locked, ClipAccessOperation.COPY)
+
+        // Inspect only the stored grant copy so the test proves the actual retained DEK is wiped.
+        val grantsField = ClipAccessAuthority::class.java.getDeclaredField("grants").apply {
+            isAccessible = true
+        }
+        @Suppress("UNCHECKED_CAST")
+        val grants = grantsField.get(authority) as Map<Long, Any>
+        val storedGrant = checkNotNull(grants[7L])
+        val dekField = storedGrant.javaClass.getDeclaredField("dek").apply {
+            isAccessible = true
+        }
+        val storedDek = dekField.get(storedGrant) as ByteArray
+        assertTrue(storedDek.any { it != 0.toByte() })
+
+        val guardEntered = CountDownLatch(1)
+        val releaseGuard = CountDownLatch(1)
+        guard.beforeProtectedBlock = {
+            guardEntered.countDown()
+            check(releaseGuard.await(3, TimeUnit.SECONDS))
+        }
+
+        val effectRan = AtomicBoolean(false)
+        val effectFailure = AtomicReference<Throwable?>(null)
+        val effectCompleted = CountDownLatch(1)
+        val effect = Thread {
+            try {
+                authority.withAuthorizedEffect(ticket, locked, ClipAccessOperation.COPY) {
+                    effectRan.set(true)
+                }
+            } catch (error: Throwable) {
+                effectFailure.set(error)
+            } finally {
+                effectCompleted.countDown()
+            }
+        }
+
+        effect.start()
+        assertTrue(guardEntered.await(3, TimeUnit.SECONDS))
+        assertFalse(effectRan.get())
+
+        // The guard owns its shared lock, but has not invoked the protected block yet.
+        clock.now = 1_010L
+        releaseGuard.countDown()
+
+        assertTrue(effectCompleted.await(3, TimeUnit.SECONDS))
+        effect.join(3_000L)
+        assertFalse(effect.isAlive)
+        assertFalse(effectRan.get())
+        assertTrue(effectFailure.get() is ClipAccessDeniedException)
+        assertEquals(
+            ClipAccessDeniedException.Reason.NO_GRANT,
+            (effectFailure.get() as ClipAccessDeniedException).reason
+        )
+        assertFalse(authority.hasGrant(7L))
+        assertTrue(storedDek.all { it == 0.toByte() })
     }
 
     @Test
