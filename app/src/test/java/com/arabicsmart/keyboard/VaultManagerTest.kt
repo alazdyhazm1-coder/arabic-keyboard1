@@ -868,6 +868,70 @@ class VaultManagerTest {
     }
 
     @Test
+    fun authorityActiveSessionTicketSerializesWithVaultLock() {
+        val env = Env()
+        val manager = env.manager()
+        assertTrue(env.setup(manager).ok)
+        val session = manager.currentSession()!!
+        val authority = ClipAccessAuthority({ 1_000L }, VaultManagerClipAccessGuard(manager))
+        val meta = ClipMeta(
+            72L, 1L, 1L, false, 0, 1, 1, 1L, "", "body",
+            storageState = StorageState.ACTIVE,
+            locked = false
+        )
+        val ticket = authority.issueTicket(meta, ClipAccessOperation.READ_CONTENT, session)
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val lockStarted = CountDownLatch(1)
+        val lockCompleted = CountDownLatch(1)
+        var lockOutcome: VaultOutcome? = null
+
+        val effect = Thread {
+            authority.withAuthorizedEffect(ticket, meta, ClipAccessOperation.READ_CONTENT) {
+                entered.countDown()
+                check(release.await(5, TimeUnit.SECONDS))
+            }
+        }
+        effect.start()
+        assertTrue(entered.await(3, TimeUnit.SECONDS))
+
+        val locker = Thread {
+            lockStarted.countDown()
+            manager.lock {
+                lockOutcome = it
+                lockCompleted.countDown()
+            }
+        }
+        locker.start()
+        assertTrue(lockStarted.await(3, TimeUnit.SECONDS))
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3)
+        while (locker.state != Thread.State.BLOCKED && System.nanoTime() < deadline) {
+            Thread.yield()
+        }
+        assertEquals(Thread.State.BLOCKED, locker.state)
+        assertEquals(1L, lockCompleted.count)
+
+        release.countDown()
+        effect.join(3_000L)
+        locker.join(3_000L)
+        assertFalse(effect.isAlive)
+        assertFalse(locker.isAlive)
+        assertTrue(lockOutcome?.ok == true)
+        assertFalse(session.isOpen)
+
+        var laterEffectRan = false
+        try {
+            authority.withAuthorizedEffect(ticket, meta, ClipAccessOperation.READ_CONTENT) {
+                laterEffectRan = true
+            }
+            fail("old active-session ticket must be rejected after vault lock")
+        } catch (_: ClipAccessDeniedException) {
+            // expected
+        }
+        assertFalse(laterEffectRan)
+    }
+
+    @Test
     fun resetPinOnAnOpenVaultPreservesTheExactSessionObject() {
         val env = Env()
         val manager = env.manager()
