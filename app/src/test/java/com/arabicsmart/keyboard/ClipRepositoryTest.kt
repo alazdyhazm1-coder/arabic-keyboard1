@@ -632,6 +632,35 @@ class ClipRepositoryTest {
     }
 
     @Test
+    fun duplicateComparisonNeverReadsActiveEncryptedCandidateBody() {
+        val legacyId = (repo.save("original") as SaveResult.Saved).id
+        val activeId = 9105L
+        val activeBody = "active-duplicate-candidate.enc"
+        val replacement = "replacement text"
+        bodies.bodies[activeBody] = replacement
+        storage.rows.add(
+            ClipMeta(
+                id = activeId, createdAt = 1L, updatedAt = 1L,
+                pinned = false, pinPos = 0, lineCount = 1,
+                charCount = replacement.length,
+                byteCount = replacement.toByteArray(Charsets.UTF_8).size.toLong(),
+                preview = replacement, bodyFile = activeBody,
+                storageState = StorageState.ACTIVE
+            )
+        )
+        storage.hashes[activeId] = "h:$replacement"
+
+        val result = repo.updateText(legacyId, replacement)
+
+        assertEquals(
+            com.arabicsmart.keyboard.clip.UpdateResult.Updated(legacyId),
+            result
+        )
+        assertFalse(bodies.readTextNames.contains(activeBody))
+        assertEquals(activeBody, storage.get(activeId)!!.bodyFile)
+    }
+
+    @Test
     fun duplicateComparisonNeverReadsPendingMigrationCandidateBody() {
         val legacyId = (repo.save("original") as SaveResult.Saved).id
         val pendingId = 9104L
