@@ -396,6 +396,9 @@ class SecureClipRepository(
         }
     }
 
+    fun accessLease(meta: ClipMeta, session: VaultSession?): ClipAccessLease =
+        authority.createLease(meta, session)
+
     fun openBody(id: Long, session: VaultSession?): ClipByteSource? {
         val meta = storage.get(id) ?: return null
 

@@ -25,6 +25,8 @@ import android.window.OnBackInvokedCallback
 import android.window.OnBackInvokedDispatcher
 import com.arabicsmart.keyboard.clip.AfterSave
 import com.arabicsmart.keyboard.clip.ClipAccessDeniedException
+import com.arabicsmart.keyboard.clip.ClipAccessLease
+import com.arabicsmart.keyboard.clip.ClipAccessWatch
 import com.arabicsmart.keyboard.clip.ClipDraftStore
 import com.arabicsmart.keyboard.clip.ClipDraftCoordinator
 import com.arabicsmart.keyboard.clip.ClipEditLogic
@@ -85,6 +87,9 @@ class ClipEditActivity : Activity(), EditRequestTarget, ClipDraftCoordinator.Edi
     private var vaultLockInvalidated = false
     private var draftReadinessPending = false
     private var loadDenialReason: ClipAccessDeniedException.Reason? = null
+    private var editorAccessLease: ClipAccessLease? = null
+    private var editorAccessWatch: ClipAccessWatch? = null
+    private var accessRevokedMessage: String? = null
     private var firstTapDone = false
     private var discardDialog: AlertDialog? = null
     private var backCallback: Any? = null
@@ -116,7 +121,8 @@ class ClipEditActivity : Activity(), EditRequestTarget, ClipDraftCoordinator.Edi
         val stored: String?,
         val choice: ClipEditLogic.StartChoice,
         val draft: EditSnapshot?,
-        val storageState: Int? = null
+        val storageState: Int? = null,
+        val accessLease: ClipAccessLease? = null
     )
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -235,16 +241,47 @@ class ClipEditActivity : Activity(), EditRequestTarget, ClipDraftCoordinator.Edi
 
         val snapshot = ClipEditLogic.startSnapshot(retained, fromBundle)
         if (snapshot != null) {
-            if (retained == null) {
-                session.sessionWroteDraft = true
-                session.olderDraft = null
+            // لقطة الذاكرة/Bundle لا تحمل تفويضًا؛ أعد إصدار lease قبل استعادة أي نص في الواجهة.
+            val token = loadGate.next()
+            loadDenialReason = null
+            manager.runWithDenial<ClipAccessLease>(
+                { repo ->
+                    repo.accessLease(clipId)
+                        ?: throw IllegalStateException("clip access lease unavailable")
+                },
+                { reason ->
+                    if (loadGate.isCurrent(token)) loadDenialReason = reason
+                }
+            ) { lease ->
+                if (!loadGate.isCurrent(token) || isFinishing || isDestroyed) return@runWithDenial
+                val denied = loadDenialReason
+                loadDenialReason = null
+                if (denied != null) {
+                    invalidateEditorAccess(ClipMessages.accessDenied(denied))
+                    return@runWithDenial
+                }
+                if (lease == null) {
+                    closeWithMessage(ClipEditMessages.NOT_FOUND_ON_OPEN)
+                    return@runWithDenial
+                }
+                try {
+                    lease.withAccess {
+                        installEditorAccessLease(lease)
+                        if (retained == null) {
+                            session.sessionWroteDraft = true
+                            session.olderDraft = null
+                        }
+                        restore(snapshot)
+                        finishEditorLoad()
+                    }
+                } catch (e: ClipAccessDeniedException) {
+                    invalidateEditorAccess(ClipMessages.accessDenied(e.reason))
+                }
             }
-            restore(snapshot)
         } else {
             loadFromStorage()
+            finishEditorLoad()
         }
-
-        finishEditorLoad()
     }
 
     private fun finishEditorLoad() {
@@ -433,6 +470,8 @@ class ClipEditActivity : Activity(), EditRequestTarget, ClipDraftCoordinator.Edi
                 store.delete(id)
                 LoadResult(null, ClipEditLogic.StartChoice.STORED, null)
             } else {
+                val lease = repo.accessLease(id)
+                    ?: throw IllegalStateException("clip access lease unavailable")
                 val stored = repo.readText(id)
                 if (stored == null) {
                     store.delete(id)
@@ -460,7 +499,7 @@ class ClipEditActivity : Activity(), EditRequestTarget, ClipDraftCoordinator.Edi
                         store.delete(id)
                     }
 
-                    LoadResult(stored, choice, draft, meta.storageState)
+                    LoadResult(stored, choice, draft, meta.storageState, lease)
                 }
             }
         }, { reason ->
@@ -481,6 +520,15 @@ class ClipEditActivity : Activity(), EditRequestTarget, ClipDraftCoordinator.Edi
 
                 if (denied != null) {
                     closeWithMessage(ClipMessages.accessDenied(denied))
+                } else if (result?.accessLease != null) {
+                    try {
+                        result.accessLease.withAccess {
+                            installEditorAccessLease(result.accessLease)
+                            onLoaded(result)
+                        }
+                    } catch (e: ClipAccessDeniedException) {
+                        closeWithMessage(ClipMessages.accessDenied(e.reason))
+                    }
                 } else {
                     onLoaded(result)
                 }
@@ -515,6 +563,20 @@ class ClipEditActivity : Activity(), EditRequestTarget, ClipDraftCoordinator.Edi
                 onLoaded(result)
             }
         }
+    }
+
+    private fun installEditorAccessLease(lease: ClipAccessLease) {
+        editorAccessWatch?.close()
+        editorAccessLease = lease
+        editorAccessWatch = ClipAccessWatch(manager, lease) {
+            invalidateEditorAccess(ClipMessages.CLIP_LOCKED)
+        }
+    }
+
+    private fun invalidateEditorAccess(message: String) {
+        accessRevokedMessage = message
+        unregisterDraftSession(retainForRotation = false)
+        clearSensitiveEditorState()
     }
 
     private fun onLoaded(result: LoadResult?) {
@@ -653,8 +715,14 @@ class ClipEditActivity : Activity(), EditRequestTarget, ClipDraftCoordinator.Edi
             editText.isEnabled = false
         }
         if (::saveButton.isInitialized) saveButton.isEnabled = false
+        editorAccessWatch?.close()
+        editorAccessWatch = null
+        editorAccessLease = null
+        val message = accessRevokedMessage
+            ?: ClipMessages.accessDenied(ClipAccessDeniedException.Reason.NO_SESSION)
+        accessRevokedMessage = null
         if (!isFinishing) {
-            toast(ClipMessages.accessDenied(ClipAccessDeniedException.Reason.NO_SESSION))
+            toast(message)
             finish()
         }
     }
@@ -1201,6 +1269,9 @@ class ClipEditActivity : Activity(), EditRequestTarget, ClipDraftCoordinator.Edi
         discardDialog = null
 
         unregisterDraftSession(retainForRotation = false)
+        editorAccessWatch?.close()
+        editorAccessWatch = null
+        editorAccessLease = null
         session.detach()
 
         clipId = newId
@@ -1336,6 +1407,9 @@ class ClipEditActivity : Activity(), EditRequestTarget, ClipDraftCoordinator.Edi
         unregisterDraftSession(retainForRotation = isChangingConfigurations)
 
         session.detach()
+        editorAccessWatch?.close()
+        editorAccessWatch = null
+        editorAccessLease = null
 
         discardDialog?.setOnDismissListener(null)
         discardDialog?.dismiss()

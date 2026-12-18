@@ -29,6 +29,7 @@ import com.arabicsmart.keyboard.clip.ClipCapture
 import com.arabicsmart.keyboard.clip.ClipEditHost
 import com.arabicsmart.keyboard.clip.ClipEditLogic
 import com.arabicsmart.keyboard.clip.ClipAccessDeniedException
+import com.arabicsmart.keyboard.clip.ClipAccessLease
 import com.arabicsmart.keyboard.clip.ClipManager
 import com.arabicsmart.keyboard.clip.ClipMessages
 import com.arabicsmart.keyboard.clip.ClipAction
@@ -1065,27 +1066,42 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
         shareEngine.prepare(id) { result ->
             if (shareFlow.readyToLaunch(ticket)) {
                 when (result) {
-                    is ClipShareEngine.Result.Ready -> launchShare(ticket, result.intent, key, state)
+                    is ClipShareEngine.Result.Ready -> launchShare(ticket, result, key, state)
                     is ClipShareEngine.Result.Missing -> abortShare(ticket, ViewerMessages.CLIP_MISSING)
                     is ClipShareEngine.Result.Failed -> abortShare(ticket, ViewerMessages.SHARE_FAILED)
                 }
+            } else if (result is ClipShareEngine.Result.Ready) {
+                shareEngine.discard(result)
             }
         }
     }
 
-    private fun launchShare(ticket: Int, intent: Intent, key: String, state: ViewerState) {
+    private fun launchShare(
+        ticket: Int,
+        ready: ClipShareEngine.Result.Ready,
+        key: String,
+        state: ViewerState
+    ) {
         // تُسجَّل الحالة قبل الإطلاق وتُلغى عند فشله؛ تبقى في الذاكرة فقط.
         shareReturn.begin(key, state, SystemClock.elapsedRealtime())
 
         if (!shareFlow.launched(ticket)) {
             shareReturn.cancel()
+            shareEngine.discard(ready)
             return
         }
 
         try {
-            startActivity(intent)
+            // يُعاد التحقق من تفويض المقطع عند أثر الإطلاق نفسه، لا عند تجهيز Intent فقط.
+            ready.lease.withAccess { startActivity(ready.intent) }
+        } catch (e: ClipAccessDeniedException) {
+            shareReturn.cancel()
+            shareEngine.discard(ready)
+            abortShare(ticket, ClipMessages.accessDenied(e.reason))
+            return
         } catch (e: Exception) {
             shareReturn.cancel()
+            shareEngine.discard(ready)
             abortShare(ticket, ViewerMessages.SHARE_FAILED)
             return
         }
@@ -1140,15 +1156,28 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
     }
 
     private fun pasteClip(id: Long, tokenAtClick: Int) {
-        clipManager.run({ it.readText(id) }) { text ->
-            if (text == null) {
+        var denied: ClipAccessDeniedException.Reason? = null
+        clipManager.runWithDenial<Pair<String, ClipAccessLease>>(
+            { repo ->
+                val lease = repo.accessLease(id)
+                    ?: throw IllegalStateException("clip access lease unavailable")
+                val text = repo.readText(id)
+                    ?: throw IllegalStateException("clip body unavailable")
+                text to lease
+            },
+            { reason -> denied = reason }
+        ) { result ->
+            if (denied != null) {
+                setStatus(ClipMessages.accessDenied(denied!!), true)
+            } else if (result == null) {
                 setStatus(ClipMessages.CLIP_MISSING, true)
             } else if (currentInputConnection == null) {
                 // لا مسار بديل ولا افتراض نجاح: رسالة واضحة فقط.
                 setStatus(ClipMessages.NO_INPUT_CONNECTION, true)
             } else {
-                // PASTE يُسجَّل عند اكتمال اللصق كاملًا فقط (لا عند التوقف أو تغيّر الحقل).
-                clipPaster.paste(text, tokenAtClick) {
+                val (text, lease) = result
+                // يعاد التحقق من التفويض قبل كل كتلة عند نقطة commitText نفسها.
+                clipPaster.paste(text, tokenAtClick, lease) {
                     clipManager.recordAction(id, ClipAction.PASTE)
                 }
             }

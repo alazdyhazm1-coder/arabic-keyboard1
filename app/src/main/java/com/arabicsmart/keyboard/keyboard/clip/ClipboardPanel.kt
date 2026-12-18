@@ -86,6 +86,8 @@ class ClipboardPanel(
     private var barDeleteButton: ImageView? = null
     private var barDeleteArmed = false
     private val reloadGate = RequestGate()
+    private val cardTextGate = RequestGate()
+    private var cardAccessWatch: ClipAccessWatch? = null
 
     // يُسجَّل عند ارتباط اللوحة بالنافذة ويُلغى عند فصلها (تحديث القائمة بعد تعديل خارجي).
     private val changeListener: () -> Unit = {
@@ -1160,7 +1162,10 @@ class ClipboardPanel(
     }
 
     private fun closeCard() {
-        // إزالة الطبقة وحدها لا تمحو النص الذي بقي في TextView إذا احتُفظ بمرجع عابر.
+        // إبطال التحميل والمؤقت قبل إزالة البطاقة ومسح النص المحتفظ به.
+        cardTextGate.next()
+        cardAccessWatch?.close()
+        cardAccessWatch = null
         cardBody?.text = ""
         cardHint?.text = ""
         cardLayer?.let {
@@ -1180,17 +1185,36 @@ class ClipboardPanel(
     /** يقرأ النص الكامل الحالي من المستودع في كل فتح (فيظهر النص المحدّث بعد التعديل). */
     private fun loadCardText() {
         val id = cardClipId
+        if (id == NONE) return
 
-        if (id == NONE) {
-            return
-        }
-
-        manager.run({ it.readText(id) }) { text ->
+        val ticket = cardTextGate.next()
+        var denied: ClipAccessDeniedException.Reason? = null
+        manager.runWithDenial<Pair<String, ClipAccessLease>>(
+            { repo ->
+                val lease = repo.accessLease(id) ?: throw IllegalStateException("clip missing")
+                val text = repo.readText(id) ?: throw IllegalStateException("clip body missing")
+                text to lease
+            },
+            { reason -> denied = reason }
+        ) { result ->
             val body = cardBody
+            if (!cardTextGate.isCurrent(ticket) || body == null || cardClipId != id) return@runWithDenial
 
-            if (body != null && cardClipId == id) {
-                body.text = text ?: ClipMessages.CLIP_MISSING
-                flashScrollBarWhenMeasured()
+            if (result == null) {
+                body.text = denied?.let { ClipMessages.accessDenied(it) } ?: ClipMessages.CLIP_MISSING
+                return@runWithDenial
+            }
+
+            val (text, lease) = result
+            try {
+                lease.withAccess {
+                    cardAccessWatch?.close()
+                    cardAccessWatch = ClipAccessWatch(manager, lease) { closeCard() }
+                    body.text = text
+                    flashScrollBarWhenMeasured()
+                }
+            } catch (_: ClipAccessDeniedException) {
+                closeCard()
             }
         }
     }

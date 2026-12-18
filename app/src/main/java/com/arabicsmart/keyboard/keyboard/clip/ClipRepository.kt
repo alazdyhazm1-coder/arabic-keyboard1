@@ -322,9 +322,10 @@ class ClipRepository(
     }
 
     /**
-     * ملء preview_tail للمقاطع القديمة (7.2): حتى [limit] صفًا في معاملة واحدة، بقراءة نطاقية لذيل
-     * الملف دون تحميل الجسم. ملف مفقود أو تالف يُعلَّم بـ"" فلا تتكرر المحاولة (تعالج reconcile
-     * الملفات اليتيمة). يعيد عدد الصفوف المعالجة؛ 0 يعني الانتهاء.
+     * ملء preview_tail للمقاطع القديمة (7.2): حتى [limit] صفًا في المرور الواحد، بمعاملة قصيرة
+     * مستقلة لكل صف تعيد فحص الحالة قبل قراءة ملف LEGACY واعتماد الذيل. القراءة نطاقية ولا تحمل
+     * الجسم كاملًا. ملف مفقود أو تالف يُعلَّم بـ"" فلا تتكرر المحاولة (تعالج reconcile الملفات اليتيمة).
+     * يعيد عدد الصفوف المعالجة؛ 0 يعني الانتهاء.
      */
     fun backfillPreviewTails(limit: Int = BACKFILL_BATCH): Int {
         // صيانة LEGACY فقط: لا نقرأ مصدر PENDING/MIGRATE أو ACTIVE، ولا نستخدم المنحة الفردية
@@ -341,11 +342,28 @@ class ClipRepository(
             return 0
         }
 
-        val tails = pending.map { Pair(it.id, tailFor(it)) }
+        var processed = 0
+        for (candidate in pending) {
+            // أعد قراءة الحالة داخل معاملة واحدة مع قراءة الملف واعتماد الذيل؛ فلا تُقرأ نسخة
+            // LEGACY إذا انتقل الصف إلى PENDING/ACTIVE بعد استعلام المرشحين.
+            val committed = storage.inTransaction {
+                val current = storage.get(candidate.id) ?: return@inTransaction false
+                if (current.storageState != StorageState.LEGACY_PLAINTEXT ||
+                    current.locked ||
+                    current.previewTail != null ||
+                    current.bodyFile != candidate.bodyFile
+                ) {
+                    false
+                } else {
+                    val tail = tailFor(current)
+                    storage.setPreviewTails(listOf(current.id to tail))
+                    true
+                }
+            }
+            if (committed) processed++
+        }
 
-        storage.inTransaction { storage.setPreviewTails(tails) }
-
-        return pending.size
+        return processed
     }
 
     private fun tailFor(meta: ClipMeta): String {

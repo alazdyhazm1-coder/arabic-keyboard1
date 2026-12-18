@@ -92,6 +92,8 @@ class ClipOperationRouter(
                 }
             }
 
+            StorageState.PENDING ->
+                throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NOT_READY)
             else -> null
         }
     }
@@ -104,6 +106,8 @@ class ClipOperationRouter(
         return when (meta.storageState) {
             StorageState.LEGACY_PLAINTEXT -> legacy.readText(id)
             StorageState.ACTIVE -> secure.readText(id, gate.session())
+            StorageState.PENDING ->
+                throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NOT_READY)
             else -> null
         }
     }
@@ -114,6 +118,8 @@ class ClipOperationRouter(
         return when (meta.storageState) {
             StorageState.LEGACY_PLAINTEXT -> legacy.openBody(id)
             StorageState.ACTIVE -> secure.openBody(id, gate.session())
+            StorageState.PENDING ->
+                throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NOT_READY)
             else -> null
         }
     }

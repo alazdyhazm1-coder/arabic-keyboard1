@@ -755,9 +755,10 @@ class ClipOperationRouterTest {
         assertEquals(StorageState.PENDING, f.storage.get(id)!!.storageState)
 
         assertTrue(f.router.snapshot().items.isEmpty())
-        assertNull(f.router.readText(id))
-        assertNull(f.router.openBody(id))
-        assertNull(f.router.meta(id))
+        assertEquals(ClipAccessDeniedException.Reason.NOT_READY, denied { f.router.readText(id) })
+        assertEquals(ClipAccessDeniedException.Reason.NOT_READY, denied { f.router.openBody(id) })
+        assertEquals(ClipAccessDeniedException.Reason.NOT_READY, denied { f.router.meta(id) })
+        assertEquals(ClipAccessDeniedException.Reason.NOT_READY, denied { f.router.accessLease(id) })
         assertEquals(UpdateResult.Failed, f.router.updateText(id, "x"))
         assertFalse(f.router.setPinned(id, true))
         assertFalse(f.router.recordAction(id, ClipAction.COPY))
