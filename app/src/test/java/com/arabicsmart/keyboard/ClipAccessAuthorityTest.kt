@@ -26,6 +26,7 @@ class ClipAccessAuthorityTest {
 
     private class FakeVaultGuard : ClipVaultAccessGuard {
         private val lock = Any()
+        @Volatile var beforeProtectedBlock: (() -> Unit)? = null
         private var epoch = 1L
         private var current: VaultSession? = null
         private var transitioning = false
@@ -69,6 +70,7 @@ class ClipAccessAuthorityTest {
             ) {
                 throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NO_SESSION)
             }
+            beforeProtectedBlock?.invoke()
             if (requireOpenSession) {
                 val opened = current
                     ?: throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NO_SESSION)
@@ -260,6 +262,62 @@ class ClipAccessAuthorityTest {
         val afterTicket = authority.issueTicket(locked, ClipAccessOperation.COPY)
         clock.now = 1_021L
         denied { authority.withAuthorizedEffect(afterTicket, locked, ClipAccessOperation.COPY) {} }
+    }
+
+    @Test
+    fun grantExpiryWhileWaitingForVaultLockPreventsEffectAndWipesDek() {
+        val clock = Clock()
+        val guard = FakeVaultGuard()
+        val authority = ClipAccessAuthority(clock::read, guard)
+        val locked = meta(locked = true)
+        val suppliedDek = ByteArray(32) { 0x5A }
+        authority.grantLocked(7L, suppliedDek, 10L)
+        val ticket = authority.issueTicket(locked, ClipAccessOperation.COPY)
+
+        // Keep a reference to the stored DEK so the wipe can be asserted after expiry.
+        val grantsField = ClipAccessAuthority::class.java.getDeclaredField("grants").apply {
+            isAccessible = true
+        }
+        @Suppress("UNCHECKED_CAST")
+        val grants = grantsField.get(authority) as Map<Long, Any>
+        val storedGrant = grants.getValue(7L)
+        val dekField = storedGrant.javaClass.getDeclaredField("dek").apply {
+            isAccessible = true
+        }
+        val storedDek = dekField.get(storedGrant) as ByteArray
+
+        val enteredGuard = CountDownLatch(1)
+        val releaseGuard = CountDownLatch(1)
+        guard.beforeProtectedBlock = {
+            enteredGuard.countDown()
+            check(releaseGuard.await(3, TimeUnit.SECONDS))
+        }
+        val effectRan = AtomicBoolean(false)
+        val effectFailure = java.util.concurrent.atomic.AtomicReference<Throwable?>()
+        val effect = Thread {
+            try {
+                authority.withAuthorizedEffect(ticket, locked, ClipAccessOperation.COPY) {
+                    effectRan.set(true)
+                }
+            } catch (error: Throwable) {
+                effectFailure.set(error)
+            }
+        }
+
+        effect.start()
+        assertTrue("effect did not reach the locked guard", enteredGuard.await(3, TimeUnit.SECONDS))
+        assertFalse(effectRan.get())
+
+        clock.now = 1_010L
+        releaseGuard.countDown()
+        effect.join(3_000L)
+
+        assertFalse("effect thread did not finish", effect.isAlive)
+        assertFalse("expired grant must not run the effect", effectRan.get())
+        assertTrue("expired grant should be rejected", effectFailure.get() is ClipAccessDeniedException)
+        assertFalse("expired grant should be removed", authority.hasGrant(7L))
+        assertTrue("stored DEK must be wiped", storedDek.all { it == 0.toByte() })
+        assertFalse("caller-owned DEK must remain unchanged", suppliedDek.all { it == 0.toByte() })
     }
 
     @Test
