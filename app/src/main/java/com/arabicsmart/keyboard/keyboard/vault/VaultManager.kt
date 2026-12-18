@@ -35,6 +35,14 @@ class KeystoreDeviceKeyProvider(private val key: KeystoreDeviceKey = KeystoreDev
     override fun cipher(): EnvelopeCipher = key.cipher()
 }
 
+/** علامة وصول مبهمة مرتبطة بجيل المدير وهوية الجلسة الحالية، ولا تحمل مرجع الجلسة. */
+internal class VaultSessionAccessToken internal constructor(
+    internal val epoch: Long,
+    internal val sessionIdentity: Any?
+)
+
+internal class VaultAccessTokenRejectedException(message: String) : Exception(message)
+
 /**
  * المالك الوحيد لـ[VaultCore] و[VaultSession] على مستوى عملية التطبيق (8.2-B2-1).
  *
@@ -123,6 +131,58 @@ class VaultManager internal constructor(
         }
 
     fun isUnlocked(): Boolean = currentSession() != null
+
+    /**
+     * يلتقط جيل حالة الخزنة وهوية الجلسة الحالية تحت sessionLock.
+     * إذا مرّر المستدعي جلسة، يجب أن تكون هي الجلسة الحالية بالفعل.
+     */
+    internal fun captureClipAccessToken(expectedSession: VaultSession? = null): VaultSessionAccessToken =
+        synchronized(sessionLock) {
+            if (operationState != VaultOperationState.IDLE) {
+                throw VaultAccessTokenRejectedException("vault lock is in progress")
+            }
+            val current = session?.takeIf { it.isOpen }
+            if (expectedSession != null && current !== expectedSession) {
+                throw VaultAccessTokenRejectedException("session is not current")
+            }
+            VaultSessionAccessToken(sessionEpoch, current?.accessIdentity)
+        }
+
+    /**
+     * يميز حالة انتقال القفل عن إبطال جيل انتهى بالفعل:
+     * null = PREPARING_LOCK، true = الرمز ما زال حاليًا، false = أصبح قديمًا.
+     */
+    internal fun matchesClipAccessToken(token: VaultSessionAccessToken): Boolean? =
+        synchronized(sessionLock) {
+            if (operationState != VaultOperationState.IDLE) return@synchronized null
+            val current = session?.takeIf { it.isOpen }
+            sessionEpoch == token.epoch && current?.accessIdentity === token.sessionIdentity
+        }
+
+    /**
+     * يتحقق من الجيل والهوية وينفذ الأثر تحت sessionLock نفسه.
+     * عند اشتراط جلسة مفتوحة، يمتد الحد إلى VaultSession.withOpen ليتسلسل مع close().
+     */
+    internal fun <T> withClipAccessToken(
+        token: VaultSessionAccessToken,
+        requireOpenSession: Boolean,
+        block: () -> T
+    ): T = synchronized(sessionLock) {
+        if (operationState != VaultOperationState.IDLE || sessionEpoch != token.epoch) {
+            throw VaultAccessTokenRejectedException("vault access generation changed")
+        }
+        val current = session?.takeIf { it.isOpen }
+        if (current?.accessIdentity !== token.sessionIdentity) {
+            throw VaultAccessTokenRejectedException("vault session was replaced")
+        }
+        if (requireOpenSession) {
+            val opened = current
+                ?: throw VaultAccessTokenRejectedException("no current vault session")
+            opened.withOpen(block)
+        } else {
+            block()
+        }
+    }
 
     /**
      * هل بدأ مسار التشفير؟ true ما دام للخزنة سجل (سليمًا كان أم تالفًا أم غير قابل للقراءة) أو دخل مكان ملفها

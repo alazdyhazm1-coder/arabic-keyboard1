@@ -1,5 +1,11 @@
 package com.arabicsmart.keyboard
 
+import com.arabicsmart.keyboard.clip.ClipAccessAuthority
+import com.arabicsmart.keyboard.clip.ClipAccessDeniedException
+import com.arabicsmart.keyboard.clip.ClipAccessOperation
+import com.arabicsmart.keyboard.clip.ClipMeta
+import com.arabicsmart.keyboard.clip.StorageState
+import com.arabicsmart.keyboard.clip.VaultManagerClipAccessGuard
 import com.arabicsmart.keyboard.vault.DeviceKeyProvider
 import com.arabicsmart.keyboard.vault.EnvelopeCipher
 import com.arabicsmart.keyboard.vault.FileAttemptStorage
@@ -13,6 +19,7 @@ import com.arabicsmart.keyboard.vault.VaultLockPreparation
 import com.arabicsmart.keyboard.vault.VaultOutcome
 import com.arabicsmart.keyboard.vault.VaultPhase
 import com.arabicsmart.keyboard.vault.VaultSession
+import com.arabicsmart.keyboard.vault.VaultAccessTokenRejectedException
 import com.arabicsmart.keyboard.vault.VaultRecord
 import com.arabicsmart.keyboard.vault.VaultStore
 import java.io.File
@@ -507,6 +514,303 @@ class VaultManagerTest {
         assertTrue(reached)
     }
 
+
+    @Test
+    fun clipAccessEffectHoldsTheManagerSessionBoundaryAheadOfLock() {
+        val env = Env()
+        val manager = env.manager()
+        assertTrue(env.setup(manager).ok)
+        val original = manager.currentSession()!!
+        val token = manager.captureClipAccessToken(original)
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val lockStarted = CountDownLatch(1)
+        val lockCompleted = CountDownLatch(1)
+        var lockOutcome: VaultOutcome? = null
+
+        val effect = Thread {
+            manager.withClipAccessToken(token, requireOpenSession = true) {
+                entered.countDown()
+                check(release.await(5, TimeUnit.SECONDS))
+            }
+        }
+        effect.start()
+        assertTrue(entered.await(3, TimeUnit.SECONDS))
+
+        val locker = Thread {
+            lockStarted.countDown()
+            manager.lock {
+                lockOutcome = it
+                lockCompleted.countDown()
+            }
+        }
+        locker.start()
+        assertTrue(lockStarted.await(3, TimeUnit.SECONDS))
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3)
+        while (locker.state != Thread.State.BLOCKED && System.nanoTime() < deadline) {
+            Thread.yield()
+        }
+        assertEquals(Thread.State.BLOCKED, locker.state)
+        assertEquals(1L, lockCompleted.count)
+
+        release.countDown()
+        effect.join(3_000L)
+        locker.join(3_000L)
+        assertFalse(effect.isAlive)
+        assertFalse(locker.isAlive)
+        assertTrue(lockOutcome?.ok == true)
+        assertFalse(original.isOpen)
+
+        var laterEffectRan = false
+        try {
+            manager.withClipAccessToken(token, requireOpenSession = true) { laterEffectRan = true }
+            fail("old access token must be rejected after lock")
+        } catch (_: VaultAccessTokenRejectedException) {
+            // expected
+        }
+        assertFalse(laterEffectRan)
+    }
+
+    @Test
+    fun authorityTicketAndRealVaultManagerShareTheAtomicLockBoundary() {
+        val env = Env()
+        val manager = env.manager()
+        assertTrue(env.setup(manager).ok)
+        val session = manager.currentSession()!!
+        val authority = ClipAccessAuthority({ 1_000L }, VaultManagerClipAccessGuard(manager))
+        val meta = ClipMeta(
+            71L, 1L, 1L, false, 0, 1, 1, 1L, "", "body",
+            storageState = StorageState.ACTIVE,
+            locked = true
+        )
+        authority.grantLocked(71L, ByteArray(32) { 8 }, 60_000L)
+        val ticket = authority.issueTicket(meta, ClipAccessOperation.COPY)
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val lockStarted = CountDownLatch(1)
+        val lockCompleted = CountDownLatch(1)
+
+        val effect = Thread {
+            authority.withAuthorizedEffect(ticket, meta, ClipAccessOperation.COPY) {
+                entered.countDown()
+                check(release.await(5, TimeUnit.SECONDS))
+            }
+        }
+        effect.start()
+        assertTrue(entered.await(3, TimeUnit.SECONDS))
+
+        val locker = Thread {
+            lockStarted.countDown()
+            manager.lock { lockCompleted.countDown() }
+        }
+        locker.start()
+        assertTrue(lockStarted.await(3, TimeUnit.SECONDS))
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3)
+        while (locker.state != Thread.State.BLOCKED && System.nanoTime() < deadline) {
+            Thread.yield()
+        }
+        assertEquals(Thread.State.BLOCKED, locker.state)
+        assertEquals(1L, lockCompleted.count)
+
+        release.countDown()
+        effect.join(3_000L)
+        locker.join(3_000L)
+        assertFalse(effect.isAlive)
+        assertFalse(locker.isAlive)
+        assertEquals(0L, lockCompleted.count)
+
+        var laterEffectRan = false
+        try {
+            authority.withAuthorizedEffect(ticket, meta, ClipAccessOperation.COPY) {
+                laterEffectRan = true
+            }
+            fail("authority must reject its old session ticket after vault lock")
+        } catch (_: ClipAccessDeniedException) {
+            // expected
+        }
+        assertFalse(laterEffectRan)
+    }
+
+    @Test
+    fun grantScopedEffectAlsoSerializesWithVaultLock() {
+        val env = Env()
+        val manager = env.manager()
+        assertTrue(env.setup(manager).ok)
+        val token = manager.captureClipAccessToken()
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val lockStarted = CountDownLatch(1)
+        val lockCompleted = CountDownLatch(1)
+
+        val effect = Thread {
+            manager.withClipAccessToken(token, requireOpenSession = false) {
+                entered.countDown()
+                check(release.await(5, TimeUnit.SECONDS))
+            }
+        }
+        effect.start()
+        assertTrue(entered.await(3, TimeUnit.SECONDS))
+
+        val locker = Thread {
+            lockStarted.countDown()
+            manager.lock { lockCompleted.countDown() }
+        }
+        locker.start()
+        assertTrue(lockStarted.await(3, TimeUnit.SECONDS))
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3)
+        while (locker.state != Thread.State.BLOCKED && System.nanoTime() < deadline) {
+            Thread.yield()
+        }
+        assertEquals(Thread.State.BLOCKED, locker.state)
+        assertEquals(1L, lockCompleted.count)
+
+        release.countDown()
+        effect.join(3_000L)
+        locker.join(3_000L)
+        assertFalse(effect.isAlive)
+        assertFalse(locker.isAlive)
+        assertEquals(0L, lockCompleted.count)
+
+        var laterEffectRan = false
+        try {
+            manager.withClipAccessToken(token, requireOpenSession = false) { laterEffectRan = true }
+            fail("grant-scoped token must be invalid after vault lock")
+        } catch (_: VaultAccessTokenRejectedException) {
+            // expected
+        }
+        assertFalse(laterEffectRan)
+    }
+
+    @Test
+    fun sessionReplacementWaitsForAnEffectAlreadyInsideTheManagerBoundary() {
+        val env = Env()
+        val manager = env.manager()
+        assertTrue(env.setup(manager).ok)
+        val original = manager.currentSession()!!
+        val token = manager.captureClipAccessToken(original)
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val replacementStarted = CountDownLatch(1)
+        val replacementCompleted = CountDownLatch(1)
+
+        val effect = Thread {
+            manager.withClipAccessToken(token, requireOpenSession = true) {
+                entered.countDown()
+                check(release.await(5, TimeUnit.SECONDS))
+            }
+        }
+        effect.start()
+        assertTrue(entered.await(3, TimeUnit.SECONDS))
+
+        val replacer = Thread {
+            replacementStarted.countDown()
+            manager.emergencyClose()
+            replacementCompleted.countDown()
+        }
+        replacer.start()
+        assertTrue(replacementStarted.await(3, TimeUnit.SECONDS))
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3)
+        while (replacer.state != Thread.State.BLOCKED && System.nanoTime() < deadline) {
+            Thread.yield()
+        }
+        assertEquals(Thread.State.BLOCKED, replacer.state)
+        assertEquals(1L, replacementCompleted.count)
+
+        release.countDown()
+        effect.join(3_000L)
+        replacer.join(3_000L)
+        assertFalse(effect.isAlive)
+        assertFalse(replacer.isAlive)
+        assertEquals(0L, replacementCompleted.count)
+        assertFalse(original.isOpen)
+
+        assertTrue(call { manager.unlock(pin(), it) }.ok)
+        val replacement = manager.currentSession()!!
+        assertNotEquals(original.accessIdentity, replacement.accessIdentity)
+
+        var laterEffectRan = false
+        try {
+            manager.withClipAccessToken(token, requireOpenSession = true) { laterEffectRan = true }
+            fail("token from the prior session must be rejected")
+        } catch (_: VaultAccessTokenRejectedException) {
+            // expected
+        }
+        assertFalse(laterEffectRan)
+    }
+
+    @Test
+    fun clipAccessTokenIsRejectedAsSoonAsLockPreparationStarts() {
+        val env = Env()
+        val manager = env.manager(registerPreparation = false)
+        var finishPreparation: ((Boolean) -> Unit)? = null
+        manager.registerLockPreparation(object : VaultLockPreparation {
+            override fun prepareLock(lease: VaultLockLease, completed: (Boolean) -> Unit) {
+                finishPreparation = completed
+            }
+        })
+        assertTrue(env.setup(manager).ok)
+        val original = manager.currentSession()!!
+        val token = manager.captureClipAccessToken(original)
+
+        manager.lock()
+        assertTrue(original.isOpen)
+        assertNull(manager.currentSession())
+
+        var ran = false
+        try {
+            manager.withClipAccessToken(token, requireOpenSession = true) { ran = true }
+            fail("token must be rejected during PREPARING_LOCK")
+        } catch (_: VaultAccessTokenRejectedException) {
+            // expected
+        }
+        assertFalse(ran)
+
+        finishPreparation!!(false)
+        assertSame(original, manager.currentSession())
+        assertTrue(original.isOpen)
+    }
+
+    @Test
+    fun clipAccessEffectCannotRunAfterManagerLockWins() {
+        val env = Env()
+        val manager = env.manager()
+        assertTrue(env.setup(manager).ok)
+        val original = manager.currentSession()!!
+        val token = manager.captureClipAccessToken(original)
+        assertTrue(call { manager.lock(it) }.ok)
+
+        var ran = false
+        try {
+            manager.withClipAccessToken(token, requireOpenSession = true) { ran = true }
+            fail("old access token must be rejected")
+        } catch (_: VaultAccessTokenRejectedException) {
+            // expected
+        }
+        assertFalse(ran)
+    }
+
+    @Test
+    fun anOldClipAccessTokenIsRejectedAfterSessionReplacement() {
+        val env = Env()
+        val manager = env.manager()
+        assertTrue(env.setup(manager).ok)
+        val original = manager.currentSession()!!
+        val token = manager.captureClipAccessToken(original)
+
+        manager.emergencyClose()
+        assertTrue(call { manager.unlock(pin(), it) }.ok)
+        val replacement = manager.currentSession()!!
+        assertNotEquals(original.accessIdentity, replacement.accessIdentity)
+
+        var ran = false
+        try {
+            manager.withClipAccessToken(token, requireOpenSession = true) { ran = true }
+            fail("token from the previous session must be rejected")
+        } catch (_: VaultAccessTokenRejectedException) {
+            // expected
+        }
+        assertFalse(ran)
+    }
 
     @Test
     fun resetPinOnAnOpenVaultPreservesTheExactSessionObject() {

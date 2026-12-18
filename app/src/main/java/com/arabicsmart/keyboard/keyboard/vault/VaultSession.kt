@@ -17,6 +17,9 @@ class VaultSession internal constructor(
     val vaultId: ByteArray
 ) : Closeable {
 
+    /** هوية مبهمة فريدة لعمر هذه الجلسة؛ لا تشير إلى مفاتيحها أو تحتفظ بالجلسة نفسها. */
+    internal val accessIdentity: Any = Any()
+
     @get:Synchronized
     val isOpen: Boolean get() = vmk != null
 
