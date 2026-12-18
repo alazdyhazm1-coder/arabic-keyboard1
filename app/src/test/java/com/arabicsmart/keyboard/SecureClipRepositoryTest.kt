@@ -241,7 +241,6 @@ class SecureClipRepositoryTest {
         })
         val pending = f.storage.get(id)!!
         assertEquals(StorageState.PENDING, pending.storageState)
-        assertFalse(f.authority.isAllowed(pending, null))
         assertEquals(text, f.legacyBodies.readText(pending.bodyFile))
 
         assertEquals(
@@ -336,69 +335,6 @@ class SecureClipRepositoryTest {
         assertNull(view.content)
         assertEquals(ClipAccessDeniedException.Reason.NO_SESSION, denied { f.secure().readText(id, null) })
         assertEquals(ClipAccessDeniedException.Reason.NO_SESSION, denied { f.secure().openBody(id, null) })
-    }
-
-    @Test
-    fun accessLeaseRechecksTheCapturedSessionAndGrantAtThePointOfEffect() {
-        val f = Fixture()
-        val activeSession = newSession()
-        val activeId = saved(f.secure().createClip("lease-bound-session", activeSession))
-        val activeLease = f.secure().accessLease(f.storage.get(activeId)!!, activeSession)
-        var effectRan = false
-
-        activeLease.withAccess { effectRan = true }
-        assertTrue(effectRan)
-
-        activeSession.close()
-        val replacementSession = newSession()
-        effectRan = false
-        assertEquals(
-            ClipAccessDeniedException.Reason.NO_SESSION,
-            denied { activeLease.withAccess { effectRan = true } }
-        )
-        assertFalse(effectRan)
-        assertTrue(replacementSession.isOpen)
-        replacementSession.close()
-
-        val g = Fixture()
-        val grantSession = newSession()
-        val dek = key32()
-        val lockedId = saved(g.secure().createClip("lease-bound-grant", grantSession, lockMaterial(dek)))
-        g.authority.grantLocked(lockedId, dek, 1_000L)
-        val lockedLease = g.secure().accessLease(g.storage.get(lockedId)!!, grantSession)
-        effectRan = false
-        g.now += 1_001L
-
-        assertEquals(
-            ClipAccessDeniedException.Reason.GRANT_EXPIRED,
-            denied { lockedLease.withAccess { effectRan = true } }
-        )
-        assertFalse(effectRan)
-    }
-
-    @Test
-    fun accessLeaseRejectsAnOpenButNoLongerCurrentSession() {
-        val f = Fixture()
-        val captured = newSession()
-        var current: VaultSession? = captured
-        f.authority.bindSessionValidator { candidate -> current === candidate }
-
-        val id = saved(f.secure().createClip("captured session", captured))
-        val lease = f.secure().accessLease(f.storage.get(id)!!, captured)
-        var published = false
-
-        lease.withAccess { published = true }
-        assertTrue(published)
-
-        // تحضير القفل يحجب currentSession قبل إغلاق كائن الجلسة؛ لا يجوز قبول أثر نشر جديد.
-        current = null
-        published = false
-        assertEquals(
-            ClipAccessDeniedException.Reason.NO_SESSION,
-            denied { lease.withAccess { published = true } }
-        )
-        assertFalse(published)
-        assertTrue(captured.isOpen)
     }
 
     @Test

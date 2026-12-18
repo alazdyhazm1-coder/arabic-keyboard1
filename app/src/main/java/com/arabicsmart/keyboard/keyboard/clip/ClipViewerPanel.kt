@@ -48,19 +48,14 @@ class ClipViewerPanel(
     }
 
     private sealed class OpenOutcome {
-        class Ready(
-            val index: ClipLineIndex,
-            val metaLines: Int,
-            val metaBytes: Long,
-            val lease: ClipAccessLease
-        ) : OpenOutcome()
+        class Ready(val index: ClipLineIndex, val metaLines: Int, val metaBytes: Long) : OpenOutcome()
         object TooManyLines : OpenOutcome()
         object Missing : OpenOutcome()
         object Failed : OpenOutcome()
     }
 
     private sealed class LoadOutcome {
-        class Ok(val batch: ViewBatch, val text: String, val lease: ClipAccessLease) : LoadOutcome()
+        class Ok(val batch: ViewBatch, val text: String) : LoadOutcome()
         object Missing : LoadOutcome()
         object Failed : LoadOutcome()
     }
@@ -81,9 +76,6 @@ class ClipViewerPanel(
             currentText = ""
             currentBatch = null
             index = null
-            accessWatch?.close()
-            accessWatch = null
-            accessLease = null
             if (::textView.isInitialized) {
                 textView.text = ""
             }
@@ -94,8 +86,6 @@ class ClipViewerPanel(
     private var index: ClipLineIndex? = null
     private var currentBatch: ViewBatch? = null
     private var currentText: String = ""
-    private var accessLease: ClipAccessLease? = null
-    private var accessWatch: ClipAccessWatch? = null
     private val history = ArrayList<Long>()
     private var loading = false
     private var gotoMode = false
@@ -144,9 +134,6 @@ class ClipViewerPanel(
         currentText = ""
         currentBatch = null
         index = null
-        accessWatch?.close()
-        accessWatch = null
-        accessLease = null
         if (::textView.isInitialized) {
             textView.text = ""
         }
@@ -357,7 +344,6 @@ class ClipViewerPanel(
     // ------------------------------------------------------------------
 
     private fun openJob(repo: ClipOperations, token: CancelToken): OpenOutcome {
-        val lease = repo.accessLease(clipId) ?: return OpenOutcome.Missing
         val meta = repo.meta(clipId) ?: return OpenOutcome.Missing
         val source = repo.openBody(clipId) ?: return OpenOutcome.Missing
 
@@ -368,7 +354,7 @@ class ClipViewerPanel(
                 ViewerLimits.READ_BUFFER
             ) { token.isCancelled }) {
                 is IndexResult.Built ->
-                    OpenOutcome.Ready(result.index, meta.lineCount, meta.byteCount, lease)
+                    OpenOutcome.Ready(result.index, meta.lineCount, meta.byteCount)
 
                 is IndexResult.TooManyLines -> OpenOutcome.TooManyLines
                 is IndexResult.Cancelled -> OpenOutcome.Failed
@@ -401,24 +387,19 @@ class ClipViewerPanel(
     private fun onOpened(outcome: OpenOutcome?) {
         when (outcome) {
             is OpenOutcome.Ready -> {
-                try {
-                    outcome.lease.withAccess {
-                        installAccessLease(outcome.lease)
-                        index = outcome.index
+                index = outcome.index
 
-                        // الملف هو المصدر الفعلي للعرض؛ التنبيه يصف الاختلاف الحقيقي (أسطر و/أو حجم).
-                        fixedNotice = ViewerMessages.metadataNotice(
-                            outcome.index.lineCount,
-                            outcome.metaLines,
-                            outcome.index.length,
-                            outcome.metaBytes
-                        )
+                // الملف هو المصدر الفعلي للعرض؛ التنبيه يصف الاختلاف الحقيقي (أسطر و/أو حجم).
+                fixedNotice = ViewerMessages.metadataNotice(
+                    outcome.index.lineCount,
+                    outcome.metaLines,
+                    outcome.index.length,
+                    outcome.metaBytes
+                )
 
-                        beginFirstBatch(outcome.index)
-                    }
-                } catch (_: ClipAccessDeniedException) {
-                    expireAccess()
-                }
+                beginFirstBatch(outcome.index)
+
+
             }
 
             is OpenOutcome.TooManyLines -> failOpen(ViewerMessages.TOO_MANY_LINES)
@@ -426,26 +407,6 @@ class ClipViewerPanel(
             is OpenOutcome.Failed -> failOpen(ViewerMessages.READ_FAILED)
             null -> failOpen(ViewerMessages.READ_FAILED)
         }
-    }
-
-    private fun installAccessLease(lease: ClipAccessLease) {
-        accessWatch?.close()
-        accessLease = lease
-        accessWatch = ClipAccessWatch(manager, lease) { expireAccess() }
-    }
-
-    /** يمحو أي نص وفهرس أصبح تصريح الوصول إليه غير صالح، ثم يعيد المستخدم إلى القائمة. */
-    private fun expireAccess() {
-        if (disposed) return
-        viewGate.cancelAll()
-        actionGate.cancelAll()
-        currentText = ""
-        currentBatch = null
-        index = null
-        textView.text = ""
-        dispose()
-        callbacks.onStatus(ClipMessages.CLIP_LOCKED, true)
-        callbacks.onBack()
     }
 
     private fun failOpen(text: String) {
@@ -509,7 +470,6 @@ class ClipViewerPanel(
         start: Long,
         previousOf: Boolean
     ): LoadOutcome {
-        val lease = repo.accessLease(clipId) ?: return LoadOutcome.Missing
         val source = repo.openBody(clipId) ?: return LoadOutcome.Missing
         val cancelled = { token.isCancelled }
 
@@ -528,14 +488,14 @@ class ClipViewerPanel(
                         val batch = planned.batch
 
                         if (batch.oversizeCluster) {
-                            LoadOutcome.Ok(batch, "", lease)
+                            LoadOutcome.Ok(batch, "")
                         } else {
                             val text = ViewBatcher.readText(source, batch, cancelled)
 
                             if (text == null) {
                                 LoadOutcome.Failed
                             } else {
-                                LoadOutcome.Ok(batch, text, lease)
+                                LoadOutcome.Ok(batch, text)
                             }
                         }
                     }
@@ -571,15 +531,8 @@ class ClipViewerPanel(
 
                 when (outcome) {
                     is LoadOutcome.Ok -> {
-                        try {
-                            outcome.lease.withAccess {
-                                installAccessLease(outcome.lease)
-                                onSuccess()
-                                showBatch(outcome.batch, outcome.text)
-                            }
-                        } catch (_: ClipAccessDeniedException) {
-                            expireAccess()
-                        }
+                        onSuccess()
+                        showBatch(outcome.batch, outcome.text)
                     }
 
                     is LoadOutcome.Missing -> {
@@ -717,34 +670,22 @@ class ClipViewerPanel(
         }
     }
 
-    private fun finishCopy(
-        text: String,
-        what: String,
-        tooLong: String,
-        lease: ClipAccessLease? = accessLease
-    ) {
+    private fun finishCopy(text: String, what: String, tooLong: String) {
         val count = CopyPolicy.codePointsCapped(text, CopyPolicy.MAX)
 
         if (count > CopyPolicy.MAX) {
             say(tooLong, true)
         } else if (text.isEmpty()) {
             say(ViewerMessages.SELECT_FIRST, true)
+        } else if (putOnClipboard(text)) {
+            // نسخ ناجح فقط يسجَّل «نسخ» على هذا المقطع.
+            manager.recordAction(clipId, ClipAction.COPY)
+            say(ViewerMessages.copied(what, count), false)
         } else {
-            val copied = try {
-                lease?.withAccess { putOnClipboard(text) } == true
-            } catch (_: ClipAccessDeniedException) {
-                expireAccess()
-                false
-            }
-            if (copied) {
-                manager.recordAction(clipId, ClipAction.COPY)
-                say(ViewerMessages.copied(what, count), false)
-            } else if (!disposed) {
-                say(ViewerMessages.COPY_FAILED, true)
-            }
+            say(ViewerMessages.COPY_FAILED, true)
         }
 
-        if (!disposed) refreshChrome()
+        refreshChrome()
     }
 
     private fun copyBatch() {
@@ -800,14 +741,11 @@ class ClipViewerPanel(
         )
     }
 
-    private data class CopyAllRead(val result: CappedText, val lease: ClipAccessLease)
-
-    private fun readAllJob(repo: ClipOperations, token: CancelToken): CopyAllRead? {
-        val lease = repo.accessLease(clipId) ?: return null
+    private fun readAllJob(repo: ClipOperations, token: CancelToken): CappedText? {
         val source = repo.openBody(clipId) ?: return null
 
         return try {
-            CopyAllRead(ClipTextReader.readCapped(source, CopyPolicy.MAX) { token.isCancelled }, lease)
+            ClipTextReader.readCapped(source, CopyPolicy.MAX) { token.isCancelled }
         } finally {
             try {
                 source.close()
@@ -826,20 +764,10 @@ class ClipViewerPanel(
         say(ViewerMessages.LOADING, false)
         refreshChrome()
 
-        manager.run<CopyAllRead?>({ repo -> readAllJob(repo, ticket.token) }) { outcome ->
+        manager.run<CappedText?>({ repo -> readAllJob(repo, ticket.token) }) { result ->
             if (!disposed && actionGate.isCurrent(ticket)) {
-                when (val result = outcome?.result) {
-                    is CappedText.Text -> {
-                        val lease = outcome!!.lease
-                        try {
-                            lease.withAccess {
-                                installAccessLease(lease)
-                                finishCopy(result.text, "النص كاملًا", ViewerMessages.copyAllTooLong(), lease)
-                            }
-                        } catch (_: ClipAccessDeniedException) {
-                            expireAccess()
-                        }
-                    }
+                when (result) {
+                    is CappedText.Text -> finishCopy(result.text, "النص كاملًا", ViewerMessages.copyAllTooLong())
 
                     is CappedText.TooLong -> {
                         say(ViewerMessages.copyAllTooLong(), true)

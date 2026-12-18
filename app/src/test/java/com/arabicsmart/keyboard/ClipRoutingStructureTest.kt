@@ -38,23 +38,18 @@ class ClipRoutingStructureTest {
                 depth = 1
                 i += 2
             } else if (c == '/' && next == '/') {
-                while (i < source.length && source[i] != '\n') {
-                    i++
-                }
+                while (i < source.length && source[i] != '\n') i++
             } else if (c == '"' || c == '\'') {
                 out.append(c)
                 i++
-
                 while (i < source.length && source[i] != c) {
                     if (source[i] == '\\' && i + 1 < source.length) {
                         out.append(source[i])
                         i++
                     }
-
                     out.append(source[i])
                     i++
                 }
-
                 if (i < source.length) {
                     out.append(c)
                     i++
@@ -64,7 +59,6 @@ class ClipRoutingStructureTest {
                 i++
             }
         }
-
         return out.toString()
     }
 
@@ -85,20 +79,15 @@ class ClipRoutingStructureTest {
             "clip/CaptureFlow.kt",
             "clip/ClipManager.kt"
         )
-
         for (path in callers) {
             val text = code(path)
-
-            for (name in repositoryNames) {
-                assertFalse("$path references $name", text.contains(name))
-            }
+            for (name in repositoryNames) assertFalse("$path references $name", text.contains(name))
         }
     }
 
     @Test
     fun theManagerRunsEveryOperationThroughTheRouterOnItsSingleExecutor() {
         val manager = code("clip/ClipManager.kt")
-
         assertTrue(manager.contains("fun <T> run(work: (ClipOperations) -> T"))
         assertTrue(manager.contains("fun <T> runWithDenial("))
         assertTrue(manager.contains("onVaultStateChanged = {"))
@@ -110,10 +99,7 @@ class ClipRoutingStructureTest {
         assertFalse(manager.contains("SqliteClipStorage"))
         assertFalse(manager.contains("VaultManager"))
         assertFalse(manager.contains("Log."))
-
-        // العمليات الثقيلة تُنفَّذ داخل executor.execute فقط.
         val run = manager.substring(manager.indexOf("fun <T> run("), manager.indexOf("fun recordAction"))
-
         assertTrue(run.contains("executor.execute"))
         assertTrue(run.indexOf("executor.execute") < run.indexOf("operations()"))
     }
@@ -121,12 +107,10 @@ class ClipRoutingStructureTest {
     @Test
     fun theRouterIsBuiltOnlyInTheFactoryAndItsInputsAreTheSingleDatabase() {
         val factory = code("clip/ClipRouterFactory.kt")
-
         assertTrue(factory.contains("ClipOperationRouter("))
         assertEquals(1, Regex("SqliteClipStorage\\(").findAll(factory).count())
         assertTrue(factory.contains("vault.exists()"))
         assertTrue(factory.contains("vault.currentSession()"))
-
         for (path in listOf("ime/ArabicImeService.kt", "settings/ClipEditActivity.kt", "clip/ClipManager.kt", "clip/ClipboardPanel.kt")) {
             assertFalse(path, code(path).contains("ClipOperationRouter("))
         }
@@ -135,46 +119,43 @@ class ClipRoutingStructureTest {
     @Test
     fun theRouterDecidesFromStorageStateAndTheVaultNotFromThePinToggle() {
         val router = code("clip/ClipOperationRouter.kt")
-
         assertTrue(router.contains("gate.encryptionStarted()"))
         assertTrue(router.contains("gate.session()"))
         assertFalse(router.contains("ClipSettings"))
         assertFalse(router.contains("settings."))
         assertFalse(router.contains("Log."))
-        // لا مسار نصي بعد التهيئة: الحفظ الجديد يذهب إلى createClip عند بدء التشفير.
         assertTrue(router.contains("secure.createClip("))
         assertTrue(router.contains("secure.migrateOne("))
         assertTrue(router.contains("StorageState.PENDING"))
     }
 
     @Test
-    fun legacyRepositoryKeepsItsGuardsAgainstEncryptedBodies() {
-        val repo = read("clip/ClipRepository.kt")
+    fun legacyRepositoryAllowsOnlyLegacyBodiesAndRejectsEncryptedOrPendingRows() {
+        val repo = code("clip/ClipRepository.kt")
+        val updateStart = repo.indexOf("fun updateText")
+        assertTrue("updateText must exist", updateStart >= 0)
+        val updateEnd = repo.indexOf("\n    fun ", updateStart + 1).let { if (it < 0) repo.length else it }
+        val updateBody = repo.substring(updateStart, updateEnd)
+        assertTrue("updateText must reject ACTIVE rows", updateBody.contains("isEncrypted(meta)"))
 
-        for (fn in listOf("fun updateText", "fun readText", "fun openBody")) {
+        for (fn in listOf("fun readText", "fun openBody")) {
             val start = repo.indexOf(fn)
-            val body = repo.substring(start, minOf(repo.length, start + 700))
-
-            assertTrue("$fn must refuse encrypted rows", body.contains("isEncrypted(meta)"))
+            assertTrue("$fn must exist", start >= 0)
+            val end = repo.indexOf("\n    fun ", start + fn.length).let { if (it < 0) repo.length else it }
+            val body = repo.substring(start, end)
+            assertTrue("$fn must allow only LEGACY_PLAINTEXT", body.contains("meta.storageState != StorageState.LEGACY_PLAINTEXT"))
+            assertTrue("$fn must explicitly reject PENDING", body.contains("StorageState.PENDING"))
         }
     }
 
     @Test
     fun nothingForbiddenWasAddedByThisBatch() {
         val manifest = File("src/main/AndroidManifest.xml").readText(Charsets.UTF_8)
-
         assertFalse(manifest.contains("INTERNET"))
         assertFalse(manifest.contains("READ_MEDIA"))
         assertFalse(manifest.contains("READ_EXTERNAL_STORAGE"))
-
-        for (path in listOf(
-            "clip/ClipOperationRouter.kt",
-            "clip/ClipOperations.kt",
-            "clip/ClipRouterFactory.kt",
-            "clip/SecureClipRepository.kt"
-        )) {
+        for (path in listOf("clip/ClipOperationRouter.kt", "clip/ClipOperations.kt", "clip/ClipRouterFactory.kt", "clip/SecureClipRepository.kt")) {
             val text = code(path)
-
             assertFalse(path, text.contains("MediaStore"))
             assertFalse(path, text.contains("ContentObserver"))
             assertFalse(path, text.contains("primaryClip"))

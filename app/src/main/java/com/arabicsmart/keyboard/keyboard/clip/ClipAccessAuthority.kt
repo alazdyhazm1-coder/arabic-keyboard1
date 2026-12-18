@@ -10,7 +10,6 @@ import com.arabicsmart.keyboard.vault.VaultSession
 import com.arabicsmart.keyboard.vault.purposeKey
 import java.io.Closeable
 import java.security.SecureRandom
-import java.util.concurrent.CopyOnWriteArrayList
 
 /** رفض وصول مركزي. لا يحمل نصًا ولا مفتاحًا. */
 class ClipAccessDeniedException(val reason: Reason, message: String? = null) : Exception(message ?: reason.name) {
@@ -56,21 +55,6 @@ class ClipKeys internal constructor(
 }
 
 /**
- * تصريح عملية قصير العمر مربوط بمعرّف المقطع وحالة تخزينه وكائن جلسة الخزنة نفسه.
- * يجب تنفيذ أثر النشر داخل withAccess؛ فلا يكفي فحص الصلاحية عند بداية القراءة.
- */
-class ClipAccessLease internal constructor(
-    private val authority: ClipAccessAuthority,
-    val clipId: Long,
-    private val meta: ClipMeta,
-    private val session: VaultSession?,
-    val expiresAtMillis: Long?,
-    val requiresSession: Boolean
-) {
-    fun <T> withAccess(block: () -> T): T = authority.withAccess(meta, session, block)
-}
-
-/**
  * البوابة المركزية الوحيدة لصلاحيات المقاطع (D2-A). كل مسار يقرأ جسم مقطع مشفر أو بياناته الوصفية
  * أو يعدّل مقطعًا مقفلًا يمر من هنا، على مستوى المستودع لا الواجهة.
  *
@@ -83,38 +67,9 @@ class ClipAccessLease internal constructor(
  */
 class ClipAccessAuthority(private val clock: () -> Long) {
 
-    private fun sessionIsOpen(session: VaultSession): Boolean = session.isOpen
-
     private class Grant(val dek: ByteArray, val expiresAt: Long)
 
     private val grants = HashMap<Long, Grant>()
-    private val revocationListeners = CopyOnWriteArrayList<(Long?) -> Unit>()
-
-    fun addRevocationListener(listener: (Long?) -> Unit) {
-        revocationListeners.add(listener)
-    }
-
-    fun removeRevocationListener(listener: (Long?) -> Unit) {
-        revocationListeners.remove(listener)
-    }
-
-    private fun notifyRevoked(clipId: Long?) {
-        for (listener in revocationListeners) {
-            try {
-                listener(clipId)
-            } catch (_: Exception) {
-                // فشل مراقب واحد لا يمنع إبطال بقية الواجهات.
-            }
-        }
-    }
-
-    @Synchronized
-    fun createLease(meta: ClipMeta, session: VaultSession?): ClipAccessLease {
-        requireAccess(meta, session)
-        val expiry = if (meta.locked) grants[meta.id]?.expiresAt else null
-        val requiresSession = !meta.locked && meta.storageState == StorageState.ACTIVE
-        return ClipAccessLease(this, meta.id, meta, session, expiry, requiresSession)
-    }
 
     /** يمنح تصريحًا لمقطع واحد (يُنسخ DEK ويُمسح عند السحب/الانتهاء). */
     @Synchronized
@@ -126,44 +81,35 @@ class ClipAccessAuthority(private val clock: () -> Long) {
         grants[clipId] = Grant(dek.copyOf(), clock() + ttlMillis)
     }
 
+    @Synchronized
     fun revoke(clipId: Long) {
-        val revoked = synchronized(this) {
-            grants.remove(clipId)?.also { it.dek.fill(0) } != null
-        }
-        if (revoked) notifyRevoked(clipId)
+        grants.remove(clipId)?.dek?.fill(0)
     }
 
     /** يسحب كل التصاريح (القفل العام). */
+    @Synchronized
     fun revokeAll() {
-        val revoked = synchronized(this) {
-            val hadGrants = grants.isNotEmpty()
-            for (grant in grants.values) {
-                grant.dek.fill(0)
-            }
-            grants.clear()
-            hadGrants
+        for (grant in grants.values) {
+            grant.dek.fill(0)
         }
-        if (revoked) notifyRevoked(null)
-    }
 
-    /** 0 = لا توجد منحة، 1 = انتهت، 2 = صالحة. يسحب المنتهية ويبلغ مراقبيها. */
-    private fun grantStatus(clipId: Long): Int {
-        val state = synchronized(this) {
-            val grant = grants[clipId] ?: return@synchronized 0
-            if (clock() >= grant.expiresAt) {
-                grant.dek.fill(0)
-                grants.remove(clipId)
-                1
-            } else {
-                2
-            }
-        }
-        if (state == 1) notifyRevoked(clipId)
-        return state
+        grants.clear()
     }
 
     /** هل لمعرّف المقطع تصريح وصول صالح الآن؟ (يسحب المنتهي). */
-    fun hasGrant(clipId: Long): Boolean = grantStatus(clipId) == 2
+    @Synchronized
+    fun hasGrant(clipId: Long): Boolean {
+        val grant = grants[clipId] ?: return false
+
+        if (clock() >= grant.expiresAt) {
+            grant.dek.fill(0)
+            grants.remove(clipId)
+
+            return false
+        }
+
+        return true
+    }
 
     /**
      * يتحقق دون فتح مفاتيح: ACTIVE غير المقفل يتطلب جلسة خزنة مفتوحة، والمقطع المقفل فرديًا يتطلب
@@ -180,25 +126,19 @@ class ClipAccessAuthority(private val clock: () -> Long) {
         }
 
         if (meta.locked) {
-            when (grantStatus(meta.id)) {
-                2 -> Unit
-                1 -> throw ClipAccessDeniedException(
-                    ClipAccessDeniedException.Reason.GRANT_EXPIRED,
-                    "locked clip grant expired"
-                )
-                else -> throw ClipAccessDeniedException(
+            if (!hasGrant(meta.id)) {
+                throw ClipAccessDeniedException(
                     ClipAccessDeniedException.Reason.NO_GRANT,
                     "locked clip requires access"
                 )
             }
+
             return
         }
 
         // ACTIVE غير المقفل ما زال محتوى خزنة: لا تكفي حقيقة أنه غير مقفل فرديًا.
         // يجب أن تكون جلسة الخزنة العامة مفتوحة لكل عملية تمس جسمه أو تحذفه.
-        if (meta.storageState == StorageState.ACTIVE &&
-            (session == null || !sessionIsOpen(session))
-        ) {
+        if (meta.storageState == StorageState.ACTIVE && (session == null || !session.isOpen)) {
             throw ClipAccessDeniedException(
                 ClipAccessDeniedException.Reason.NO_SESSION,
                 "active clip requires an open vault session"
@@ -239,7 +179,7 @@ class ClipAccessAuthority(private val clock: () -> Long) {
     /** تحقق لا يرمي: هل يُسمح بالعملية على [meta] الآن؟ */
     fun isAllowed(meta: ClipMeta, session: VaultSession? = null): Boolean = when (meta.storageState) {
         StorageState.LEGACY_PLAINTEXT -> !meta.locked || hasGrant(meta.id)
-        StorageState.ACTIVE -> if (meta.locked) hasGrant(meta.id) else session?.let(::sessionIsOpen) == true
+        StorageState.ACTIVE -> if (meta.locked) hasGrant(meta.id) else session?.isOpen == true
         StorageState.PENDING -> false
         else -> false
     }
@@ -258,8 +198,8 @@ class ClipAccessAuthority(private val clock: () -> Long) {
         if (lockDek != null) keysFromDek(clipId, lockDek.copyOf(), { true }) else vaultKeys(clipId, session)
 
     private fun vaultKeys(clipId: Long, session: VaultSession?): ClipKeys {
-        if (session == null || !sessionIsOpen(session)) {
-            throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NO_SESSION, "no current open vault session")
+        if (session == null || !session.isOpen) {
+            throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NO_SESSION, "no open vault session")
         }
 
         try {
@@ -268,7 +208,7 @@ class ClipAccessAuthority(private val clock: () -> Long) {
                 session.keyWrapper(),
                 session.purposeKey(KeyPurpose.METADATA),
                 session.purposeKey(KeyPurpose.CONTENT_HASH),
-                { sessionIsOpen(session) },
+                { session.isOpen },
                 {}
             )
         } catch (e: VaultException) {

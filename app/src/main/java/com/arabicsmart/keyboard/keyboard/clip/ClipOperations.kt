@@ -20,9 +20,6 @@ interface ClipOperations : ClipMigrationOperations {
 
     fun readText(id: Long): String?
 
-    /** تصريح مربوط بالمقطع والجلسة التي أجازت الوصول؛ يجب تغليف نشر النتيجة داخل withAccess. */
-    fun accessLease(id: Long): ClipAccessLease?
-
     /** مصدر بايتات الجسم (يغلقه المستدعي)؛ ACTIVE عبر المستودع المشفر حصريًا. */
     fun openBody(id: Long): ClipByteSource?
 

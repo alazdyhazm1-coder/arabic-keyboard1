@@ -34,7 +34,6 @@ class ClipManager private constructor(context: Context) {
     // مراقبو تغيّر بيانات الحافظة (تُستدعى على الخيط الرئيسي).
     private val changeListeners = CopyOnWriteArrayList<() -> Unit>()
     private val vaultLockListeners = CopyOnWriteArrayList<() -> Unit>()
-    private val accessRevokedListeners = CopyOnWriteArrayList<(Long?) -> Unit>()
     private val notifyPending = AtomicBoolean(false)
 
     // منسق واحد فوق منفذ clip-io الموجود؛ callbacks المتقاربة تُدمج ولا تنشئ منفذًا موازيًا.
@@ -59,28 +58,6 @@ class ClipManager private constructor(context: Context) {
 
     fun removeVaultLockListener(listener: () -> Unit) {
         vaultLockListeners.remove(listener)
-    }
-
-    /** يُبطل نصوص الواجهات عند سحب تصريح مقطع محدد أو انتهاء مدته؛ null يعني كل المقاطع. */
-    fun addAccessRevokedListener(listener: (Long?) -> Unit) {
-        accessRevokedListeners.add(listener)
-    }
-
-    fun removeAccessRevokedListener(listener: (Long?) -> Unit) {
-        accessRevokedListeners.remove(listener)
-    }
-
-    private fun notifyAccessRevoked(clipId: Long?) {
-        val dispatch = {
-            for (listener in accessRevokedListeners) {
-                try {
-                    listener(clipId)
-                } catch (_: Exception) {
-                    // فشل مستمع واحد لا يمنع إبطال بقية الواجهات.
-                }
-            }
-        }
-        if (Looper.myLooper() == Looper.getMainLooper()) dispatch() else main.post { dispatch() }
     }
 
     private fun notifyVaultLocked() {
@@ -140,8 +117,7 @@ class ClipManager private constructor(context: Context) {
                 notifyChanged()
                 requestMaintenance()
             },
-            onVaultLocked = ::notifyVaultLocked,
-            onAccessRevoked = ::notifyAccessRevoked
+            onVaultLocked = ::notifyVaultLocked
         )
 
         ops = created

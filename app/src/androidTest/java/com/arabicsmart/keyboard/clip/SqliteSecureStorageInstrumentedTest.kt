@@ -478,6 +478,44 @@ class SqliteSecureStorageInstrumentedTest {
         assertEquals(0, storage.allIncludingHidden().size)
     }
 
+    @Test
+    fun setPreviewTailsDoesNotWriteWhenLegacyRowChangesStateOrBecomesLocked() {
+        val root = dir()
+        val file = File(root, "clips.db")
+        val storage = SqliteClipStorage(file)
+
+        fun row(hash: String) = NewRow(
+            100L, 200L, 1, 20, 20L, hash, "preview", "$hash.txt", null
+        )
+
+        val pendingId = storage.insert(row("pending-after-read"))
+        val lockedId = storage.insert(row("locked-after-read"))
+        val eligibleId = storage.insert(row("still-legacy"))
+
+        // هذه ذيول حُسبت قبل أن تتغير حالة الصفين الأولين.
+        val calculated = listOf(
+            pendingId to "stale-pending-tail",
+            lockedId to "stale-locked-tail",
+            eligibleId to "valid-tail"
+        )
+
+        SQLiteDatabase.openDatabase(file.path, null, SQLiteDatabase.OPEN_READWRITE).use { db ->
+            val pending = ContentValues().apply {
+                put("storage_state", StorageState.PENDING.toString())
+            }
+            assertEquals(1, db.update("clips", pending, "id = ?", arrayOf(pendingId.toString())))
+
+            val locked = ContentValues().apply { put("locked", 1) }
+            assertEquals(1, db.update("clips", locked, "id = ?", arrayOf(lockedId.toString())))
+        }
+
+        storage.setPreviewTails(calculated)
+
+        assertNull(storage.getIncludingHidden(pendingId)!!.previewTail)
+        assertNull(storage.get(lockedId)!!.previewTail)
+        assertEquals("valid-tail", storage.get(eligibleId)!!.previewTail)
+    }
+
     // ---------------- المستودع المشفر فوق SQLite الفعلي ----------------
 
     private class SoftDevice : EnvelopeCipher {

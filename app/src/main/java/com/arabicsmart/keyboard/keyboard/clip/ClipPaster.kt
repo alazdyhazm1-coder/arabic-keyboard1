@@ -19,8 +19,6 @@ class ClipPaster(
 ) {
 
     private var session: PasteSession? = null
-    private var accessLease: ClipAccessLease? = null
-    private var accessDeniedReason: ClipAccessDeniedException.Reason? = null
     private var onCompleted: (() -> Unit)? = null
 
     fun isPasting(): Boolean = session != null
@@ -30,12 +28,7 @@ class ClipPaster(
      * إن تغيّر الرمز أثناء القراءة لا يُرسل شيء. [onCompleted] تُستدعى مرة واحدة فقط عند اكتمال اللصق
      * كاملًا (حالة COMPLETED)؛ لا تُستدعى عند التوقف أو تغيّر الحقل أو الخطأ.
      */
-    fun paste(
-        text: String,
-        tokenAtClick: Int,
-        lease: ClipAccessLease,
-        onCompleted: (() -> Unit)? = null
-    ) {
+    fun paste(text: String, tokenAtClick: Int, onCompleted: (() -> Unit)? = null) {
         if (session != null || text.isEmpty()) {
             return
         }
@@ -56,8 +49,6 @@ class ClipPaster(
         }
 
         session = created
-        accessLease = lease
-        accessDeniedReason = null
         this.onCompleted = onCompleted
         onStart()
         onActive(true)
@@ -86,16 +77,7 @@ class ClipPaster(
                 return
             }
 
-            val lease = accessLease ?: throw ChunkNotSentException(IllegalStateException("clip access lease missing"))
-            val more = current.step(token()) { chunk ->
-                try {
-                    lease.withAccess { ChunkCommitter.commit(ic, chunk) }
-                } catch (e: ClipAccessDeniedException) {
-                    accessDeniedReason = e.reason
-                    // لم تبدأ كتلة الإدراج بعد؛ لا نعدها غير مؤكدة ولا نرسل أي كتلة لاحقة.
-                    throw ChunkNotSentException(e)
-                }
-            }
+            val more = current.step(token()) { chunk -> ChunkCommitter.commit(ic, chunk) }
 
             if (more) {
                 handler.post { step() }
@@ -111,7 +93,6 @@ class ClipPaster(
 
     private fun finish(finished: PasteSession) {
         session = null
-        accessLease = null
 
         val completion = onCompleted
         onCompleted = null
@@ -126,11 +107,9 @@ class ClipPaster(
 
         try {
             onActive(false)
-            val denied = accessDeniedReason
-            accessDeniedReason = null
             onReport(
-                denied?.let { ClipMessages.accessDenied(it) } ?: ClipMessages.pasteReport(finished),
-                denied != null || finished.state != PasteSession.State.COMPLETED
+                ClipMessages.pasteReport(finished),
+                finished.state != PasteSession.State.COMPLETED
             )
         } catch (e: Exception) {
             // لا شيء: التقرير للمستخدم فقط.
