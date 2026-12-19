@@ -556,18 +556,24 @@ class ClipRepository(
         val deleted = ArrayList<ClipMeta>()
         var skipped = 0
         withStorageMutation { changed ->
-            for (id in ids.distinct()) {
-                val current = storage.get(id) ?: continue
-                // أعد قراءة الحالة والتحقق من التفويض داخل القفل والمعاملة، لا من لقطة سابقة.
-                if (current.storageState == StorageState.PENDING) continue
-                if (!allowed(current)) {
-                    if (current.locked) skipped++
-                    continue
+            val currentRows = ids.distinct().mapNotNull { storage.get(it) }
+            val allowedRows = currentRows.filter { current ->
+                current.storageState != StorageState.PENDING && allowed(current)
+            }
+            skipped = currentRows.count { current ->
+                current.storageState != StorageState.PENDING && current.locked && !allowed(current)
+            }
+
+            // عملية التخزين الجماعية مصممة لتكون all-or-nothing داخل هذه المعاملة.
+            if (allowedRows.isNotEmpty()) {
+                storage.deleteMany(allowedRows.map { it.id })
+                for (row in allowedRows) {
+                    if (storage.get(row.id) != null) {
+                        throw IllegalStateException("clip deletion did not take effect")
+                    }
+                    changed(row.id)
+                    deleted.add(row)
                 }
-                storage.delete(id)
-                if (storage.get(id) != null) throw IllegalStateException("clip deletion did not take effect")
-                changed(id)
-                deleted.add(current)
             }
         }
 
