@@ -538,7 +538,7 @@ class SqliteSecureStorageInstrumentedTest {
         val storage = SqliteClipStorage(dbFile)
         val legacyBodies = ClipBodyFiles(root)
         val enc = EncryptedBodyFiles(root)
-        val authority = ClipAccessAuthority { now }
+        val authority = ClipAccessAuthority({ now }, null, storage)
         val hasher = ClipHasher(ByteArray(32) { 3 })
         val legacyRepo = ClipRepository(storage, legacyBodies, { hasher.hash(it) }, { now }, authority, enc)
 
