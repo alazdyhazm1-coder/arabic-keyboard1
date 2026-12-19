@@ -762,7 +762,7 @@ class ClipViewerPanel(
                     false
                 }
                 if (copied) {
-                    // التسجيل منفصل عن قفل السلطة ويحدث فقط بعد setPrimaryClip الفعلي.
+                    // التسجيل منفصل عن قفل السلطة ويحدث فقط بعد نجاح وضع المحتوى في الحافظة.
                     manager.recordAction(clipId, ClipAction.COPY)
                     say(ViewerMessages.copied(what, count), false)
                 } else {

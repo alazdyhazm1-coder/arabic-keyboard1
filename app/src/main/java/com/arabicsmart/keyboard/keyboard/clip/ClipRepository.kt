@@ -555,25 +555,20 @@ class ClipRepository(
     fun deleteManyReport(ids: Collection<Long>): DeleteReport {
         val deleted = ArrayList<ClipMeta>()
         var skipped = 0
-        try {
-            withStorageMutation { changed ->
-                for (id in ids.distinct()) {
-                    val current = storage.get(id) ?: continue
-                    // أعد قراءة الحالة والتحقق من التفويض داخل القفل والمعاملة، لا من لقطة سابقة.
-                    if (current.storageState == StorageState.PENDING) continue
-                    if (!allowed(current)) {
-                        if (current.locked) skipped++
-                        continue
-                    }
-                    storage.delete(id)
-                    if (storage.get(id) != null) throw IllegalStateException("clip deletion did not take effect")
-                    changed(id)
-                    deleted.add(current)
+        withStorageMutation { changed ->
+            for (id in ids.distinct()) {
+                val current = storage.get(id) ?: continue
+                // أعد قراءة الحالة والتحقق من التفويض داخل القفل والمعاملة، لا من لقطة سابقة.
+                if (current.storageState == StorageState.PENDING) continue
+                if (!allowed(current)) {
+                    if (current.locked) skipped++
+                    continue
                 }
+                storage.delete(id)
+                if (storage.get(id) != null) throw IllegalStateException("clip deletion did not take effect")
+                changed(id)
+                deleted.add(current)
             }
-        } catch (e: Exception) {
-            // معاملة SQLite تتراجع كلها؛ لا تُحذف الملفات ولا تُبلغ عن حذف جزئي.
-            return DeleteReport(emptyList(), skipped)
         }
 
         for (meta in deleted) quietly { deleteFilesOf(meta) }
