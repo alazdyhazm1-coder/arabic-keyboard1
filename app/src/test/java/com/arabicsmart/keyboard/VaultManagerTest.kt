@@ -622,7 +622,7 @@ class VaultManagerTest {
 
         var laterEffectRan = false
         try {
-            authority.withAuthorizedEffect(ticket, meta, ClipAccessOperation.COPY) {
+            authority.withAuthorizedEffect(ticket, meta.id, ClipAccessOperation.COPY) {
                 laterEffectRan = true
             }
             fail("authority must reject its old session ticket after vault lock")
@@ -923,7 +923,7 @@ class VaultManagerTest {
 
         var laterEffectRan = false
         try {
-            authority.withAuthorizedEffect(ticket, meta, ClipAccessOperation.READ_CONTENT) {
+            authority.withAuthorizedEffect(ticket, meta.id, ClipAccessOperation.READ_CONTENT) {
                 laterEffectRan = true
             }
             fail("old active-session ticket must be rejected after vault lock")
