@@ -116,6 +116,29 @@ class SecureClipRepository(
     private fun <T> withStorageMutation(block: ((Long) -> Unit) -> T): T =
         authority.withStorageMutation(block)
 
+    /** إصدار السياق الأصلي قبل بدء أي قراءة للمحتوى المحمي. */
+    internal fun beginAuthorizedOperation(
+        clipId: Long,
+        operation: ClipAccessOperation,
+        session: VaultSession?
+    ): ClipOperationStart {
+        return try {
+            val ticket = authority.issueTicket(clipId, operation, session)
+                ?: return ClipOperationStart.NotFound
+            ClipOperationStart.Issued(ClipOperationContext(ticket))
+        } catch (error: ClipAccessDeniedException) {
+            ClipOperationStart.Denied(error.reason)
+        }
+    }
+
+    /** تنفيذ الأثر القصير بالتذكرة الأصلية؛ لا تُعاد إصدارها عند callback. */
+    internal fun <T> withAuthorizedEffect(
+        context: ClipOperationContext,
+        clipId: Long,
+        operation: ClipAccessOperation,
+        block: () -> T
+    ): T = context.withAuthorizedEffect(authority, clipId, operation, block)
+
     private fun fileIdHex(fileId: ByteArray): String = buildString(fileId.size * 2) {
         for (byte in fileId) append((byte.toInt() and 0xff).toString(16).padStart(2, '0'))
     }

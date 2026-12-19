@@ -9,30 +9,28 @@ internal object ClipReconcileExecutor {
         rows: SecureRowStorage?,
         legacyBodies: ClipBodies,
         enc: EncryptedBodies?,
-        authority: ClipAccessAuthority? = null,
-        expectedRows: Map<Long, ClipMeta>? = null
+        authority: ClipAccessAuthority,
+        expectedRows: Map<Long, ClipMeta>
     ) {
         for (id in plan.legacyRowsToDelete) {
             quietly {
                 val delete = {
                     val current = storage.get(id)
-                    val expected = expectedRows?.get(id)
-                    if (current != null &&
+                    val expected = expectedRows[id]
+                    if (current != null && expected != null &&
                         current.storageState == StorageState.LEGACY_PLAINTEXT &&
-                        (expected == null || (
-                            expected.storageState == current.storageState &&
-                            expected.bodyFile == current.bodyFile &&
-                            expected.locked == current.locked
-                        ))
+                        expected.storageState == current.storageState &&
+                        expected.bodyFile == current.bodyFile &&
+                        expected.locked == current.locked
                     ) {
                         storage.delete(id)
                         if (storage.get(id) != null) throw IllegalStateException("legacy reconcile deletion did not take effect")
                         current
                     } else null
                 }
-                if (authority != null) authority.withStorageMutation { changed ->
+                authority.withStorageMutation { changed ->
                     delete()?.also { changed(id) }
-                } else storage.inTransaction { delete() }
+                }
             }
         }
 
@@ -55,25 +53,23 @@ internal object ClipReconcileExecutor {
                 quietly {
                     val transition = {
                         val current = storage.getIncludingHidden(id)
-                        val expected = expectedRows?.get(id)
-                        if (current != null &&
+                        val expected = expectedRows[id]
+                        if (current != null && expected != null &&
                             current.storageState == StorageState.PENDING &&
                             current.pendingKind == PendingKind.MIGRATE &&
-                            (expected == null || (
-                                expected.storageState == current.storageState &&
-                                expected.pendingKind == current.pendingKind &&
-                                expected.bodyFile == current.bodyFile &&
-                                expected.locked == current.locked &&
-                                expected.pendingSource == current.pendingSource &&
-                                expected.pendingDest == current.pendingDest &&
-                                expected.fileIdHex == current.fileIdHex
-                            )) &&
+                            expected.storageState == current.storageState &&
+                            expected.pendingKind == current.pendingKind &&
+                            expected.bodyFile == current.bodyFile &&
+                            expected.locked == current.locked &&
+                            expected.pendingSource == current.pendingSource &&
+                            expected.pendingDest == current.pendingDest &&
+                            expected.fileIdHex == current.fileIdHex &&
                             rows.abortMigration(id)
                         ) id else null
                     }
-                    if (authority != null) authority.withStorageMutation { changed ->
+                    authority.withStorageMutation { changed ->
                         transition()?.also { changed(it) }
-                    } else storage.inTransaction { transition() }
+                    }
                 }
             }
 
@@ -81,24 +77,22 @@ internal object ClipReconcileExecutor {
                 quietly {
                     val transition = {
                         val current = storage.getIncludingHidden(id)
-                        val expected = expectedRows?.get(id)
-                        if (current != null &&
+                        val expected = expectedRows[id]
+                        if (current != null && expected != null &&
                             current.storageState == StorageState.PENDING &&
                             current.pendingKind == PendingKind.CREATE &&
-                            (expected == null || (
-                                expected.storageState == current.storageState &&
-                                expected.pendingKind == current.pendingKind &&
-                                expected.bodyFile == current.bodyFile &&
-                                expected.locked == current.locked &&
-                                expected.pendingDest == current.pendingDest &&
-                                expected.fileIdHex == current.fileIdHex
-                            )) &&
+                            expected.storageState == current.storageState &&
+                            expected.pendingKind == current.pendingKind &&
+                            expected.bodyFile == current.bodyFile &&
+                            expected.locked == current.locked &&
+                            expected.pendingDest == current.pendingDest &&
+                            expected.fileIdHex == current.fileIdHex &&
                             rows.deletePendingCreate(id)
                         ) id else null
                     }
-                    if (authority != null) authority.withStorageMutation { changed ->
+                    authority.withStorageMutation { changed ->
                         transition()?.also { changed(it) }
-                    } else storage.inTransaction { transition() }
+                    }
                 }
             }
         }

@@ -225,4 +225,26 @@ class ClipRoutingStructureTest {
         assertFalse(publicOperations.contains("ClipAuthorizedOperations"))
     }
 
+    @Test
+    fun operationTicketsStayOpaqueAndTheRouterDelegatesToTheSecureRepository() {
+        val context = code("clip/ClipAuthorizedOperations.kt")
+        val secure = code("clip/SecureClipRepository.kt")
+        val router = code("clip/ClipOperationRouter.kt")
+        val factory = code("clip/ClipRouterFactory.kt")
+        val reconcile = code("clip/ClipReconcileExecutor.kt")
+
+        assertTrue(context.contains("private val ticket: ClipAccessTicket"))
+        assertFalse(context.contains("internal val ticket"))
+        assertTrue(secure.contains("authority.issueTicket(clipId, operation, session)"))
+        assertTrue(secure.contains("context.withAuthorizedEffect(authority, clipId, operation, block)"))
+        assertTrue(router.contains("secure.beginAuthorizedOperation(clipId, operation, gate.session())"))
+        assertTrue(router.contains("secure.withAuthorizedEffect(context, clipId, operation, block)"))
+        assertFalse(router.contains("ClipAccessAuthority"))
+        assertTrue(factory.contains("ClipOperationRouter(storage, legacy, secure, bodies, VaultClipGate(vault))"))
+        assertTrue(reconcile.contains("authority: ClipAccessAuthority,"))
+        assertTrue(reconcile.contains("expectedRows: Map<Long, ClipMeta>"))
+        assertFalse(reconcile.contains("authority != null"))
+        assertFalse(reconcile.contains("storage.inTransaction"))
+    }
+
 }

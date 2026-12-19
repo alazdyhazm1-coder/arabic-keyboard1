@@ -1,7 +1,14 @@
 package com.arabicsmart.keyboard.clip
 
 /** Opaque short-lived authorization context. It retains only the authority-issued ticket. */
-internal class ClipOperationContext internal constructor(internal val ticket: ClipAccessTicket)
+internal class ClipOperationContext internal constructor(private val ticket: ClipAccessTicket) {
+    internal fun <T> withAuthorizedEffect(
+        authority: ClipAccessAuthority,
+        clipId: Long,
+        operation: ClipAccessOperation,
+        block: () -> T
+    ): T = authority.withAuthorizedEffect(ticket, clipId, operation, block)
+}
 
 internal sealed class ClipOperationStart {
     data class Issued(val context: ClipOperationContext) : ClipOperationStart()

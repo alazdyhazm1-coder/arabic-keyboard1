@@ -22,21 +22,14 @@ internal class ClipOperationRouter(
     private val legacy: ClipRepository,
     private val secure: SecureClipRepository,
     private val legacyBodies: ClipBodies,
-    private val gate: ClipVaultGate,
-    private val authority: ClipAccessAuthority
+    private val gate: ClipVaultGate
 ) : ClipOperations, ClipAuthorizedOperations {
 
     override fun beginAuthorizedOperation(
         clipId: Long,
         operation: ClipAccessOperation
     ): ClipOperationStart {
-        return try {
-            val ticket = authority.issueTicket(clipId, operation, gate.session())
-                ?: return ClipOperationStart.NotFound
-            ClipOperationStart.Issued(ClipOperationContext(ticket))
-        } catch (error: ClipAccessDeniedException) {
-            ClipOperationStart.Denied(error.reason)
-        }
+        return secure.beginAuthorizedOperation(clipId, operation, gate.session())
     }
 
     override fun <T> withAuthorizedEffect(
@@ -44,7 +37,7 @@ internal class ClipOperationRouter(
         clipId: Long,
         operation: ClipAccessOperation,
         block: () -> T
-    ): T = authority.withAuthorizedEffect(context.ticket, clipId, operation, block)
+    ): T = secure.withAuthorizedEffect(context, clipId, operation, block)
 
     /** true ما لم يوجد أي صف بحالة أو تنسيق غير «قديم صريح»: يبقى السلوك السابق حرفيًا. */
     private fun legacyOnly(): Boolean = !ClipReconcilerV3.hasV3Rows(storage.allIncludingHidden())

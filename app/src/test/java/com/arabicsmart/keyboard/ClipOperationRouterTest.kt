@@ -2,6 +2,8 @@ package com.arabicsmart.keyboard
 
 import com.arabicsmart.keyboard.clip.ClipAccessAuthority
 import com.arabicsmart.keyboard.clip.ClipAccessDeniedException
+import com.arabicsmart.keyboard.clip.ClipAccessOperation
+import com.arabicsmart.keyboard.clip.ClipOperationStart
 import com.arabicsmart.keyboard.clip.ClipAction
 import com.arabicsmart.keyboard.clip.ClipBodyFiles
 import com.arabicsmart.keyboard.clip.ClipHasher
@@ -77,7 +79,7 @@ class ClipOperationRouterTest {
         val legacy = ClipRepository(storage, bodies, { hasher.hash(it) }, { now }, authority, enc)
         val secure = SecureClipRepository(storage, storage, bodies, enc, authority, { hasher.hash(it) }, { now }, random, hook)
         val gate = FakeGate()
-        val router = ClipOperationRouter(storage, legacy, secure, bodies, gate, authority)
+        val router = ClipOperationRouter(storage, legacy, secure, bodies, gate)
 
         fun start(withSession: Boolean = true) {
             gate.started = true
@@ -772,6 +774,64 @@ class ClipOperationRouterTest {
         assertNotNull(f.storage.getIncludingHidden(id))
         assertEquals(StorageState.PENDING, f.storage.getIncludingHidden(id)!!.storageState)
         assertEquals(listOf(row.bodyFile), f.legacyBodyNames())
+    }
+
+    @Test
+    fun stalePublicationAndCopyTicketsNeverRunTheirProtectedEffects() {
+        val f = Fixture()
+        f.start()
+        val id = saved(f.router.saveFromEditor("before"))
+
+        val publication = f.router.beginAuthorizedOperation(id, ClipAccessOperation.PUBLISH_TEXT)
+            as ClipOperationStart.Issued
+        assertEquals(UpdateResult.Updated(id), f.router.updateText(id, "after"))
+
+        var published = 0
+        try {
+            f.router.withAuthorizedEffect(publication.context, id, ClipAccessOperation.PUBLISH_TEXT) {
+                published++
+            }
+            fail("a publication ticket issued before a body replacement must be rejected")
+        } catch (error: ClipAccessDeniedException) {
+            assertEquals(ClipAccessDeniedException.Reason.NOT_READY, error.reason)
+        }
+        assertEquals(0, published)
+
+        val copy = f.router.beginAuthorizedOperation(id, ClipAccessOperation.COPY)
+            as ClipOperationStart.Issued
+        f.router.delete(id)
+
+        var clipboardWrites = 0
+        try {
+            f.router.withAuthorizedEffect(copy.context, id, ClipAccessOperation.COPY) {
+                clipboardWrites++
+            }
+            fail("a copy ticket issued before deletion must be rejected")
+        } catch (error: ClipAccessDeniedException) {
+            assertEquals(ClipAccessDeniedException.Reason.NOT_READY, error.reason)
+        }
+        assertEquals(0, clipboardWrites)
+        assertFalse(f.router.recordAction(id, ClipAction.COPY))
+    }
+
+    @Test
+    fun successfulCopyEffectRunsOnceAndActionIsRecordedAfterward() {
+        val f = Fixture()
+        f.start()
+        val id = saved(f.router.saveFromEditor("copy me"))
+        val copy = f.router.beginAuthorizedOperation(id, ClipAccessOperation.COPY)
+            as ClipOperationStart.Issued
+
+        var clipboardWrites = 0
+        val copied = f.router.withAuthorizedEffect(copy.context, id, ClipAccessOperation.COPY) {
+            clipboardWrites++
+            true
+        }
+
+        assertTrue(copied)
+        assertEquals(1, clipboardWrites)
+        assertTrue(f.router.recordAction(id, ClipAction.COPY))
+        assertEquals(ClipAction.COPY, f.storage.get(id)!!.lastAction)
     }
 
     @Test

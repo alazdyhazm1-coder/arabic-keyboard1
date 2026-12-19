@@ -664,7 +664,12 @@ class ClipRepository(
 
         val plan = ClipReconcilerV3.plan(all, files, encFiles, { name, temp -> e.peekHeader(name, temp) }, clock())
 
-        ClipReconcileExecutor.executeKeyless(plan, storage, storage as? SecureRowStorage, bodies, e, authority, all.associateBy { it.id })
+        val currentAuthority = authority
+            ?: throw IllegalStateException("V3 reconciliation requires the clip generation authority")
+        ClipReconcileExecutor.executeKeyless(
+            plan, storage, storage as? SecureRowStorage, bodies, e,
+            currentAuthority, all.associateBy { it.id }
+        )
     }
 
     private inline fun quietly(block: () -> Unit) {
