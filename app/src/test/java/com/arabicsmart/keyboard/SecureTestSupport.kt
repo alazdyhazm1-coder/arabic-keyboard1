@@ -288,6 +288,14 @@ class MemorySecureStorage : ClipStorage, SecureRowStorage, ClipMigrationMaintena
     override fun readSecure(id: Long): SecureRow? =
         rows[id]?.let { SecureRow(it.fileId?.copyOf(), it.metaBlob?.copyOf(), it.dekWrap?.copyOf()) }
 
+    /** Test-only fixture helper; deliberately not part of SecureRowStorage production contract. */
+    fun setLockedAndWrap(id: Long, locked: Boolean, dekWrap: ByteArray?): Boolean {
+        val row = rows[id] ?: return false
+        row.meta = row.meta.copy(locked = locked)
+        row.dekWrap = dekWrap?.copyOf()
+        return true
+    }
+
     override fun replaceActiveContent(
         id: Long,
         expectedBodyFile: String,

@@ -577,21 +577,22 @@ class VaultManagerTest {
         val manager = env.manager()
         assertTrue(env.setup(manager).ok)
         val session = manager.currentSession()!!
-        val authority = ClipAccessAuthority({ 1_000L }, VaultManagerClipAccessGuard(manager))
         val meta = ClipMeta(
             71L, 1L, 1L, false, 0, 1, 1, 1L, "", "body",
             storageState = StorageState.ACTIVE,
             locked = true
         )
+        val rows = mapOf(meta.id to meta)
+        val authority = ClipAccessAuthority({ 1_000L }, VaultManagerClipAccessGuard(manager)) { rows[it] }
         authority.grantLocked(71L, ByteArray(32) { 8 }, 60_000L)
-        val ticket = authority.issueTicket(meta, ClipAccessOperation.COPY)
+        val ticket = authority.issueTicket(meta.id, ClipAccessOperation.COPY)!!
         val entered = CountDownLatch(1)
         val release = CountDownLatch(1)
         val lockStarted = CountDownLatch(1)
         val lockCompleted = CountDownLatch(1)
 
         val effect = Thread {
-            authority.withAuthorizedEffect(ticket, meta, ClipAccessOperation.COPY) {
+            authority.withAuthorizedEffect(ticket, meta.id, ClipAccessOperation.COPY) {
                 entered.countDown()
                 check(release.await(5, TimeUnit.SECONDS))
             }
@@ -873,13 +874,14 @@ class VaultManagerTest {
         val manager = env.manager()
         assertTrue(env.setup(manager).ok)
         val session = manager.currentSession()!!
-        val authority = ClipAccessAuthority({ 1_000L }, VaultManagerClipAccessGuard(manager))
         val meta = ClipMeta(
             72L, 1L, 1L, false, 0, 1, 1, 1L, "", "body",
             storageState = StorageState.ACTIVE,
             locked = false
         )
-        val ticket = authority.issueTicket(meta, ClipAccessOperation.READ_CONTENT, session)
+        val rows = mapOf(meta.id to meta)
+        val authority = ClipAccessAuthority({ 1_000L }, VaultManagerClipAccessGuard(manager)) { rows[it] }
+        val ticket = authority.issueTicket(meta.id, ClipAccessOperation.READ_CONTENT, session)!!
         val entered = CountDownLatch(1)
         val release = CountDownLatch(1)
         val lockStarted = CountDownLatch(1)
@@ -887,7 +889,7 @@ class VaultManagerTest {
         var lockOutcome: VaultOutcome? = null
 
         val effect = Thread {
-            authority.withAuthorizedEffect(ticket, meta, ClipAccessOperation.READ_CONTENT) {
+            authority.withAuthorizedEffect(ticket, meta.id, ClipAccessOperation.READ_CONTENT) {
                 entered.countDown()
                 check(release.await(5, TimeUnit.SECONDS))
             }
