@@ -97,7 +97,7 @@ class ClipOperationRouterInstrumentedTest {
         val hasher = ClipHasher(ByteArray(32) { 3 })
         val legacy = ClipRepository(storage, bodies, { hasher.hash(it) }, { now }, authority, enc)
         val secure = SecureClipRepository(storage, storage, bodies, enc, authority, { hasher.hash(it) }, { now }, random, hook)
-        val router = ClipOperationRouter(storage, legacy, secure, bodies, gate, authority)
+        val router = ClipOperationRouter(storage, legacy, secure, bodies, gate)
 
         fun encFiles(): List<File> = File(root, "enc").listFiles()?.toList() ?: emptyList()
     }
