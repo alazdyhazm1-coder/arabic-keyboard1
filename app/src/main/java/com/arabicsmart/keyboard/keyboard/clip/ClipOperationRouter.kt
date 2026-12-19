@@ -17,13 +17,34 @@ import java.io.IOException
  * نفسه فتحفظ دلالات الترتيب (pinPos وسطر الحداثة) بلا نسخة ثانية منه.
  * يُستدعى من خيط واحد فقط. لا يسجل شيئًا.
  */
-class ClipOperationRouter(
+internal class ClipOperationRouter(
     private val storage: ClipStorage,
     private val legacy: ClipRepository,
     private val secure: SecureClipRepository,
     private val legacyBodies: ClipBodies,
-    private val gate: ClipVaultGate
-) : ClipOperations {
+    private val gate: ClipVaultGate,
+    private val authority: ClipAccessAuthority
+) : ClipOperations, ClipAuthorizedOperations {
+
+    override fun beginAuthorizedOperation(
+        clipId: Long,
+        operation: ClipAccessOperation
+    ): ClipOperationStart {
+        return try {
+            val ticket = authority.issueTicket(clipId, operation, gate.session())
+                ?: return ClipOperationStart.NotFound
+            ClipOperationStart.Issued(ClipOperationContext(ticket))
+        } catch (error: ClipAccessDeniedException) {
+            ClipOperationStart.Denied(error.reason)
+        }
+    }
+
+    override fun <T> withAuthorizedEffect(
+        context: ClipOperationContext,
+        clipId: Long,
+        operation: ClipAccessOperation,
+        block: () -> T
+    ): T = authority.withAuthorizedEffect(context.ticket, clipId, operation, block)
 
     /** true ما لم يوجد أي صف بحالة أو تنسيق غير «قديم صريح»: يبقى السلوك السابق حرفيًا. */
     private fun legacyOnly(): Boolean = !ClipReconcilerV3.hasV3Rows(storage.allIncludingHidden())
@@ -293,8 +314,8 @@ class ClipOperationRouter(
             return
         }
 
-        // لا حذف شامل أعمى: كل مقطع بحسب حالته، والمقفل بلا تصريح يبقى.
-        deleteManyReport(storage.all().map { it.id })
+        // تُقرأ الصفوف وتحذف داخل حد السلطة نفسه، ولا تُفقد صفوف أُنشئت بالتزامن.
+        secure.clearAll(gate.session())
     }
 
     // ---------------- الصيانة ----------------

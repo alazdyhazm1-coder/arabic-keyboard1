@@ -113,6 +113,28 @@ class SecureClipRepository(
     private val migrationMaintenance: ClipMigrationMaintenance? = storage as? ClipMigrationMaintenance
 ) {
 
+    private fun <T> withStorageMutation(block: ((Long) -> Unit) -> T): T =
+        authority.withStorageMutation(block)
+
+    private fun fileIdHex(fileId: ByteArray): String = buildString(fileId.size * 2) {
+        for (byte in fileId) append((byte.toInt() and 0xff).toString(16).padStart(2, '0'))
+    }
+
+    private fun matchesPending(
+        row: ClipMeta?,
+        kind: Int,
+        dest: String,
+        fileId: ByteArray,
+        source: String? = null,
+        locked: Boolean
+    ): Boolean = row != null &&
+        row.storageState == StorageState.PENDING &&
+        row.pendingKind == kind &&
+        row.pendingDest == dest &&
+        row.pendingSource == source &&
+        row.fileIdHex == fileIdHex(fileId) &&
+        row.locked == locked
+
     // ---------------- الإنشاء (D3) ----------------
 
     /**
@@ -166,7 +188,9 @@ class SecureClipRepository(
         var activated = false
 
         try {
-            id = storage.inTransaction { rows.reserveCreate(now, fileId, dest, lock != null) }
+            id = withStorageMutation { changed ->
+                rows.reserveCreate(now, fileId, dest, lock != null).also { changed(it) }
+            }
             hook.at(SecurePoints.AFTER_RESERVE)
 
             val bytes = text.toByteArray(Charsets.UTF_8)
@@ -190,15 +214,28 @@ class SecureClipRepository(
             val blob = ClipMetaCodec.seal(metaOf(text, stats, hash), k.metaKey, id, fileId, random)
             hook.at(SecurePoints.AFTER_META)
 
-            val activate = {
-                storage.inTransaction { rows.activateCreate(id, blob, lock?.dekWrap) }
-            }
-            val ok = if (lock == null) {
-                val current = session
-                    ?: throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NO_SESSION)
-                current.withOpen(activate)
-            } else {
-                activate()
+            val ok = withStorageMutation { changed ->
+                val pending = storage.getIncludingHidden(id)
+                if (!matchesPending(
+                        pending, PendingKind.CREATE, dest, fileId,
+                        locked = lock != null
+                    )
+                ) {
+                    false
+                } else {
+                    val activate = {
+                        rows.activateCreate(id, blob, lock?.dekWrap).also { didActivate ->
+                            if (didActivate) changed(id)
+                        }
+                    }
+                    if (lock == null) {
+                        val current = session
+                            ?: throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NO_SESSION)
+                        current.withOpen(activate)
+                    } else {
+                        activate()
+                    }
+                }
             }
 
             if (!ok) {
@@ -216,7 +253,16 @@ class SecureClipRepository(
 
                 if (id >= 0L) {
                     val reserved = id
-                    ClipReconcileExecutor.quietly { storage.inTransaction { rows.deletePendingCreate(reserved) } }
+                    ClipReconcileExecutor.quietly {
+                        withStorageMutation { changed ->
+                            val pending = storage.getIncludingHidden(reserved)
+                            if (matchesPending(
+                                    pending, PendingKind.CREATE, dest, fileId,
+                                    locked = lock != null
+                                ) && rows.deletePendingCreate(reserved)
+                            ) changed(reserved)
+                        }
+                    }
                 }
 
                 return if (!k.isValid()) {
@@ -422,25 +468,35 @@ class SecureClipRepository(
 
     /** يحذف المسموح به فقط؛ المقفل بلا تصريح لا يُمس ويُعاد عدده. */
     fun deleteMany(ids: Collection<Long>, session: VaultSession? = null): DeleteReport {
-        val metas = ids.distinct().mapNotNull { storage.get(it) }
-        val allowed = metas.filter { authority.isAllowed(it, session) }
-        val skipped = metas.size - allowed.size
-
-        val deleted = if (allowed.isNotEmpty()) {
-            authority.withAccess(allowed, session) {
-                storage.inTransaction { storage.deleteMany(allowed.map { it.id }) }
-                allowed
+        val deleted = ArrayList<ClipMeta>()
+        var skipped = 0
+        withStorageMutation { changed ->
+            val current = ids.distinct().mapNotNull { storage.get(it) }
+            val allowed = current.filter { authority.isAllowed(it, session) }
+            skipped = current.size - allowed.size
+            if (allowed.isNotEmpty()) {
+                authority.withAccess(allowed, session) {
+                    for (snapshot in allowed) {
+                        val row = storage.get(snapshot.id) ?: continue
+                        if (row.storageState != snapshot.storageState ||
+                            row.bodyFile != snapshot.bodyFile ||
+                            row.locked != snapshot.locked ||
+                            !authority.isAllowed(row, session)
+                        ) continue
+                        storage.delete(row.id)
+                        if (storage.get(row.id) != null) {
+                            throw IllegalStateException("clip deletion did not take effect")
+                        }
+                        changed(row.id)
+                        deleted.add(row)
+                    }
+                }
             }
-        } else {
-            emptyList()
         }
 
-        for (meta in deleted) {
-            authority.revoke(meta.id)
-            ClipReconcileExecutor.quietly { deleteFilesOf(meta) }
-        }
-
-        return DeleteReport(deleted.map { it.id }, skipped + (allowed.size - deleted.size))
+        // حذف الملفات بعد اعتماد حذف الصفوف ورفع أجيالها، وخارج قفل السلطة.
+        for (meta in deleted) ClipReconcileExecutor.quietly { deleteFilesOf(meta) }
+        return DeleteReport(deleted.map { it.id }, skipped)
     }
 
     /** حذف فردي؛ يرمي [ClipAccessDeniedException] لمقطع مقفل بلا تصريح. */
@@ -453,6 +509,34 @@ class SecureClipRepository(
 
     fun deleteUnpinned(session: VaultSession? = null): DeleteReport =
         deleteMany(storage.all().filter { !it.pinned }.map { it.id }, session)
+
+    /** مسح كل الصفوف المرئية من لقطة تُقرأ داخل حد السلطة؛ تبقى السجلات المعلقة للمصالحة. */
+    fun clearAll(session: VaultSession? = null): DeleteReport {
+        val deleted = ArrayList<ClipMeta>()
+        var skipped = 0
+        withStorageMutation { changed ->
+            for (snapshot in storage.all()) {
+                val row = storage.get(snapshot.id) ?: continue
+                if (row.storageState == StorageState.PENDING) continue
+                if (!authority.isAllowed(row, session)) {
+                    if (row.locked) skipped++
+                    continue
+                }
+                authority.withAccess(row, session) {
+                    storage.delete(row.id)
+                    if (storage.get(row.id) != null) {
+                        throw IllegalStateException("clearAll row deletion did not take effect")
+                    }
+                    changed(row.id)
+                    deleted.add(row)
+                }
+            }
+        }
+
+        // ملفات الأجسام خارج قفل السلطة وبعد نجاح المعاملة فقط.
+        for (meta in deleted) ClipReconcileExecutor.quietly { deleteFilesOf(meta) }
+        return DeleteReport(deleted.map { it.id }, skipped)
+    }
 
     /** بوابة مشتركة للعمليات التنظيمية التي تنفذها واجهة ClipRepository القديمة على الصفوف. */
     fun <T> withAccess(meta: ClipMeta, session: VaultSession?, block: () -> T): T =
@@ -566,8 +650,21 @@ class SecureClipRepository(
             }
 
             val blob = ClipMetaCodec.seal(metaOf(text, stats, hash), k.metaKey, id, fileId, random)
-            val ok = authority.withAccess(meta, session) {
-                storage.inTransaction { rows.replaceActiveContent(id, meta.bodyFile, dest, fileId, blob) }
+            val ok = withStorageMutation { changed ->
+                val currentRow = storage.get(id)
+                if (currentRow == null ||
+                    currentRow.storageState != StorageState.ACTIVE ||
+                    currentRow.bodyFile != meta.bodyFile ||
+                    currentRow.locked != meta.locked
+                ) {
+                    false
+                } else {
+                    authority.withAccess(currentRow, session) {
+                        rows.replaceActiveContent(id, currentRow.bodyFile, dest, fileId, blob).also { replaced ->
+                            if (replaced) changed(id)
+                        }
+                    }
+                }
             }
 
             if (!ok) {
@@ -608,27 +705,36 @@ class SecureClipRepository(
         target: ClipMeta,
         session: VaultSession?
     ): SecureUpdateResult {
+        var deletedMeta: ClipMeta? = null
         try {
-            authority.withAccess(listOf(edited, target), session) {
-                storage.inTransaction {
-                val all = storage.all()
-                val current = all.firstOrNull { it.id == target.id }
+            withStorageMutation { changed ->
+                val currentEdited = storage.get(editedId)
+                val currentTarget = storage.get(target.id)
+                if (currentEdited == null || currentTarget == null ||
+                    currentEdited.storageState != edited.storageState ||
+                    currentEdited.bodyFile != edited.bodyFile ||
+                    currentEdited.locked != edited.locked ||
+                    currentTarget.bodyFile != target.bodyFile ||
+                    currentTarget.storageState != target.storageState ||
+                    currentTarget.locked != target.locked
+                ) throw IllegalStateException("clip changed during merge")
 
-                if (current == null || all.none { it.id == editedId }) {
-                    throw IllegalStateException("clip vanished during merge")
-                }
-
-                val rest = all.filter { it.id != editedId }
-
-                storage.delete(editedId)
-
-                if (current.pinned) {
-                    ClipOrdering.pinnedToFront(rest, current.id)?.let {
-                        storage.setPinPositions(it)
+                authority.withAccess(listOf(currentEdited, currentTarget), session) {
+                    val all = storage.all()
+                    val rest = all.filter { it.id != editedId }
+                    storage.delete(editedId)
+                    if (storage.get(editedId) != null) {
+                        throw IllegalStateException("edited clip deletion did not take effect")
                     }
-                } else {
-                    storage.touch(current.id, ClipOrdering.frontUpdatedAt(rest, current.id, clock()))
-                }
+                    changed(editedId)
+                    deletedMeta = currentEdited
+                    if (currentTarget.pinned) {
+                        ClipOrdering.pinnedToFront(rest, currentTarget.id)?.let {
+                            storage.setPinPositions(it)
+                        }
+                    } else {
+                        storage.touch(currentTarget.id, ClipOrdering.frontUpdatedAt(rest, currentTarget.id, clock()))
+                    }
                 }
             }
         } catch (e: ClipAccessDeniedException) {
@@ -637,9 +743,7 @@ class SecureClipRepository(
             return SecureUpdateResult.Failed
         }
 
-        authority.revoke(editedId)
-        ClipReconcileExecutor.quietly { deleteFilesOf(edited) }
-
+        deletedMeta?.let { ClipReconcileExecutor.quietly { deleteFilesOf(it) } }
         return SecureUpdateResult.MergedInto(target.id)
     }
 
@@ -734,7 +838,20 @@ class SecureClipRepository(
                 val sourceName = meta.bodyFile
 
                 val begun = try {
-                    storage.inTransaction { rows.beginMigration(id, fileId, sourceName, dest) }
+                    withStorageMutation { changed ->
+                        val current = storage.get(id)
+                        if (current == null ||
+                            current.storageState != StorageState.LEGACY_PLAINTEXT ||
+                            current.bodyFile != sourceName ||
+                            current.locked
+                        ) {
+                            false
+                        } else {
+                            rows.beginMigration(id, fileId, sourceName, dest).also { begun ->
+                                if (begun) changed(id)
+                            }
+                        }
+                    }
                 } catch (e: Exception) {
                     false
                 }
@@ -763,8 +880,20 @@ class SecureClipRepository(
                     val blob = ClipMetaCodec.seal(metaOf(text, stats, hash), k.metaKey, id, fileId, random)
                     val current = session
                         ?: throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NO_SESSION)
-                    val ok = current.withOpen {
-                        storage.inTransaction { rows.activateMigration(id, blob) }
+                    val ok = withStorageMutation { changed ->
+                        if (!matchesPending(
+                                storage.getIncludingHidden(id), PendingKind.MIGRATE,
+                                dest, fileId, sourceName, locked = false
+                            )
+                        ) {
+                            false
+                        } else {
+                            current.withOpen {
+                                rows.activateMigration(id, blob).also { activated ->
+                                    if (activated) changed(id)
+                                }
+                            }
+                        }
                     }
 
                     if (!ok) {
@@ -776,7 +905,15 @@ class SecureClipRepository(
                 } catch (e: Exception) {
                     if (!activated) {
                         // لا حذف للمصدر القديم؛ إنه المرجع الوحيد الموثوق حتى اعتماد ACTIVE.
-                        ClipReconcileExecutor.quietly { storage.inTransaction { rows.abortMigration(id) } }
+                        ClipReconcileExecutor.quietly {
+                            withStorageMutation { changed ->
+                                if (matchesPending(
+                                        storage.getIncludingHidden(id), PendingKind.MIGRATE,
+                                        dest, fileId, sourceName, locked = false
+                                    ) && rows.abortMigration(id)
+                                ) changed(id)
+                            }
+                        }
                         ClipReconcileExecutor.quietly { enc.deleteTemp(dest) }
                         ClipReconcileExecutor.quietly { enc.delete(dest) }
 
@@ -825,8 +962,9 @@ class SecureClipRepository(
         } ?: return null
         if (!databaseState.safeForMigration) return null
 
+        val reconciliationRows = storage.allIncludingHidden()
         val initialPlan = ClipReconcilerV3.plan(
-            storage.allIncludingHidden(),
+            reconciliationRows,
             legacyFiles,
             encFiles,
             { name, temp -> enc.peekHeader(name, temp) },
@@ -875,7 +1013,7 @@ class SecureClipRepository(
             findings = findings
         )
 
-        ClipReconcileExecutor.executeKeyless(plan, storage, rows, legacyBodies, enc)
+        ClipReconcileExecutor.executeKeyless(plan, storage, rows, legacyBodies, enc, authority, reconciliationRows.associateBy { it.id })
 
         val activated = ArrayList<Long>()
         val aborted = ArrayList<Long>(plan.abortMigrations)
@@ -927,7 +1065,7 @@ class SecureClipRepository(
                 return Outcome.CORRUPT
             }
 
-            if (activate(id, destText, fileId, k, migrate = false, session = session)) {
+            if (activate(id, destText, fileId, k, migrate = false, session = session, expected = meta)) {
                 return Outcome.ACTIVATED
             }
             return if (k.isValid()) Outcome.CORRUPT else Outcome.DEFERRED
@@ -953,7 +1091,7 @@ class SecureClipRepository(
                 }
 
                 if (destText != null) {
-                    val ok = activate(id, destText, fileId, k, migrate = true, session = session)
+                    val ok = activate(id, destText, fileId, k, migrate = true, session = session, expected = meta)
 
                     if (ok) {
                         ClipReconcileExecutor.quietly { legacyBodies.deleteBody(sourceName) }
@@ -965,7 +1103,15 @@ class SecureClipRepository(
 
             if (sourceVerified) {
                 // المصدر القديم موثوق وفق بصمته؛ الوجهة مفقودة أو مختلفة، فالرجوع إلى LEGACY آمن.
-                ClipReconcileExecutor.quietly { storage.inTransaction { rows.abortMigration(id) } }
+                ClipReconcileExecutor.quietly {
+                    withStorageMutation { changed ->
+                        if (matchesPending(
+                                storage.getIncludingHidden(id), PendingKind.MIGRATE,
+                                dest, fileId, sourceName, locked = false
+                            ) && rows.abortMigration(id)
+                        ) changed(id)
+                    }
+                }
                 ClipReconcileExecutor.quietly { enc.deleteTemp(dest) }
                 ClipReconcileExecutor.quietly { enc.delete(dest) }
 
@@ -1057,7 +1203,8 @@ class SecureClipRepository(
         fileId: ByteArray,
         k: ClipKeys,
         migrate: Boolean,
-        session: VaultSession?
+        session: VaultSession?,
+        expected: ClipMeta
     ): Boolean {
         return try {
             if (!k.isValid()) {
@@ -1074,9 +1221,26 @@ class SecureClipRepository(
             )
             val current = session ?: return false
 
-            current.withOpen {
-                storage.inTransaction {
-                    if (migrate) rows.activateMigration(id, blob) else rows.activateCreate(id, blob, null)
+            withStorageMutation { changed ->
+                val kind = if (migrate) PendingKind.MIGRATE else PendingKind.CREATE
+                val pending = storage.getIncludingHidden(id)
+                if (pending == null ||
+                    pending.storageState != StorageState.PENDING ||
+                    pending.pendingKind != kind ||
+                    pending.bodyFile != expected.bodyFile ||
+                    pending.pendingDest != expected.pendingDest ||
+                    pending.pendingSource != expected.pendingSource ||
+                    pending.fileIdHex != expected.fileIdHex ||
+                    pending.locked != expected.locked ||
+                    pending.fileIdHex != fileIdHex(fileId)
+                ) {
+                    false
+                } else {
+                    current.withOpen {
+                        val didActivate = if (migrate) rows.activateMigration(id, blob) else rows.activateCreate(id, blob, null)
+                        if (didActivate) changed(id)
+                        didActivate
+                    }
                 }
             }
         } catch (e: Exception) {

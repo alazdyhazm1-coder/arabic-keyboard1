@@ -76,6 +76,7 @@ class ClipViewerPanel(
             currentText = ""
             currentBatch = null
             index = null
+            indexContext = null
             if (::textView.isInitialized) {
                 textView.text = ""
             }
@@ -84,6 +85,7 @@ class ClipViewerPanel(
         }
     }
     private var index: ClipLineIndex? = null
+    private var indexContext: ClipOperationContext? = null
     private var currentBatch: ViewBatch? = null
     private var currentText: String = ""
     private val history = ArrayList<Long>()
@@ -134,6 +136,7 @@ class ClipViewerPanel(
         currentText = ""
         currentBatch = null
         index = null
+        indexContext = null
         if (::textView.isInitialized) {
             textView.text = ""
         }
@@ -372,41 +375,78 @@ class ClipViewerPanel(
     }
 
     private fun startOpen() {
-        val ticket = viewGate.begin()
+        clearProtectedContent()
+        val request = viewGate.begin()
         loading = true
         refreshChrome()
 
-        manager.run<OpenOutcome>({ repo -> openJob(repo, ticket.token) }) { outcome ->
-            if (!disposed && viewGate.isCurrent(ticket)) {
+        manager.issueClipOperation(clipId, ClipAccessOperation.PUBLISH_TEXT) { start ->
+            if (disposed || !viewGate.isCurrent(request)) return@issueClipOperation
+            val context = (start as? ClipOperationStart.Issued)?.context
+            if (context == null) {
+                clearProtectedContent()
                 loading = false
-                onOpened(outcome)
+                failOpen(if (start is ClipOperationStart.Denied) ViewerMessages.READ_FAILED else ViewerMessages.CLIP_MISSING)
+                return@issueClipOperation
+            }
+
+            manager.run<OpenOutcome>({ repo -> openJob(repo, request.token) }) { outcome ->
+                if (!disposed && viewGate.isCurrent(request)) {
+                    loading = false
+                    onOpened(outcome, context)
+                }
             }
         }
     }
 
-    private fun onOpened(outcome: OpenOutcome?) {
+    /** لا يُنشر الفهرس إلا ما دامت تذكرة النشر التي سبقت قراءته صالحة. */
+    private fun onOpened(outcome: OpenOutcome?, context: ClipOperationContext) {
         when (outcome) {
             is OpenOutcome.Ready -> {
-                index = outcome.index
-
-                // الملف هو المصدر الفعلي للعرض؛ التنبيه يصف الاختلاف الحقيقي (أسطر و/أو حجم).
-                fixedNotice = ViewerMessages.metadataNotice(
-                    outcome.index.lineCount,
-                    outcome.metaLines,
-                    outcome.index.length,
-                    outcome.metaBytes
-                )
-
-                beginFirstBatch(outcome.index)
-
-
+                try {
+                    manager.withAuthorizedEffect(context, clipId, ClipAccessOperation.PUBLISH_TEXT) {
+                        index = outcome.index
+                        indexContext = context
+                        fixedNotice = ViewerMessages.metadataNotice(
+                            outcome.index.lineCount,
+                            outcome.metaLines,
+                            outcome.index.length,
+                            outcome.metaBytes
+                        )
+                    }
+                    // لا نصدر تذكرة أو نُجدول callback أثناء قفل السلطة.
+                    beginFirstBatch(outcome.index, context)
+                } catch (_: ClipAccessDeniedException) {
+                    clearProtectedContent()
+                    failOpen(ViewerMessages.READ_FAILED)
+                }
             }
 
             is OpenOutcome.TooManyLines -> failOpen(ViewerMessages.TOO_MANY_LINES)
-            is OpenOutcome.Missing -> failOpen(ViewerMessages.CLIP_MISSING)
-            is OpenOutcome.Failed -> failOpen(ViewerMessages.READ_FAILED)
-            null -> failOpen(ViewerMessages.READ_FAILED)
+            is OpenOutcome.Missing -> {
+                clearProtectedContent()
+                failOpen(ViewerMessages.CLIP_MISSING)
+            }
+            is OpenOutcome.Failed -> {
+                clearProtectedContent()
+                failOpen(ViewerMessages.READ_FAILED)
+            }
+            null -> {
+                clearProtectedContent()
+                failOpen(ViewerMessages.READ_FAILED)
+            }
         }
+    }
+
+    private fun clearProtectedContent() {
+        index = null
+        indexContext = null
+        currentBatch = null
+        currentText = ""
+        history.clear()
+        if (::textView.isInitialized) textView.text = ""
+        fixedNotice = null
+        refreshChrome()
     }
 
     private fun failOpen(text: String) {
@@ -422,7 +462,7 @@ class ClipViewerPanel(
         refreshChrome()
     }
 
-    private fun beginFirstBatch(idx: ClipLineIndex) {
+    private fun beginFirstBatch(idx: ClipLineIndex, context: ClipOperationContext) {
         val saved = restoreState
         restoreState = null
 
@@ -445,7 +485,14 @@ class ClipViewerPanel(
         }
 
         if (idx.lineCount == 0) {
-            showEmpty()
+            try {
+                manager.withAuthorizedEffect(context, clipId, ClipAccessOperation.PUBLISH_TEXT) {
+                    showEmpty()
+                }
+            } catch (_: ClipAccessDeniedException) {
+                clearProtectedContent()
+                failOpen(ViewerMessages.READ_FAILED)
+            }
             return
         }
 
@@ -517,44 +564,68 @@ class ClipViewerPanel(
 
     private fun requestBatch(start: Long, previousOf: Boolean, onSuccess: () -> Unit) {
         val idx = index ?: return
-        val ticket = viewGate.begin()
+        val indexedContext = indexContext ?: run {
+            clearProtectedContent()
+            return
+        }
+        val request = viewGate.begin()
 
         loading = true
         say(null, false)
         refreshChrome()
 
-        manager.run<LoadOutcome>({ repo ->
-            batchJob(repo, ticket.token, idx, start, previousOf)
-        }) { outcome ->
-            if (!disposed && viewGate.isCurrent(ticket)) {
+        // إصدار تذكرة نشر جديدة قبل فتح جسم الدفعة وقراءته.
+        manager.issueClipOperation(clipId, ClipAccessOperation.PUBLISH_TEXT) { issued ->
+            if (disposed || !viewGate.isCurrent(request)) return@issueClipOperation
+            val context = (issued as? ClipOperationStart.Issued)?.context
+            if (context == null) {
+                clearProtectedContent()
                 loading = false
+                say(ViewerMessages.READ_FAILED, true)
+                refreshChrome()
+                return@issueClipOperation
+            }
 
-                when (outcome) {
-                    is LoadOutcome.Ok -> {
-                        onSuccess()
-                        showBatch(outcome.batch, outcome.text)
-                    }
-
-                    is LoadOutcome.Missing -> {
-                        say(ViewerMessages.CLIP_MISSING, true)
-                        refreshChrome()
-                    }
-
-                    is LoadOutcome.Failed -> {
-                        say(ViewerMessages.READ_FAILED, true)
-                        refreshChrome()
-                    }
-
-                    null -> {
-                        say(ViewerMessages.READ_FAILED, true)
-                        refreshChrome()
+            manager.run<LoadOutcome>({ repo ->
+                batchJob(repo, request.token, idx, start, previousOf)
+            }) { outcome ->
+                if (!disposed && viewGate.isCurrent(request)) {
+                    loading = false
+                    when (outcome) {
+                        is LoadOutcome.Ok -> {
+                            try {
+                                // يمنع استخدام فهرس قديم حتى لو صدر تصريح جديد بعد تبديل الجسم.
+                                val scrollY = manager.withAuthorizedEffect(indexedContext, clipId, ClipAccessOperation.PUBLISH_TEXT) {
+                                    manager.withAuthorizedEffect(context, clipId, ClipAccessOperation.PUBLISH_TEXT) {
+                                        onSuccess()
+                                        showBatch(outcome.batch, outcome.text)
+                                    }
+                                }
+                                // لا نُجدول callback حتى يُحرر قفل السلطة.
+                                scrollView.post { scrollView.scrollTo(0, scrollY) }
+                            } catch (_: ClipAccessDeniedException) {
+                                clearProtectedContent()
+                                say(ViewerMessages.READ_FAILED, true)
+                                refreshChrome()
+                            }
+                        }
+                        is LoadOutcome.Missing -> {
+                            clearProtectedContent()
+                            say(ViewerMessages.CLIP_MISSING, true)
+                            refreshChrome()
+                        }
+                        is LoadOutcome.Failed, null -> {
+                            clearProtectedContent()
+                            say(ViewerMessages.READ_FAILED, true)
+                            refreshChrome()
+                        }
                     }
                 }
             }
         }
     }
 
-    private fun showBatch(batch: ViewBatch, original: String) {
+    private fun showBatch(batch: ViewBatch, original: String): Int {
         currentBatch = batch
         currentText = original
 
@@ -569,9 +640,8 @@ class ClipViewerPanel(
         val y = pendingScrollY
         pendingScrollY = 0
 
-        scrollView.post { scrollView.scrollTo(0, y) }
-
         refreshChrome()
+        return y
     }
 
     private fun goNext() {
@@ -670,39 +740,80 @@ class ClipViewerPanel(
         }
     }
 
-    private fun finishCopy(text: String, what: String, tooLong: String) {
+    private fun finishCopy(
+        context: ClipOperationContext,
+        indexedContext: ClipOperationContext,
+        text: String,
+        what: String,
+        tooLong: String
+    ) {
         val count = CopyPolicy.codePointsCapped(text, CopyPolicy.MAX)
-
-        if (count > CopyPolicy.MAX) {
-            say(tooLong, true)
-        } else if (text.isEmpty()) {
-            say(ViewerMessages.SELECT_FIRST, true)
-        } else if (putOnClipboard(text)) {
-            // نسخ ناجح فقط يسجَّل «نسخ» على هذا المقطع.
-            manager.recordAction(clipId, ClipAction.COPY)
-            say(ViewerMessages.copied(what, count), false)
-        } else {
-            say(ViewerMessages.COPY_FAILED, true)
+        when {
+            count > CopyPolicy.MAX -> say(tooLong, true)
+            text.isEmpty() -> say(ViewerMessages.SELECT_FIRST, true)
+            else -> {
+                val copied = try {
+                    manager.withAuthorizedEffect(indexedContext, clipId, ClipAccessOperation.PUBLISH_TEXT) {
+                        manager.withAuthorizedEffect(context, clipId, ClipAccessOperation.COPY) {
+                            putOnClipboard(text)
+                        }
+                    }
+                } catch (_: ClipAccessDeniedException) {
+                    false
+                }
+                if (copied) {
+                    // التسجيل منفصل عن قفل السلطة ويحدث فقط بعد setPrimaryClip الفعلي.
+                    manager.recordAction(clipId, ClipAction.COPY)
+                    say(ViewerMessages.copied(what, count), false)
+                } else {
+                    say(ViewerMessages.COPY_FAILED, true)
+                }
+            }
         }
-
         refreshChrome()
     }
 
     private fun copyBatch() {
         val batch = currentBatch ?: return
-
+        val idx = index ?: return
+        val indexedContext = indexContext ?: return
         if (batch.oversizeCluster) {
             say(ViewerMessages.COPY_EXCLUDED, true)
             refreshChrome()
             return
         }
 
-        finishCopy(currentText, "الدفعة", ViewerMessages.copyBatchTooLong())
+        val request = actionGate.begin()
+        say(ViewerMessages.LOADING, false)
+        refreshChrome()
+        // COPY ticket is issued before the content is read again for this clipboard operation.
+        manager.issueClipOperation(clipId, ClipAccessOperation.COPY) { issued ->
+            if (disposed || !actionGate.isCurrent(request)) return@issueClipOperation
+            val context = (issued as? ClipOperationStart.Issued)?.context
+            if (context == null) {
+                say(ViewerMessages.COPY_FAILED, true)
+                refreshChrome()
+                return@issueClipOperation
+            }
+            manager.run<LoadOutcome>({ repo -> batchJob(repo, request.token, idx, batch.start, false) }) { result ->
+                if (!disposed && actionGate.isCurrent(request)) {
+                    if (currentBatch === batch && index === idx &&
+                        result is LoadOutcome.Ok && result.batch.start == batch.start && result.batch.end == batch.end
+                    ) {
+                        finishCopy(context, indexedContext, result.text, "الدفعة", ViewerMessages.copyBatchTooLong())
+                    } else {
+                        say(ViewerMessages.COPY_FAILED, true)
+                        refreshChrome()
+                    }
+                }
+            }
+        }
     }
 
     private fun copySelection() {
         val batch = currentBatch ?: return
-
+        val idx = index ?: return
+        val indexedContext = indexContext ?: return
         if (batch.oversizeCluster) {
             say(ViewerMessages.COPY_EXCLUDED, true)
             refreshChrome()
@@ -710,35 +821,50 @@ class ClipViewerPanel(
         }
 
         val shown = textView.text
-
         if (shown.length != currentText.length) {
             say(ViewerMessages.COPY_FAILED, true)
             refreshChrome()
             return
         }
-
         val range = SelectionSafety.expand(currentText, textView.selectionStart, textView.selectionEnd)
-
         if (range == null) {
             say(ViewerMessages.SELECT_FIRST, true)
             refreshChrome()
             return
         }
-
-        // يُوسَّع التحديد المرئي أيضًا، ثم يُعاد العدّ بعد التوسيع.
         try {
-            if (shown is Spannable) {
-                Selection.setSelection(shown, range.start, range.end)
-            }
-        } catch (e: Exception) {
-            // التوسيع المرئي اختياري؛ النسخ يستعمل المدى الآمن على أي حال.
+            if (shown is Spannable) Selection.setSelection(shown, range.start, range.end)
+        } catch (_: Exception) {
+            // يظل نطاق النسخ الآمن هو المرجع.
         }
 
-        finishCopy(
-            currentText.substring(range.start, range.end),
-            "التحديد",
-            ViewerMessages.copySelectionTooLong()
-        )
+        val request = actionGate.begin()
+        manager.issueClipOperation(clipId, ClipAccessOperation.COPY) { issued ->
+            if (disposed || !actionGate.isCurrent(request)) return@issueClipOperation
+            val context = (issued as? ClipOperationStart.Issued)?.context
+            if (context == null) {
+                say(ViewerMessages.COPY_FAILED, true)
+                refreshChrome()
+                return@issueClipOperation
+            }
+            manager.run<LoadOutcome>({ repo -> batchJob(repo, request.token, idx, batch.start, false) }) { result ->
+                if (!disposed && actionGate.isCurrent(request)) {
+                    if (currentBatch === batch && index === idx &&
+                        result is LoadOutcome.Ok &&
+                        result.batch.start == batch.start && result.batch.end == batch.end &&
+                        range.start >= 0 && range.end <= result.text.length && range.start <= range.end
+                    ) {
+                        finishCopy(
+                            context, indexedContext, result.text.substring(range.start, range.end),
+                            "التحديد", ViewerMessages.copySelectionTooLong()
+                        )
+                    } else {
+                        say(ViewerMessages.COPY_FAILED, true)
+                        refreshChrome()
+                    }
+                }
+            }
+        }
     }
 
     private fun readAllJob(repo: ClipOperations, token: CancelToken): CappedText? {
@@ -756,32 +882,36 @@ class ClipViewerPanel(
     }
 
     private fun copyAll() {
-        if (index == null) {
-            return
-        }
-
-        val ticket = actionGate.begin()
+        if (index == null) return
+        val indexedContext = indexContext ?: return
+        val request = actionGate.begin()
         say(ViewerMessages.LOADING, false)
         refreshChrome()
 
-        manager.run<CappedText?>({ repo -> readAllJob(repo, ticket.token) }) { result ->
-            if (!disposed && actionGate.isCurrent(ticket)) {
-                when (result) {
-                    is CappedText.Text -> finishCopy(result.text, "النص كاملًا", ViewerMessages.copyAllTooLong())
+        // إصدار COPY يسبق قراءة الجسم كاملًا، ولا تُستحدث تذكرة بعد القراءة.
+        manager.issueClipOperation(clipId, ClipAccessOperation.COPY) { issued ->
+            if (disposed || !actionGate.isCurrent(request)) return@issueClipOperation
+            val context = (issued as? ClipOperationStart.Issued)?.context
+            if (context == null) {
+                say(ViewerMessages.COPY_FAILED, true)
+                refreshChrome()
+                return@issueClipOperation
+            }
 
-                    is CappedText.TooLong -> {
-                        say(ViewerMessages.copyAllTooLong(), true)
-                        refreshChrome()
-                    }
-
-                    is CappedText.Cancelled -> {
-                        say(ViewerMessages.READ_FAILED, true)
-                        refreshChrome()
-                    }
-
-                    null -> {
-                        say(ViewerMessages.READ_FAILED, true)
-                        refreshChrome()
+            manager.run<CappedText?>({ repo -> readAllJob(repo, request.token) }) { result ->
+                if (!disposed && actionGate.isCurrent(request)) {
+                    when (result) {
+                        is CappedText.Text -> finishCopy(
+                            context, indexedContext, result.text, "النص كاملًا", ViewerMessages.copyAllTooLong()
+                        )
+                        is CappedText.TooLong -> {
+                            say(ViewerMessages.copyAllTooLong(), true)
+                            refreshChrome()
+                        }
+                        is CappedText.Cancelled, null -> {
+                            say(ViewerMessages.READ_FAILED, true)
+                            refreshChrome()
+                        }
                     }
                 }
             }

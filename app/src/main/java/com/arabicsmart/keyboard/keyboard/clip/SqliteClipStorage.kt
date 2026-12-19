@@ -553,14 +553,6 @@ class SqliteClipStorage(dbFile: File) : ClipStorage, SecureRowStorage, ClipMigra
             }
         }
 
-    override fun setLockedAndWrap(id: Long, locked: Boolean, dekWrap: ByteArray?): Boolean {
-        val values = ContentValues()
-        values.put("locked", if (locked) 1 else 0)
-        values.put("dek_wrap", dekWrap)
-
-        return db.update("clips", values, "id = ?", arrayOf(id.toString())) > 0
-    }
-
     override fun replaceActiveContent(
         id: Long,
         expectedBodyFile: String,

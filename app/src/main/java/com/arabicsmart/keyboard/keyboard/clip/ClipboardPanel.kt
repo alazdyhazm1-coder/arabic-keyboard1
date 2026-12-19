@@ -73,6 +73,7 @@ class ClipboardPanel(
     // بطاقة العنصر المنبثقة (طبقة داخل اللوحة، ليست Dialog ولا نافذة مستقلة).
     private var cardLayer: FrameLayout? = null
     private var cardClipId = NONE
+    private var cardTextRequest = 0L
     private var cardBody: TextView? = null
     private var cardScroll: FlashScrollView? = null
     private var cardHint: TextView? = null
@@ -1160,6 +1161,8 @@ class ClipboardPanel(
     }
 
     private fun closeCard() {
+        // إبطال أي قراءة سابقة حتى لو احتُفظ بمرجع عابر إلى البطاقة.
+        cardTextRequest++
         // إزالة الطبقة وحدها لا تمحو النص الذي بقي في TextView إذا احتُفظ بمرجع عابر.
         cardBody?.text = ""
         cardHint?.text = ""
@@ -1177,20 +1180,39 @@ class ClipboardPanel(
         cardClipId = NONE
     }
 
-    /** يقرأ النص الكامل الحالي من المستودع في كل فتح (فيظهر النص المحدّث بعد التعديل). */
+    /** إصدار PUBLISH_TEXT قبل القراءة، ثم إعادة التحقق الذري قبل نشر النص على Main. */
     private fun loadCardText() {
         val id = cardClipId
+        if (id == NONE) return
 
-        if (id == NONE) {
-            return
-        }
+        val request = ++cardTextRequest
+        cardBody?.text = ""
 
-        manager.run({ it.readText(id) }) { text ->
-            val body = cardBody
+        manager.issueClipOperation(id, ClipAccessOperation.PUBLISH_TEXT) { start ->
+            if (request != cardTextRequest || cardClipId != id || cardLayer == null) return@issueClipOperation
+            val context = (start as? ClipOperationStart.Issued)?.context
+            if (context == null) {
+                cardBody?.takeIf { cardClipId == id }?.text = ""
+                return@issueClipOperation
+            }
 
-            if (body != null && cardClipId == id) {
-                body.text = text ?: ClipMessages.CLIP_MISSING
-                flashScrollBarWhenMeasured()
+            manager.run({ it.readText(id) }) { text ->
+                val body = cardBody
+                if (request != cardTextRequest || body == null || cardLayer == null || cardClipId != id) {
+                    return@run
+                }
+                try {
+                    manager.withAuthorizedEffect(context, id, ClipAccessOperation.PUBLISH_TEXT) {
+                        if (request == cardTextRequest && cardBody === body && cardClipId == id) {
+                            body.text = text ?: ClipMessages.CLIP_MISSING
+                        }
+                    }
+                    if (cardBody === body && cardClipId == id && request == cardTextRequest) {
+                        flashScrollBarWhenMeasured()
+                    }
+                } catch (_: ClipAccessDeniedException) {
+                    if (request == cardTextRequest && cardBody === body) body.text = ""
+                }
             }
         }
     }

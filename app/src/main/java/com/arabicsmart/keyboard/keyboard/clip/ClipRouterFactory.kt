@@ -26,7 +26,7 @@ internal object ClipRouterFactory {
         context: Context,
         onVaultStateChanged: () -> Unit = {},
         onVaultLocked: () -> Unit = {}
-    ): ClipOperations {
+    ): ClipOperationRouter {
         val app = context.applicationContext
         val root = ClipPaths.root(app)
 
@@ -39,7 +39,7 @@ internal object ClipRouterFactory {
         val clock: () -> Long = { System.currentTimeMillis() }
         val vault = VaultManager.get(app)
         val accessClock: () -> Long = { SystemClock.elapsedRealtime() }
-        val authority = ClipAccessAuthority(accessClock, VaultManagerClipAccessGuard(vault))
+        val authority = ClipAccessAuthority(accessClock, VaultManagerClipAccessGuard(vault), storage)
         val shareFiles = ShareFiles(File(app.cacheDir, ShareFiles.DIR_NAME), clock)
         if (vault.exists() && vault.currentSession() == null) {
             // بعد موت العملية تبدأ الخزنة مقفلة؛ لا نُبقي ملفات مشاركة صريحة من جلسة سابقة.
@@ -61,7 +61,7 @@ internal object ClipRouterFactory {
         val legacy = ClipRepository(storage, bodies, hash, clock, authority, enc)
         val secure = SecureClipRepository(storage, storage, bodies, enc, authority, hash, clock)
 
-        return ClipOperationRouter(storage, legacy, secure, bodies, VaultClipGate(vault))
+        return ClipOperationRouter(storage, legacy, secure, bodies, VaultClipGate(vault), authority)
     }
 }
 

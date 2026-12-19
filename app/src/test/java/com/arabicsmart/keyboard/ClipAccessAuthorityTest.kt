@@ -5,10 +5,13 @@ import com.arabicsmart.keyboard.clip.ClipAccessDeniedException
 import com.arabicsmart.keyboard.clip.ClipAccessOperation
 import com.arabicsmart.keyboard.clip.ClipAccessTicket
 import com.arabicsmart.keyboard.clip.ClipMeta
+import com.arabicsmart.keyboard.clip.NewRow
+import com.arabicsmart.keyboard.clip.PendingKind
 import com.arabicsmart.keyboard.clip.ClipVaultAccessGuard
 import com.arabicsmart.keyboard.clip.StorageState
 import com.arabicsmart.keyboard.vault.VaultSession
 import com.arabicsmart.keyboard.vault.VaultSessionAccessToken
+import java.math.BigInteger
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -100,6 +103,18 @@ class ClipAccessAuthorityTest {
 
     private fun session() = VaultSession(ByteArray(32) { 3 }, ByteArray(16) { 4 })
 
+    private fun issue(
+        rows: MutableMap<Long, ClipMeta>,
+        authority: ClipAccessAuthority,
+        meta: ClipMeta,
+        operation: ClipAccessOperation,
+        session: VaultSession? = null
+    ): ClipAccessTicket {
+        rows[meta.id] = meta
+        return authority.issueTicket(meta.id, operation, session)
+            ?: throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NOT_READY)
+    }
+
     private fun denied(block: () -> Unit) {
         try {
             block()
@@ -118,27 +133,129 @@ class ClipAccessAuthorityTest {
     }
 
     @Test
+    fun storageStateMutationInvalidatesOnlyTheChangedClipsTicket() {
+        val storage = MemorySecureStorage()
+        val a = storage.insert(NewRow(1L, 1L, 1, 1, 1L, "ha", "a", "a.txt"))
+        val b = storage.insert(NewRow(1L, 1L, 1, 1, 1L, "hb", "b", "b.txt"))
+        val authority = ClipAccessAuthority({ 1_000L }, null, storage)
+        val aTicket = authority.issueTicket(a, ClipAccessOperation.PUBLISH_TEXT)!!
+        val bTicket = authority.issueTicket(b, ClipAccessOperation.PUBLISH_TEXT)!!
+
+        authority.withStorageMutation { changed ->
+            assertTrue(storage.beginMigration(a, ByteArray(16) { 1 }, "a.txt", "a.enc"))
+            changed(a)
+        }
+
+        denied { authority.withAuthorizedEffect(aTicket, a, ClipAccessOperation.PUBLISH_TEXT) {} }
+        var otherRan = false
+        authority.withAuthorizedEffect(bTicket, b, ClipAccessOperation.PUBLISH_TEXT) { otherRan = true }
+        assertTrue(otherRan)
+        assertEquals(StorageState.PENDING, storage.getIncludingHidden(a)!!.storageState)
+    }
+
+
+    @Test
+    fun storageMutationWaitsForAnEffectAndInvalidatesItsTicketBeforeUnlocking() {
+        val storage = MemorySecureStorage()
+        val id = storage.insert(NewRow(1L, 1L, 1, 1, 1L, "h", "p", "body.txt"))
+        val authority = ClipAccessAuthority({ 1_000L }, null, storage)
+        val ticket = authority.issueTicket(id, ClipAccessOperation.PUBLISH_TEXT)!!
+
+        val effectEntered = CountDownLatch(1)
+        val releaseEffect = CountDownLatch(1)
+        val mutationStarted = CountDownLatch(1)
+        val mutationFinished = CountDownLatch(1)
+        val workerFailed = AtomicBoolean(false)
+
+        val effectThread = Thread {
+            try {
+                authority.withAuthorizedEffect(ticket, id, ClipAccessOperation.PUBLISH_TEXT) {
+                    effectEntered.countDown()
+                    if (!releaseEffect.await(3, TimeUnit.SECONDS)) {
+                        workerFailed.set(true)
+                    }
+                }
+            } catch (_: Exception) {
+                workerFailed.set(true)
+            }
+        }
+        effectThread.start()
+        assertTrue(effectEntered.await(2, TimeUnit.SECONDS))
+
+        val mutationThread = Thread {
+            mutationStarted.countDown()
+            try {
+                authority.withStorageMutation { changed ->
+                    assertTrue(storage.beginMigration(id, ByteArray(16) { 2 }, "body.txt", "body.enc"))
+                    changed(id)
+                }
+            } catch (_: Exception) {
+                workerFailed.set(true)
+            } finally {
+                mutationFinished.countDown()
+            }
+        }
+        mutationThread.start()
+        assertTrue(mutationStarted.await(2, TimeUnit.SECONDS))
+        assertFalse("mutation must wait while the publication effect holds authority", mutationFinished.await(100, TimeUnit.MILLISECONDS))
+
+        releaseEffect.countDown()
+        assertTrue(mutationFinished.await(2, TimeUnit.SECONDS))
+        effectThread.join(2_000)
+        mutationThread.join(2_000)
+        assertFalse(workerFailed.get())
+
+        denied {
+            authority.withAuthorizedEffect(ticket, id, ClipAccessOperation.PUBLISH_TEXT) {}
+        }
+    }
+
+    @Test
+    fun failedStorageTransactionDoesNotAdvanceTheClipGeneration() {
+        val storage = MemorySecureStorage()
+        val id = storage.insert(NewRow(1L, 1L, 1, 1, 1L, "h", "p", "body.txt"))
+        val authority = ClipAccessAuthority({ 1_000L }, null, storage)
+        val ticket = authority.issueTicket(id, ClipAccessOperation.PUBLISH_TEXT)!!
+
+        try {
+            authority.withStorageMutation { changed ->
+                changed(id)
+                throw IllegalStateException("simulated transaction failure")
+            }
+            fail("expected transaction failure")
+        } catch (_: IllegalStateException) {
+            // Expected: post-transaction generation advancement must not run.
+        }
+
+        var ran = false
+        authority.withAuthorizedEffect(ticket, id, ClipAccessOperation.PUBLISH_TEXT) { ran = true }
+        assertTrue(ran)
+    }
+
+    @Test
     fun ticketIsIssuedOnlyAfterInitialAuthorization() {
         val guard = FakeVaultGuard()
-        val authority = ClipAccessAuthority({ 1_000L }, guard)
-        denied { authority.issueTicket(meta(), ClipAccessOperation.READ_CONTENT, null) }
-        denied { authority.issueTicket(meta(locked = true), ClipAccessOperation.COPY) }
+        val rows = HashMap<Long, ClipMeta>()
+        val authority = ClipAccessAuthority({ 1_000L }, guard) { rows[it] }
+        denied { issue(rows, authority, meta(), ClipAccessOperation.READ_CONTENT, null) }
+        denied { issue(rows, authority, meta(locked = true), ClipAccessOperation.COPY) }
 
         val session = session()
         guard.install(session)
-        assertEquals(7L, authority.issueTicket(meta(), ClipAccessOperation.READ_CONTENT, session).clipId)
+        assertEquals(7L, issue(rows, authority, meta(), ClipAccessOperation.READ_CONTENT, session).clipId)
     }
 
     @Test
     fun ticketIsBoundToClipAndOperationAndCannotBeForged() {
         val guard = FakeVaultGuard()
-        val authority = ClipAccessAuthority({ 1_000L }, guard)
+        val rows = HashMap<Long, ClipMeta>()
+        val authority = ClipAccessAuthority({ 1_000L }, guard) { rows[it] }
         val session = session()
         guard.install(session)
-        val ticket = authority.issueTicket(meta(), ClipAccessOperation.COPY, session)
+        val ticket = issue(rows, authority, meta(), ClipAccessOperation.COPY, session)
 
-        denied { authority.withAuthorizedEffect(ticket, meta(8L), ClipAccessOperation.COPY) {} }
-        denied { authority.withAuthorizedEffect(ticket, meta(), ClipAccessOperation.PASTE) {} }
+        denied { authority.withAuthorizedEffect(ticket, meta(8L).id, ClipAccessOperation.COPY) {} }
+        denied { authority.withAuthorizedEffect(ticket, meta().id, ClipAccessOperation.PASTE) {} }
 
         val ticketFieldTypes = ticket.javaClass.declaredFields.map { it.type }
         assertFalse(ticketFieldTypes.any { VaultSession::class.java.isAssignableFrom(it) })
@@ -153,26 +270,28 @@ class ClipAccessAuthorityTest {
             override val vaultToken = ticket.vaultToken
             override val grantGeneration: Long? = null
             override val grantExpiresAt: Long? = null
+            override val clipGeneration: BigInteger = BigInteger.ZERO
         }
-        denied { authority.withAuthorizedEffect(forged, meta(), ClipAccessOperation.COPY) {} }
+        denied { authority.withAuthorizedEffect(forged, meta().id, ClipAccessOperation.COPY) {} }
     }
 
     @Test
     fun sessionTicketRequiresTheOriginalCurrentSessionAndEpoch() {
         val guard = FakeVaultGuard()
-        val authority = ClipAccessAuthority({ 1_000L }, guard)
+        val rows = HashMap<Long, ClipMeta>()
+        val authority = ClipAccessAuthority({ 1_000L }, guard) { rows[it] }
         val first = session()
         guard.install(first)
-        val ticket = authority.issueTicket(meta(), ClipAccessOperation.READ_CONTENT, first)
+        val ticket = issue(rows, authority, meta(), ClipAccessOperation.READ_CONTENT, first)
 
         var ran = false
-        authority.withAuthorizedEffect(ticket, meta(), ClipAccessOperation.READ_CONTENT) { ran = true }
+        authority.withAuthorizedEffect(ticket, meta().id, ClipAccessOperation.READ_CONTENT) { ran = true }
         assertTrue(ran)
 
         guard.install(session())
         ran = false
         denied {
-            authority.withAuthorizedEffect(ticket, meta(), ClipAccessOperation.READ_CONTENT) {
+            authority.withAuthorizedEffect(ticket, meta().id, ClipAccessOperation.READ_CONTENT) {
                 ran = true
             }
         }
@@ -182,104 +301,111 @@ class ClipAccessAuthorityTest {
     @Test
     fun missingSessionCannotIssueOrUseAnActiveTicket() {
         val guard = FakeVaultGuard()
-        val authority = ClipAccessAuthority({ 1_000L }, guard)
-        denied { authority.issueTicket(meta(), ClipAccessOperation.PASTE) }
+        val rows = HashMap<Long, ClipMeta>()
+        val authority = ClipAccessAuthority({ 1_000L }, guard) { rows[it] }
+        denied { issue(rows, authority, meta(), ClipAccessOperation.PASTE) }
     }
 
     @Test
     fun revokedAndReissuedGrantDoesNotReviveTheOldTicket() {
         val guard = FakeVaultGuard()
-        val authority = ClipAccessAuthority({ 1_000L }, guard)
+        val rows = HashMap<Long, ClipMeta>()
+        val authority = ClipAccessAuthority({ 1_000L }, guard) { rows[it] }
         val locked = meta(locked = true)
         val dek = ByteArray(32) { 9 }
         authority.grantLocked(7L, dek, 500L)
-        val ticket = authority.issueTicket(locked, ClipAccessOperation.COPY)
+        val ticket = issue(rows, authority, locked, ClipAccessOperation.COPY)
 
         authority.revoke(7L)
         authority.grantLocked(7L, dek, 500L)
-        denied { authority.withAuthorizedEffect(ticket, locked, ClipAccessOperation.COPY) {} }
+        denied { authority.withAuthorizedEffect(ticket, locked.id, ClipAccessOperation.COPY) {} }
     }
 
     @Test
     fun globalVaultGenerationInvalidatesOldGrantAndOnlyANewGrantCanIssueANewTicket() {
         val guard = FakeVaultGuard()
-        val authority = ClipAccessAuthority({ 1_000L }, guard)
+        val rows = HashMap<Long, ClipMeta>()
+        val authority = ClipAccessAuthority({ 1_000L }, guard) { rows[it] }
         val locked = meta(locked = true)
         val dek = ByteArray(32) { 5 }
 
         authority.grantLocked(7L, dek, 500L)
-        val oldTicket = authority.issueTicket(locked, ClipAccessOperation.COPY)
+        val oldTicket = issue(rows, authority, locked, ClipAccessOperation.COPY)
 
         guard.install(null) // محاكاة قفل/إغلاق يرفع جيل المدير قبل مستمع revokeAll.
         assertFalse(authority.hasGrant(7L))
-        denied { authority.withAuthorizedEffect(oldTicket, locked, ClipAccessOperation.COPY) {} }
+        denied { authority.withAuthorizedEffect(oldTicket, locked.id, ClipAccessOperation.COPY) {} }
 
         authority.grantLocked(7L, dek, 500L)
-        val newTicket = authority.issueTicket(locked, ClipAccessOperation.COPY)
+        val newTicket = issue(rows, authority, locked, ClipAccessOperation.COPY)
         var ran = false
-        authority.withAuthorizedEffect(newTicket, locked, ClipAccessOperation.COPY) { ran = true }
+        authority.withAuthorizedEffect(newTicket, locked.id, ClipAccessOperation.COPY) { ran = true }
         assertTrue(ran)
     }
 
     @Test
     fun aFailedLockPreparationTemporarilyDeniesButDoesNotDestroyTheGrant() {
         val guard = FakeVaultGuard()
-        val authority = ClipAccessAuthority({ 1_000L }, guard)
+        val rows = HashMap<Long, ClipMeta>()
+        val authority = ClipAccessAuthority({ 1_000L }, guard) { rows[it] }
         val locked = meta(locked = true)
         authority.grantLocked(7L, ByteArray(32) { 6 }, 500L)
-        val ticket = authority.issueTicket(locked, ClipAccessOperation.COPY)
+        val ticket = issue(rows, authority, locked, ClipAccessOperation.COPY)
 
         guard.setTransitioning(true)
-        denied { authority.withAuthorizedEffect(ticket, locked, ClipAccessOperation.COPY) {} }
+        denied { authority.withAuthorizedEffect(ticket, locked.id, ClipAccessOperation.COPY) {} }
 
         guard.setTransitioning(false)
         var ran = false
-        authority.withAuthorizedEffect(ticket, locked, ClipAccessOperation.COPY) { ran = true }
+        authority.withAuthorizedEffect(ticket, locked.id, ClipAccessOperation.COPY) { ran = true }
         assertTrue(ran)
     }
 
     @Test
     fun revokeAllInvalidatesLockedTicket() {
         val guard = FakeVaultGuard()
-        val authority = ClipAccessAuthority({ 1_000L }, guard)
+        val rows = HashMap<Long, ClipMeta>()
+        val authority = ClipAccessAuthority({ 1_000L }, guard) { rows[it] }
         val locked = meta(locked = true)
         authority.grantLocked(7L, ByteArray(32) { 1 }, 500L)
-        val ticket = authority.issueTicket(locked, ClipAccessOperation.SHARE)
+        val ticket = issue(rows, authority, locked, ClipAccessOperation.SHARE)
 
         authority.revokeAll()
-        denied { authority.withAuthorizedEffect(ticket, locked, ClipAccessOperation.SHARE) {} }
+        denied { authority.withAuthorizedEffect(ticket, locked.id, ClipAccessOperation.SHARE) {} }
     }
 
     @Test
     fun grantExpiresAtAndAfterTheExactBoundary() {
         val clock = Clock()
         val guard = FakeVaultGuard()
-        val authority = ClipAccessAuthority(clock::read, guard)
+        val rows = HashMap<Long, ClipMeta>()
+        val authority = ClipAccessAuthority(clock::read, guard) { rows[it] }
         val locked = meta(locked = true)
         authority.grantLocked(7L, ByteArray(32) { 1 }, 10L)
-        val ticket = authority.issueTicket(locked, ClipAccessOperation.COPY)
+        val ticket = issue(rows, authority, locked, ClipAccessOperation.COPY)
 
         clock.now = 1_009L
-        authority.withAuthorizedEffect(ticket, locked, ClipAccessOperation.COPY) {}
+        authority.withAuthorizedEffect(ticket, locked.id, ClipAccessOperation.COPY) {}
 
         clock.now = 1_010L
-        denied { authority.withAuthorizedEffect(ticket, locked, ClipAccessOperation.COPY) {} }
+        denied { authority.withAuthorizedEffect(ticket, locked.id, ClipAccessOperation.COPY) {} }
 
         authority.grantLocked(7L, ByteArray(32) { 1 }, 10L)
-        val afterTicket = authority.issueTicket(locked, ClipAccessOperation.COPY)
+        val afterTicket = issue(rows, authority, locked, ClipAccessOperation.COPY)
         clock.now = 1_021L
-        denied { authority.withAuthorizedEffect(afterTicket, locked, ClipAccessOperation.COPY) {} }
+        denied { authority.withAuthorizedEffect(afterTicket, locked.id, ClipAccessOperation.COPY) {} }
     }
 
     @Test
     fun grantExpiryWhileWaitingForVaultLockPreventsEffectAndWipesDek() {
         val clock = Clock()
         val guard = FakeVaultGuard()
-        val authority = ClipAccessAuthority(clock::read, guard)
+        val rows = HashMap<Long, ClipMeta>()
+        val authority = ClipAccessAuthority(clock::read, guard) { rows[it] }
         val locked = meta(locked = true)
         val suppliedDek = ByteArray(32) { 0x5A }
         authority.grantLocked(7L, suppliedDek, 10L)
-        val ticket = authority.issueTicket(locked, ClipAccessOperation.COPY)
+        val ticket = issue(rows, authority, locked, ClipAccessOperation.COPY)
 
         // Keep a reference to the stored DEK so the wipe can be asserted after expiry.
         val grantsField = ClipAccessAuthority::class.java.getDeclaredField("grants").apply {
@@ -303,7 +429,7 @@ class ClipAccessAuthorityTest {
         val effectFailure = java.util.concurrent.atomic.AtomicReference<Throwable?>()
         val effect = Thread {
             try {
-                authority.withAuthorizedEffect(ticket, locked, ClipAccessOperation.COPY) {
+                authority.withAuthorizedEffect(ticket, locked.id, ClipAccessOperation.COPY) {
                     effectRan.set(true)
                 }
             } catch (error: Throwable) {
@@ -347,10 +473,11 @@ class ClipAccessAuthorityTest {
     @Test
     fun grantRevocationWaitsForAnEffectThatAlreadyEnteredTheAtomicBoundary() {
         val guard = FakeVaultGuard()
-        val authority = ClipAccessAuthority({ 1_000L }, guard)
+        val rows = HashMap<Long, ClipMeta>()
+        val authority = ClipAccessAuthority({ 1_000L }, guard) { rows[it] }
         val locked = meta(locked = true)
         authority.grantLocked(7L, ByteArray(32) { 1 }, 500L)
-        val ticket = authority.issueTicket(locked, ClipAccessOperation.COPY)
+        val ticket = issue(rows, authority, locked, ClipAccessOperation.COPY)
         val entered = CountDownLatch(1)
         val release = CountDownLatch(1)
         val revokeStarted = CountDownLatch(1)
@@ -358,7 +485,7 @@ class ClipAccessAuthorityTest {
         val effectRan = AtomicBoolean(false)
 
         val effect = Thread {
-            authority.withAuthorizedEffect(ticket, locked, ClipAccessOperation.COPY) {
+            authority.withAuthorizedEffect(ticket, locked.id, ClipAccessOperation.COPY) {
                 effectRan.set(true)
                 entered.countDown()
                 check(release.await(5, TimeUnit.SECONDS))
@@ -387,7 +514,7 @@ class ClipAccessAuthorityTest {
 
         var laterEffectRan = false
         denied {
-            authority.withAuthorizedEffect(ticket, locked, ClipAccessOperation.COPY) {
+            authority.withAuthorizedEffect(ticket, locked.id, ClipAccessOperation.COPY) {
                 laterEffectRan = true
             }
         }
@@ -397,15 +524,16 @@ class ClipAccessAuthorityTest {
     @Test
     fun revocationThatWinsBeforeAnEffectPreventsTheEffect() {
         val guard = FakeVaultGuard()
-        val authority = ClipAccessAuthority({ 1_000L }, guard)
+        val rows = HashMap<Long, ClipMeta>()
+        val authority = ClipAccessAuthority({ 1_000L }, guard) { rows[it] }
         val locked = meta(locked = true)
         authority.grantLocked(7L, ByteArray(32) { 1 }, 500L)
-        val ticket = authority.issueTicket(locked, ClipAccessOperation.COPY)
+        val ticket = issue(rows, authority, locked, ClipAccessOperation.COPY)
         authority.revoke(7L)
 
         var ran = false
         denied {
-            authority.withAuthorizedEffect(ticket, locked, ClipAccessOperation.COPY) {
+            authority.withAuthorizedEffect(ticket, locked.id, ClipAccessOperation.COPY) {
                 ran = true
             }
         }

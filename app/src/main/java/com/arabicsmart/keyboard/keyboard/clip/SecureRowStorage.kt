@@ -35,9 +35,6 @@ interface SecureRowStorage {
 
     fun readSecure(id: Long): SecureRow?
 
-    /** يضبط القفل الفردي وغلاف DEK (يُستدعى من مسار مفوَّض فقط). */
-    fun setLockedAndWrap(id: Long, locked: Boolean, dekWrap: ByteArray?): Boolean
-
     /**
      * تعديل مقطع ACTIVE (8.2-B2-2): يستبدل ملفه ومعرّف ملفه وبياناته الوصفية المشفرة في عملية واحدة، بشرط أن
      * يكون الصف ACTIVE وأن يكون ملفه الحالي هو [expectedBodyFile] (فلا تُستبدل نسخة تغيّرت). لا يمس المعرّف ولا

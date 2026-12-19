@@ -10,6 +10,7 @@ import com.arabicsmart.keyboard.vault.VaultSession
 import com.arabicsmart.keyboard.vault.VaultSessionAccessToken
 import com.arabicsmart.keyboard.vault.purposeKey
 import java.io.Closeable
+import java.math.BigInteger
 import java.security.SecureRandom
 
 /** رفض وصول مركزي. لا يحمل نصًا ولا مفتاحًا. */
@@ -74,6 +75,7 @@ internal interface ClipAccessTicket {
     val vaultToken: VaultSessionAccessToken?
     val grantGeneration: Long?
     val grantExpiresAt: Long?
+    val clipGeneration: BigInteger
 }
 
 /**
@@ -89,9 +91,16 @@ internal interface ClipAccessTicket {
  */
 class ClipAccessAuthority internal constructor(
     private val clock: () -> Long,
-    private val vaultGuard: ClipVaultAccessGuard?
+    private val vaultGuard: ClipVaultAccessGuard?,
+    private val storage: ClipStorage?,
+    private val metadataLookup: ((Long) -> ClipMeta?)?
 ) {
-    constructor(clock: () -> Long) : this(clock, null)
+    constructor(clock: () -> Long) : this(clock, null, null, null)
+    constructor(clock: () -> Long, vaultGuard: ClipVaultAccessGuard?) : this(clock, vaultGuard, null, null)
+    internal constructor(clock: () -> Long, vaultGuard: ClipVaultAccessGuard?, storage: ClipStorage) :
+        this(clock, vaultGuard, storage, storage::get)
+    internal constructor(clock: () -> Long, vaultGuard: ClipVaultAccessGuard?, metadataLookup: (Long) -> ClipMeta?) :
+        this(clock, vaultGuard, null, metadataLookup)
 
     /** Grant lifetime is bound to the VaultManager epoch at issuance. */
     private class Grant(
@@ -108,12 +117,39 @@ class ClipAccessAuthority internal constructor(
         override val locked: Boolean,
         override val vaultToken: VaultSessionAccessToken?,
         override val grantGeneration: Long?,
-        override val grantExpiresAt: Long?
+        override val grantExpiresAt: Long?,
+        override val clipGeneration: BigInteger
     ) : ClipAccessTicket
 
     private val identity = Any()
     private var nextGrantGeneration = 0L
     private val grants = HashMap<Long, Grant>()
+    // Never remove an ID's generation: deletion followed by ID reuse must not revive an old ticket.
+    private val clipGenerations = HashMap<Long, BigInteger>()
+
+    private fun generationOf(id: Long): BigInteger = clipGenerations[id] ?: BigInteger.ZERO
+
+    private fun revokeLocked(clipId: Long) {
+        grants.remove(clipId)?.dek?.fill(0)
+    }
+
+    /**
+     * Single authority boundary for short metadata transactions. The storage transaction commits
+     * first; only then are changed IDs advanced and grants revoked, all before this monitor is released.
+     * A thrown/failed transaction never advances a generation.
+     */
+    internal fun <T> withStorageMutation(block: (markChanged: (Long) -> Unit) -> T): T {
+        val db = storage ?: throw IllegalStateException("ClipAccessAuthority has no ClipStorage")
+        return synchronized(this) {
+            val changed = LinkedHashSet<Long>()
+            val result = db.inTransaction { block { id -> changed.add(id) } }
+            for (id in changed) {
+                clipGenerations[id] = generationOf(id).add(BigInteger.ONE)
+                revokeLocked(id)
+            }
+            result
+        }
+    }
 
     /** يمنح تصريحًا لمقطع واحد (يُنسخ DEK ويُمسح عند السحب/الانتهاء). */
     @Synchronized
@@ -124,14 +160,14 @@ class ClipAccessAuthority internal constructor(
         val expiresAt = Math.addExact(clock(), ttlMillis)
         val generation = Math.addExact(nextGrantGeneration, 1L)
         val vaultToken = vaultGuard?.capture(null)
-        revoke(clipId)
+        revokeLocked(clipId)
         nextGrantGeneration = generation
         grants[clipId] = Grant(dek.copyOf(), expiresAt, generation, vaultToken)
     }
 
     @Synchronized
     fun revoke(clipId: Long) {
-        grants.remove(clipId)?.dek?.fill(0)
+        revokeLocked(clipId)
     }
 
     /** يسحب كل التصاريح (القفل العام). */
@@ -177,12 +213,14 @@ class ClipAccessAuthority internal constructor(
     fun hasGrant(clipId: Long): Boolean = currentGrant(clipId) != null
 
     /** إصدار تذكرة بعد التفويض الأولي وربطها بجيل الخزنة أو إصدار المنحة. */
+    /** Issue from the current row read while holding the same monitor used by mutations/effects. */
     @Synchronized
     internal fun issueTicket(
-        meta: ClipMeta,
+        clipId: Long,
         operation: ClipAccessOperation,
         session: VaultSession? = null
-    ): ClipAccessTicket {
+    ): ClipAccessTicket? {
+        val meta = metadataLookup?.invoke(clipId) ?: return null
         requireAccess(meta, session)
         val grant = if (meta.locked) {
             currentGrant(meta.id)
@@ -214,7 +252,7 @@ class ClipAccessAuthority internal constructor(
 
         return IssuedTicket(
             identity, meta.id, operation, meta.storageState, meta.locked,
-            token, grant?.generation, grant?.expiresAt
+            token, grant?.generation, grant?.expiresAt, generationOf(meta.id)
         )
     }
 
@@ -223,75 +261,63 @@ class ClipAccessAuthority internal constructor(
      * يستدعي VaultManager مستمعي القفل بعد تحرير sessionLock؛ لذلك لا يوجد مسار manager -> authority متداخل.
      * يجب ألا ينتظر block عملية IO أو callback أو خيطًا آخر.
      */
-    @Synchronized
+    /**
+     * Atomic validation against the in-memory per-ID generation. No SQLite/IO is performed here,
+     * so short publication/clipboard effects may safely run on the caller thread.
+     */
     internal fun <T> withAuthorizedEffect(
         ticket: ClipAccessTicket,
-        meta: ClipMeta,
+        clipId: Long,
         operation: ClipAccessOperation,
         block: () -> T
-    ): T {
+    ): T = synchronized(this) {
         val issued = ticket as? IssuedTicket
-            ?: throw ClipAccessDeniedException(
-                ClipAccessDeniedException.Reason.NOT_READY,
-                "access ticket was not issued by this authority"
-            )
-
+            ?: throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NOT_READY)
         if (issued.authorityIdentity !== identity ||
-            issued.clipId != meta.id ||
+            issued.clipId != clipId ||
             issued.operation != operation ||
-            issued.storageState != meta.storageState ||
-            issued.locked != meta.locked ||
-            meta.storageState == StorageState.PENDING
+            issued.clipGeneration != generationOf(clipId)
         ) throw ClipAccessDeniedException(
             ClipAccessDeniedException.Reason.NOT_READY,
-            "access ticket does not match this clip and operation"
+            "access ticket was revoked by a clip state/content change"
         )
 
-        if (meta.locked) {
-            val grant = currentGrant(issued.clipId)
+        if (issued.locked) {
+            val grant = currentGrant(clipId)
                 ?: throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NO_GRANT)
             if (grant.generation != issued.grantGeneration ||
                 grant.expiresAt != issued.grantExpiresAt ||
                 !sameVaultGeneration(issued.vaultToken, grant.vaultToken)
-            ) {
-                throw ClipAccessDeniedException(
-                    ClipAccessDeniedException.Reason.NO_GRANT,
-                    "access grant was revoked or replaced"
-                )
-            }
+            ) throw ClipAccessDeniedException(
+                ClipAccessDeniedException.Reason.NO_GRANT,
+                "access grant was revoked or replaced"
+            )
             val token = issued.vaultToken
                 ?: throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NO_SESSION)
-            return (vaultGuard
-                ?: throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NO_SESSION))
+            (vaultGuard ?: throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NO_SESSION))
                 .withCurrent(token, requireOpenSession = false) {
-                    // Revalidate after acquiring the manager/session boundary: the grant may
-                    // expire while this operation waits for that lock.
-                    val current = currentGrant(issued.clipId)
+                    val current = currentGrant(clipId)
                         ?: throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.GRANT_EXPIRED)
                     if (current.generation != issued.grantGeneration ||
                         current.expiresAt != issued.grantExpiresAt ||
                         !sameVaultGeneration(issued.vaultToken, current.vaultToken)
-                    ) {
-                        throw ClipAccessDeniedException(
-                            ClipAccessDeniedException.Reason.NO_GRANT,
-                            "access grant was revoked or replaced"
-                        )
-                    }
+                    ) throw ClipAccessDeniedException(
+                        ClipAccessDeniedException.Reason.NO_GRANT,
+                        "access grant was revoked or replaced"
+                    )
                     block()
                 }
-        }
-
-        if (meta.storageState == StorageState.ACTIVE) {
+        } else if (issued.storageState == StorageState.ACTIVE) {
             val token = issued.vaultToken
                 ?: throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NO_SESSION)
-            return (vaultGuard
-                ?: throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NO_SESSION))
+            (vaultGuard ?: throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NO_SESSION))
                 .withCurrent(token, requireOpenSession = true, block = block)
+        } else if (issued.storageState == StorageState.LEGACY_PLAINTEXT) {
+            block()
+        } else {
+            throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NOT_READY)
         }
-
-        return block()
     }
-
     /**
      * يتحقق دون فتح مفاتيح: ACTIVE غير المقفل يتطلب جلسة خزنة مفتوحة، والمقطع المقفل فرديًا يتطلب
      * تصريحًا صالحًا لمعرّفه. LEGACY غير المقفل يبقى متاحًا وفق سياسة التوافق.

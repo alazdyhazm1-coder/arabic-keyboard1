@@ -163,4 +163,66 @@ class ClipRoutingStructureTest {
             assertFalse(path, Regex("\\bLog\\.").containsMatchIn(text))
         }
     }
+    @Test
+    fun clipGenerationBoundaryOwnsStateAndBodySourceMutations() {
+        val authority = code("clip/ClipAccessAuthority.kt")
+        val legacy = code("clip/ClipRepository.kt")
+        val secure = code("clip/SecureClipRepository.kt")
+        val reconcile = code("clip/ClipReconcileExecutor.kt")
+        val sqlite = code("clip/SqliteClipStorage.kt")
+        val rows = code("clip/SecureRowStorage.kt")
+
+        assertTrue(authority.contains("clipGenerations"))
+        assertTrue(authority.contains("BigInteger"))
+        assertTrue(authority.contains("withStorageMutation"))
+        assertTrue(authority.contains("metadataLookup?.invoke(clipId)"))
+        assertTrue(authority.contains("issued.clipGeneration != generationOf(clipId)"))
+
+        assertTrue(legacy.contains("storage.insert(row)"))
+        assertTrue(legacy.contains("changed(inserted)"))
+        assertTrue(legacy.contains("storage.updateContent(id, update)"))
+        assertTrue(legacy.contains("for (snapshot in storage.all())"))
+        assertTrue(legacy.contains("fun clearAll()"))
+
+        assertTrue(secure.contains("fun clearAll(session: VaultSession? = null)"))
+        assertTrue(secure.contains("for (snapshot in storage.all())"))
+        assertTrue(secure.contains("matchesPending"))
+        assertTrue(secure.contains("pending.fileIdHex != fileIdHex(fileId)"))
+        assertTrue(secure.contains("current.bodyFile != sourceName"))
+        assertTrue(secure.contains("rows.reserveCreate"))
+        assertTrue(secure.contains("rows.activateCreate"))
+        assertTrue(secure.contains("rows.beginMigration"))
+        assertTrue(secure.contains("rows.activateMigration"))
+        assertTrue(secure.contains("rows.abortMigration"))
+        assertTrue(secure.contains("rows.replaceActiveContent"))
+        assertFalse(secure.contains("authority.revoke("))
+
+        assertTrue(reconcile.contains("authority.withStorageMutation"))
+        assertTrue(reconcile.contains("expectedRows"))
+        assertFalse(sqlite.contains("setLockedAndWrap"))
+        assertFalse(rows.contains("setLockedAndWrap"))
+    }
+
+    @Test
+    fun protectedUiReadsAndClipboardWritesUseOpaqueAuthorizedContexts() {
+        val panel = code("clip/ClipboardPanel.kt")
+        val viewer = code("clip/ClipViewerPanel.kt")
+        val manager = code("clip/ClipManager.kt")
+        val router = code("clip/ClipOperationRouter.kt")
+        val publicOperations = code("clip/ClipOperations.kt")
+
+        assertTrue(panel.contains("manager.issueClipOperation(id, ClipAccessOperation.PUBLISH_TEXT)"))
+        assertTrue(panel.contains("manager.withAuthorizedEffect(context, id, ClipAccessOperation.PUBLISH_TEXT)"))
+        assertTrue(viewer.contains("manager.issueClipOperation(clipId, ClipAccessOperation.PUBLISH_TEXT)"))
+        assertTrue(viewer.contains("manager.issueClipOperation(clipId, ClipAccessOperation.COPY)"))
+        assertTrue(viewer.contains("manager.withAuthorizedEffect(context, clipId, ClipAccessOperation.COPY)"))
+        assertTrue(viewer.contains("putOnClipboard(text)"))
+        assertTrue(viewer.contains("manager.recordAction(clipId, ClipAction.COPY)"))
+        assertTrue(manager.contains("ClipAuthorizedOperations"))
+        assertTrue(router.contains("ClipAuthorizedOperations"))
+        assertTrue(router.contains("secure.clearAll(gate.session())"))
+        assertFalse(publicOperations.contains("ClipOperationContext"))
+        assertFalse(publicOperations.contains("ClipAuthorizedOperations"))
+    }
+
 }

@@ -72,12 +72,12 @@ class ClipOperationRouterTest {
         val storage = MemorySecureStorage()
         val bodies = ClipBodyFiles(root)
         val enc = EncryptedBodyFiles(root)
-        val authority = ClipAccessAuthority { now }
+        val authority = ClipAccessAuthority({ now }, null, storage)
         val hasher = ClipHasher(ByteArray(32) { 3 })
         val legacy = ClipRepository(storage, bodies, { hasher.hash(it) }, { now }, authority, enc)
         val secure = SecureClipRepository(storage, storage, bodies, enc, authority, { hasher.hash(it) }, { now }, random, hook)
         val gate = FakeGate()
-        val router = ClipOperationRouter(storage, legacy, secure, bodies, gate)
+        val router = ClipOperationRouter(storage, legacy, secure, bodies, gate, authority)
 
         fun start(withSession: Boolean = true) {
             gate.started = true

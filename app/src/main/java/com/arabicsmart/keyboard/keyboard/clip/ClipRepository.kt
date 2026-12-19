@@ -19,6 +19,15 @@ class ClipRepository(
     private val enc: EncryptedBodies? = null
 ) {
 
+    private fun <T> withStorageMutation(block: ((Long) -> Unit) -> T): T {
+        val currentAuthority = authority
+        return if (currentAuthority != null) {
+            currentAuthority.withStorageMutation(block)
+        } else {
+            storage.inTransaction { block {} }
+        }
+    }
+
     /** هل تُسمح العملية التنظيمية على [meta]؟ المقفل يتطلب تصريحًا صالحًا لمعرّفه من [authority]. */
     private fun allowed(meta: ClipMeta): Boolean =
         !meta.locked || authority?.hasGrant(meta.id) == true
@@ -78,7 +87,11 @@ class ClipRepository(
                 previewTail = ClipPreview.tailForStore(text, stats.codePoints, preview)
             )
 
-            val id = storage.inTransaction { storage.insert(row) }
+            val id = withStorageMutation { changed ->
+                val inserted = storage.insert(row)
+                changed(inserted)
+                inserted
+            }
 
             return SaveResult.Saved(id)
         } catch (e: Exception) {
@@ -198,7 +211,21 @@ class ClipRepository(
                 previewTail = ClipPreview.tailForStore(text, stats.codePoints, preview)
             )
 
-            val updated = storage.inTransaction { storage.updateContent(id, update) }
+            val updated = withStorageMutation { changed ->
+                val current = storage.get(id)
+                if (current == null ||
+                    current.storageState != StorageState.LEGACY_PLAINTEXT ||
+                    current.bodyFile != meta.bodyFile ||
+                    current.locked != meta.locked ||
+                    !allowed(current)
+                ) {
+                    false
+                } else {
+                    storage.updateContent(id, update).also { didUpdate ->
+                        if (didUpdate) changed(id)
+                    }
+                }
+            }
 
             if (!updated) {
                 quietly { bodies.deleteBody(target) }
@@ -226,32 +253,46 @@ class ClipRepository(
      * أول غير المثبتة بتاريخ تحديث جديد. أي فشل يتراجع كله فيبقى كل شيء كما كان.
      */
     private fun mergeInto(editedId: Long, edited: ClipMeta, target: ClipMeta): UpdateResult {
-        try {
-            storage.inTransaction {
-                val all = storage.all()
-                val current = all.firstOrNull { it.id == target.id }
-
-                if (current == null || all.none { it.id == editedId }) {
-                    throw IllegalStateException("clip vanished during merge")
-                }
-
-                val rest = all.filter { it.id != editedId }
-
-                storage.delete(editedId)
-
-                if (current.pinned) {
-                    ClipOrdering.pinnedToFront(rest, current.id)?.let {
-                        storage.setPinPositions(it)
-                    }
+        var deletedMeta: ClipMeta? = null
+        val merged = try {
+            withStorageMutation { changed ->
+                val currentEdited = storage.get(editedId)
+                val currentTarget = storage.get(target.id)
+                if (currentEdited == null || currentTarget == null ||
+                    currentEdited.storageState != StorageState.LEGACY_PLAINTEXT ||
+                    currentEdited.bodyFile != edited.bodyFile ||
+                    currentTarget.bodyFile != target.bodyFile ||
+                    currentTarget.storageState != target.storageState ||
+                    currentTarget.locked != target.locked ||
+                    currentEdited.locked != edited.locked ||
+                    !allowed(currentEdited) || !allowed(currentTarget)
+                ) {
+                    false
                 } else {
-                    storage.touch(current.id, ClipOrdering.frontUpdatedAt(rest, current.id, clock()))
+                    val all = storage.all()
+                    val rest = all.filter { it.id != editedId }
+                    storage.delete(editedId)
+                    if (storage.get(editedId) != null) {
+                        throw IllegalStateException("edited clip deletion did not take effect")
+                    }
+                    changed(editedId)
+                    deletedMeta = currentEdited
+                    if (currentTarget.pinned) {
+                        ClipOrdering.pinnedToFront(rest, currentTarget.id)?.let {
+                            storage.setPinPositions(it)
+                        }
+                    } else {
+                        storage.touch(currentTarget.id, ClipOrdering.frontUpdatedAt(rest, currentTarget.id, clock()))
+                    }
+                    true
                 }
             }
         } catch (e: Exception) {
             return UpdateResult.Failed
         }
+        if (!merged) return UpdateResult.Failed
 
-        quietly { bodies.deleteBody(edited.bodyFile) }
+        deletedMeta?.let { quietly { deleteFilesOf(it) } }
 
         // EDIT على المقطع الناجي بعد نجاح الدمج فقط (8.1 §8).
         recordAction(target.id, ClipAction.EDIT)
@@ -468,15 +509,23 @@ class ClipRepository(
     }
 
     fun delete(id: Long) {
-        val meta = storage.get(id) ?: return
-
-        // PENDING ومصدر/وجهة الترحيل لا تُحذف عبر عمليات الإدارة العادية.
-        if (meta.storageState == StorageState.PENDING || !allowed(meta)) {
-            return
-        }
-
-        storage.delete(id)
-        quietly { deleteFilesOf(meta) }
+        val deleted = try {
+            withStorageMutation { changed ->
+                val current = storage.get(id) ?: return@withStorageMutation null
+                // PENDING ومصدر/وجهة الترحيل لا تُحذف عبر عمليات الإدارة العادية.
+                if (current.storageState == StorageState.PENDING || !allowed(current)) {
+                    null
+                } else {
+                    storage.delete(id)
+                    if (storage.get(id) != null) throw IllegalStateException("clip deletion did not take effect")
+                    changed(id)
+                    current
+                }
+            }
+        } catch (e: Exception) {
+            null
+        } ?: return
+        quietly { deleteFilesOf(deleted) }
     }
 
     /** تنظيف ملف الجسم وفق مالكه: المشفر عبر enc، والقديم عبر bodies؛ PENDING للمصالحة فقط. */
@@ -504,25 +553,31 @@ class ClipRepository(
      * عددها في [DeleteReport.skippedLocked]؛ لا يتجاوز الحذف الجماعي التفويض المركزي.
      */
     fun deleteManyReport(ids: Collection<Long>): DeleteReport {
-        val found = ids.distinct().mapNotNull { storage.get(it) }
-        val metas = found.filter {
-            it.storageState != StorageState.PENDING && allowed(it)
-        }
-        val skipped = found.count {
-            it.storageState != StorageState.PENDING && it.locked && !allowed(it)
-        }
-
-        if (metas.isEmpty()) {
+        val deleted = ArrayList<ClipMeta>()
+        var skipped = 0
+        try {
+            withStorageMutation { changed ->
+                for (id in ids.distinct()) {
+                    val current = storage.get(id) ?: continue
+                    // أعد قراءة الحالة والتحقق من التفويض داخل القفل والمعاملة، لا من لقطة سابقة.
+                    if (current.storageState == StorageState.PENDING) continue
+                    if (!allowed(current)) {
+                        if (current.locked) skipped++
+                        continue
+                    }
+                    storage.delete(id)
+                    if (storage.get(id) != null) throw IllegalStateException("clip deletion did not take effect")
+                    changed(id)
+                    deleted.add(current)
+                }
+            }
+        } catch (e: Exception) {
+            // معاملة SQLite تتراجع كلها؛ لا تُحذف الملفات ولا تُبلغ عن حذف جزئي.
             return DeleteReport(emptyList(), skipped)
         }
 
-        storage.inTransaction { storage.deleteMany(metas.map { it.id }) }
-
-        for (meta in metas) {
-            quietly { deleteFilesOf(meta) }
-        }
-
-        return DeleteReport(metas.map { it.id }, skipped)
+        for (meta in deleted) quietly { deleteFilesOf(meta) }
+        return DeleteReport(deleted.map { it.id }, skipped)
     }
 
     /** حذف كل غير المثبتة؛ يعيد عددها. المثبتة لا تُمسّ. */
@@ -539,15 +594,22 @@ class ClipRepository(
     fun rowIds(): Set<Long> = storage.all().map { it.id }.toSet()
 
     fun clearAll() {
-        if (!ClipReconcilerV3.hasV3Rows(storage.allIncludingHidden())) {
-            storage.deleteAll()
-            quietly { bodies.deleteAllFiles() }
-
-            return
+        val deleted = ArrayList<ClipMeta>()
+        withStorageMutation { changed ->
+            // اللقطة تُقرأ بعد دخول حد السلطة، فتشمل كل الصفوف الموجودة لحظة المسح.
+            for (snapshot in storage.all()) {
+                val current = storage.get(snapshot.id) ?: continue
+                if (current.storageState == StorageState.PENDING || !allowed(current)) continue
+                storage.delete(current.id)
+                if (storage.get(current.id) != null) {
+                    throw IllegalStateException("clearAll row deletion did not take effect")
+                }
+                changed(current.id)
+                deleted.add(current)
+            }
         }
-
-        // توجد مقاطع بحالات 8.2: لا حذف شامل أعمى؛ المقفل بلا تصريح يبقى، وتُحذف ملفات كل مقطع بحسب حالته.
-        deleteManyReport(storage.all().map { it.id })
+        // حذف ملفات الأجسام بعد إتمام المعاملة وتحديث الأجيال.
+        for (meta in deleted) quietly { deleteFilesOf(meta) }
     }
 
     /** مصالحة اليتامى (تُستدعى عند بدء الخدمة). لا تعمل إن تعذرت قراءة مجلد الملفات. */
@@ -561,15 +623,29 @@ class ClipRepository(
             return
         }
 
-        val rows = storage.all().associate { it.id to it.bodyFile }
+        val legacyRows = storage.all()
+        val rows = legacyRows.associate { it.id to it.bodyFile }
+        val expectedRows = legacyRows.associateBy { it.id }
         val plan = ClipReconciler.plan(rows, files, clock())
 
-        for (id in plan.rowsToDelete) {
-            storage.delete(id)
+        withStorageMutation { changed ->
+            for (id in plan.rowsToDelete) {
+                val current = storage.get(id) ?: continue
+                if (current.storageState == StorageState.LEGACY_PLAINTEXT &&
+                    current == expectedRows[id]
+                ) {
+                    storage.delete(id)
+                    if (storage.get(id) != null) throw IllegalStateException("reconcile row deletion did not take effect")
+                    changed(id)
+                }
+            }
         }
 
         for (name in plan.bodyFilesToDelete) {
-            quietly { bodies.deleteBody(name) }
+            val stillReferenced = storage.allIncludingHidden().any {
+                it.bodyFile == name || it.pendingSource == name || it.pendingDest == name
+            }
+            if (!stillReferenced) quietly { bodies.deleteBody(name) }
         }
 
         for (name in plan.tempFilesToDelete) {
@@ -587,7 +663,7 @@ class ClipRepository(
 
         val plan = ClipReconcilerV3.plan(all, files, encFiles, { name, temp -> e.peekHeader(name, temp) }, clock())
 
-        ClipReconcileExecutor.executeKeyless(plan, storage, storage as? SecureRowStorage, bodies, e)
+        ClipReconcileExecutor.executeKeyless(plan, storage, storage as? SecureRowStorage, bodies, e, authority, all.associateBy { it.id })
     }
 
     private inline fun quietly(block: () -> Unit) {

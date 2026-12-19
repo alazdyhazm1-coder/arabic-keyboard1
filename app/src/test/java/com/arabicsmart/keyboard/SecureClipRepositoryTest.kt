@@ -5,6 +5,9 @@ import com.arabicsmart.keyboard.clip.NewRow
 import com.arabicsmart.keyboard.clip.ClipLimits
 import com.arabicsmart.keyboard.clip.BodyFormat
 import com.arabicsmart.keyboard.clip.ClipAccessAuthority
+import com.arabicsmart.keyboard.vault.VaultSessionAccessToken
+import com.arabicsmart.keyboard.clip.ClipVaultAccessGuard
+import com.arabicsmart.keyboard.clip.ClipAccessOperation
 import com.arabicsmart.keyboard.clip.ClipAccessDeniedException
 import com.arabicsmart.keyboard.clip.ClipAction
 import com.arabicsmart.keyboard.clip.ClipBodyFiles
@@ -24,6 +27,7 @@ import com.arabicsmart.keyboard.clip.SecureClipRepository
 import com.arabicsmart.keyboard.clip.SecureClipView
 import com.arabicsmart.keyboard.clip.SecurePoints
 import com.arabicsmart.keyboard.clip.SecureSaveResult
+import com.arabicsmart.keyboard.clip.SecureUpdateResult
 import com.arabicsmart.keyboard.clip.StepHook
 import com.arabicsmart.keyboard.clip.StorageState
 import com.arabicsmart.keyboard.clip.UpdateResult
@@ -51,6 +55,38 @@ import org.junit.rules.TemporaryFolder
  * المصالحة والتعافي من الانقطاع. اختبارات JVM بتخزين وهمي في الذاكرة وملفات حقيقية؛ سلامة SQLite
  * الفعلية على Android تُختبر في اختبارات Instrumentation.
  */
+private class FakeClipVaultAccessGuard : ClipVaultAccessGuard {
+    var current: VaultSession? = null
+    var epoch: Long = 1L
+
+    override fun capture(session: VaultSession?): VaultSessionAccessToken {
+        val active = current
+        if (session != null && active !== session) {
+            throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NO_SESSION)
+        }
+        return VaultSessionAccessToken(epoch, active?.accessIdentity)
+    }
+
+    override fun matches(token: VaultSessionAccessToken): Boolean? =
+        epoch == token.epoch && current?.accessIdentity === token.sessionIdentity
+
+    override fun <T> withCurrent(
+        token: VaultSessionAccessToken,
+        requireOpenSession: Boolean,
+        block: () -> T
+    ): T {
+        if (matches(token) != true) {
+            throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NO_SESSION)
+        }
+        val active = current
+        if (active != null) return active.withOpen(block)
+        if (requireOpenSession) {
+            throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NO_SESSION)
+        }
+        return block()
+    }
+}
+
 class SecureClipRepositoryTest {
 
     @get:Rule
@@ -74,7 +110,7 @@ class SecureClipRepositoryTest {
         val storage = MemorySecureStorage()
         val legacyBodies = ClipBodyFiles(root)
         val enc = EncryptedBodyFiles(root)
-        val authority = ClipAccessAuthority { now }
+        val authority = ClipAccessAuthority({ now }, null, storage)
         private val hasher = ClipHasher(ByteArray(32) { 3 })
         val legacyRepo = ClipRepository(storage, legacyBodies, { hasher.hash(it) }, { now }, authority, enc)
 
@@ -133,6 +169,73 @@ class SecureClipRepositoryTest {
     private fun key32() = ByteArray(32).also { random.nextBytes(it) }
 
     // ---------------- الإنشاء والعرض ----------------
+
+
+
+    @Test
+    fun secureMergeInvalidatesOnlyTheDeletedClipsTicket() {
+        val f = Fixture()
+        val activeSession = session
+        val guard = FakeClipVaultAccessGuard().also { it.current = activeSession }
+        val authority = ClipAccessAuthority({ f.now }, guard, f.storage)
+        val hash = ClipHasher(ByteArray(32) { 3 })
+        val secure = SecureClipRepository(
+            f.storage, f.storage, f.legacyBodies, f.enc, authority,
+            { hash.hash(it) }, { f.now }, random
+        )
+        val edited = saved(secure.createClip("encrypted edited", activeSession))
+        val target = saved(secure.createClip("encrypted target", activeSession))
+        val editedTicket = authority.issueTicket(edited, ClipAccessOperation.PUBLISH_TEXT, activeSession)!!
+        val targetTicket = authority.issueTicket(target, ClipAccessOperation.PUBLISH_TEXT, session)!!
+
+        assertEquals(
+            SecureUpdateResult.MergedInto(target),
+            secure.updateText(edited, "encrypted target", activeSession)
+        )
+
+        denied {
+            authority.withAuthorizedEffect(editedTicket, edited, ClipAccessOperation.PUBLISH_TEXT) {}
+        }
+        var targetRan = false
+        authority.withAuthorizedEffect(targetTicket, target, ClipAccessOperation.PUBLISH_TEXT) {
+            targetRan = true
+        }
+        assertTrue(targetRan)
+    }
+
+
+    @Test
+    fun secureClearAllInvalidatesEveryDeletedLegacyTicket() {
+        val f = Fixture()
+        val a = f.legacyClip("clear-a")
+        val b = f.legacyClip("clear-b")
+        val aTicket = f.authority.issueTicket(a, ClipAccessOperation.PUBLISH_TEXT)!!
+        val bTicket = f.authority.issueTicket(b, ClipAccessOperation.PUBLISH_TEXT)!!
+
+        val report = f.secure().clearAll()
+
+        assertEquals(setOf(a, b), report.deleted.toSet())
+        assertNull(f.storage.get(a))
+        assertNull(f.storage.get(b))
+        denied { f.authority.withAuthorizedEffect(aTicket, a, ClipAccessOperation.PUBLISH_TEXT) {} }
+        denied { f.authority.withAuthorizedEffect(bTicket, b, ClipAccessOperation.PUBLISH_TEXT) {} }
+    }
+
+    @Test
+    fun secureDeleteManyInvalidatesLegacyTicketBeforeCleaningTheBody() {
+        val f = Fixture()
+        val id = f.legacyClip("secure-delete-legacy")
+        val ticket = f.authority.issueTicket(id, ClipAccessOperation.PUBLISH_TEXT)!!
+
+        val report = f.secure().deleteMany(listOf(id))
+
+        assertEquals(listOf(id), report.deleted)
+        assertNull(f.storage.get(id))
+        denied {
+            f.authority.withAuthorizedEffect(ticket, id, ClipAccessOperation.PUBLISH_TEXT) {}
+        }
+        assertTrue(f.legacyBodies.listFiles()!!.none { it.name.endsWith(".txt") })
+    }
 
     @Test
     fun aCreatedClipIsActiveEncryptedAndShowsDecryptedMetadataOnlyInTheList() {

@@ -1,5 +1,8 @@
 package com.arabicsmart.keyboard
 
+import com.arabicsmart.keyboard.clip.ClipAccessAuthority
+import com.arabicsmart.keyboard.clip.ClipAccessDeniedException
+import com.arabicsmart.keyboard.clip.ClipAccessOperation
 import com.arabicsmart.keyboard.clip.ClipBodies
 import com.arabicsmart.keyboard.clip.ClipByteSource
 import com.arabicsmart.keyboard.clip.ClipLimits
@@ -24,6 +27,8 @@ private class FakeStorage(private val events: MutableList<String>) : ClipStorage
     val hashes = HashMap<Long, String>()
     var nextId = 1L
     var failInsert = false
+    var failUpdate = false
+    var failDelete = false
     val previewTailUpdateIds = ArrayList<Long>()
 
     override fun count(): Int = rows.size
@@ -75,6 +80,7 @@ private class FakeStorage(private val events: MutableList<String>) : ClipStorage
         hashes.filter { it.value == hash }.keys.mapNotNull { get(it) }
 
     override fun updateContent(id: Long, update: com.arabicsmart.keyboard.clip.ContentUpdate): Boolean {
+        if (failUpdate) throw IllegalStateException("update failed")
         if (rows.none { it.id == id }) return false
 
         replace(id) {
@@ -93,6 +99,7 @@ private class FakeStorage(private val events: MutableList<String>) : ClipStorage
     }
 
     override fun delete(id: Long) {
+        if (failDelete) throw IllegalStateException("delete failed")
         rows.removeAll { it.id == id }
         hashes.remove(id)
     }
@@ -225,6 +232,179 @@ class ClipRepositoryTest {
         { text -> "h:" + text },
         { now }
     )
+
+    @Test
+    fun legacyInsertAdvancesGenerationButDuplicatePinAndLastActionDoNot() {
+        val store = FakeStorage(events)
+        val files = FakeBodies(events)
+        val authority = ClipAccessAuthority({ now }, null, store)
+        val securedRepo = ClipRepository(store, files, { text -> "h:$text" }, { now }, authority)
+
+        val id = (securedRepo.save("legacy") as SaveResult.Saved).id
+        val ticket = authority.issueTicket(id, ClipAccessOperation.PUBLISH_TEXT)!!
+
+        assertEquals(java.math.BigInteger.ONE, generationOf(authority, id))
+        assertTrue(securedRepo.save("legacy") is SaveResult.Duplicate)
+        authority.withAuthorizedEffect(ticket, id, ClipAccessOperation.PUBLISH_TEXT) {}
+
+        assertTrue(securedRepo.setPinned(id, true))
+        assertTrue(securedRepo.recordAction(id, com.arabicsmart.keyboard.clip.ClipAction.COPY))
+        authority.withAuthorizedEffect(ticket, id, ClipAccessOperation.PUBLISH_TEXT) {}
+        assertEquals(java.math.BigInteger.ONE, generationOf(authority, id))
+    }
+
+    @Test
+    fun legacyContentReplacementInvalidatesThePreviousReadTicket() {
+        val store = FakeStorage(events)
+        val files = FakeBodies(events)
+        val authority = ClipAccessAuthority({ now }, null, store)
+        val securedRepo = ClipRepository(store, files, { text -> "h:$text" }, { now }, authority)
+        val id = (securedRepo.save("before") as SaveResult.Saved).id
+        val ticket = authority.issueTicket(id, ClipAccessOperation.PUBLISH_TEXT)!!
+
+        assertEquals(com.arabicsmart.keyboard.clip.UpdateResult.Updated(id), securedRepo.updateText(id, "after"))
+        var ran = false
+        try {
+            authority.withAuthorizedEffect(ticket, id, ClipAccessOperation.PUBLISH_TEXT) { ran = true }
+        } catch (_: ClipAccessDeniedException) {
+            // Expected: body source generation changed.
+        }
+        assertFalse(ran)
+    }
+
+    @Test
+    fun failedContentUpdateAndFailedDeleteDoNotAdvanceGeneration() {
+        val store = FakeStorage(events)
+        val files = FakeBodies(events)
+        val authority = ClipAccessAuthority({ now }, null, store)
+        val securedRepo = ClipRepository(store, files, { text -> "h:$text" }, { now }, authority)
+        val id = (securedRepo.save("stable") as SaveResult.Saved).id
+        val ticket = authority.issueTicket(id, ClipAccessOperation.PUBLISH_TEXT)!!
+        val generation = generationOf(authority, id)
+
+        store.failUpdate = true
+        assertTrue(securedRepo.updateText(id, "not committed") is com.arabicsmart.keyboard.clip.UpdateResult.Failed)
+        store.failUpdate = false
+        authority.withAuthorizedEffect(ticket, id, ClipAccessOperation.PUBLISH_TEXT) {}
+        assertEquals(generation, generationOf(authority, id))
+
+        store.failDelete = true
+        securedRepo.delete(id)
+        store.failDelete = false
+        authority.withAuthorizedEffect(ticket, id, ClipAccessOperation.PUBLISH_TEXT) {}
+        assertEquals(generation, generationOf(authority, id))
+    }
+
+    @Test
+    fun deletingAndReusingAnIdNeverRevivesTheOldTicket() {
+        val store = FakeStorage(events)
+        val files = FakeBodies(events)
+        val authority = ClipAccessAuthority({ now }, null, store)
+        val securedRepo = ClipRepository(store, files, { text -> "h:$text" }, { now }, authority)
+        val firstId = (securedRepo.save("first") as SaveResult.Saved).id
+        val stale = authority.issueTicket(firstId, ClipAccessOperation.PUBLISH_TEXT)!!
+
+        securedRepo.delete(firstId)
+        assertEquals(java.math.BigInteger.TWO, generationOf(authority, firstId))
+        store.nextId = firstId
+        val reusedId = (securedRepo.save("second") as SaveResult.Saved).id
+        assertEquals(firstId, reusedId)
+        assertEquals(java.math.BigInteger.valueOf(3L), generationOf(authority, reusedId))
+
+        var ran = false
+        try {
+            authority.withAuthorizedEffect(stale, reusedId, ClipAccessOperation.PUBLISH_TEXT) { ran = true }
+        } catch (_: ClipAccessDeniedException) {
+            // The deleted ID retained its generation.
+        }
+        assertFalse(ran)
+    }
+
+
+    @Test
+    fun legacyMergeInvalidatesOnlyTheDeletedRowsTicket() {
+        val store = FakeStorage(events)
+        val files = FakeBodies(events)
+        val authority = ClipAccessAuthority({ now }, null, store)
+        val securedRepo = ClipRepository(store, files, { text -> "h:$text" }, { now }, authority)
+        val edited = (securedRepo.save("edited") as SaveResult.Saved).id
+        val target = (securedRepo.save("target") as SaveResult.Saved).id
+        val editedTicket = authority.issueTicket(edited, ClipAccessOperation.PUBLISH_TEXT)!!
+        val targetTicket = authority.issueTicket(target, ClipAccessOperation.PUBLISH_TEXT)!!
+
+        assertEquals(
+            com.arabicsmart.keyboard.clip.UpdateResult.MergedInto(target),
+            securedRepo.updateText(edited, "target")
+        )
+
+        var editedRan = false
+        try {
+            authority.withAuthorizedEffect(editedTicket, edited, ClipAccessOperation.PUBLISH_TEXT) {
+                editedRan = true
+            }
+        } catch (_: ClipAccessDeniedException) {
+            // Expected: edited row was deleted.
+        }
+        assertFalse(editedRan)
+
+        var targetRan = false
+        authority.withAuthorizedEffect(targetTicket, target, ClipAccessOperation.PUBLISH_TEXT) {
+            targetRan = true
+        }
+        assertTrue(targetRan)
+    }
+
+    @Test
+    fun clearAllInvalidatesEveryDeletedLegacyTicket() {
+        val store = FakeStorage(events)
+        val files = FakeBodies(events)
+        val authority = ClipAccessAuthority({ now }, null, store)
+        val securedRepo = ClipRepository(store, files, { text -> "h:$text" }, { now }, authority)
+        val a = (securedRepo.save("a") as SaveResult.Saved).id
+        val b = (securedRepo.save("b") as SaveResult.Saved).id
+        val tickets = listOf(a to authority.issueTicket(a, ClipAccessOperation.PUBLISH_TEXT)!!,
+            b to authority.issueTicket(b, ClipAccessOperation.PUBLISH_TEXT)!!)
+
+        securedRepo.clearAll()
+
+        for ((id, ticket) in tickets) {
+            var ran = false
+            try {
+                authority.withAuthorizedEffect(ticket, id, ClipAccessOperation.PUBLISH_TEXT) { ran = true }
+            } catch (_: ClipAccessDeniedException) {
+                // Expected for every deleted row.
+            }
+            assertFalse(ran)
+        }
+    }
+
+    @Test
+    fun keylessLegacyReconcileDeletionInvalidatesTheDeletedRowsTicket() {
+        val store = FakeStorage(events)
+        val files = FakeBodies(events)
+        val authority = ClipAccessAuthority({ now }, null, store)
+        val securedRepo = ClipRepository(store, files, { text -> "h:$text" }, { now }, authority)
+        val id = store.insert(NewRow(1L, 1L, 1, 1, 1L, "reconcile-hash", "p", "missing-body.txt"))
+        val ticket = authority.issueTicket(id, ClipAccessOperation.PUBLISH_TEXT)!!
+
+        securedRepo.reconcile()
+
+        assertNull(store.get(id))
+        var ran = false
+        try {
+            authority.withAuthorizedEffect(ticket, id, ClipAccessOperation.PUBLISH_TEXT) { ran = true }
+        } catch (_: ClipAccessDeniedException) {
+            // The keyless legacy row was deleted under the authority boundary.
+        }
+        assertFalse(ran)
+    }
+
+    private fun generationOf(authority: ClipAccessAuthority, id: Long): java.math.BigInteger {
+        val field = ClipAccessAuthority::class.java.getDeclaredField("clipGenerations").apply { isAccessible = true }
+        @Suppress("UNCHECKED_CAST")
+        val generations = field.get(authority) as Map<Long, java.math.BigInteger>
+        return generations[id] ?: java.math.BigInteger.ZERO
+    }
 
     @Test
     fun savingStoresTextMetadataAndFile() {

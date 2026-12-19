@@ -27,7 +27,8 @@ class ClipManager private constructor(context: Context) {
     }
 
     // يُلمس من خيط الحافظة فقط. منفّذ التوجيه هو المسار الوحيد إلى المستودعات (8.2-B2-2).
-    private var ops: ClipOperations? = null
+    @Volatile private var ops: ClipOperations? = null
+    @Volatile private var authorizedOps: ClipAuthorizedOperations? = null
 
     val settings = ClipSettings(File(ClipPaths.root(appContext), "settings.properties"))
 
@@ -120,9 +121,43 @@ class ClipManager private constructor(context: Context) {
             onVaultLocked = ::notifyVaultLocked
         )
 
+        // يحتفظ مدير الحافظة بالموجّه نفسه عبر العقد العام والعقد الداخلي.
+        authorizedOps = created
         ops = created
 
         return created
+    }
+
+    /** Issue authorization on clip-io before the caller starts reading protected content. */
+    internal fun issueClipOperation(
+        clipId: Long,
+        operation: ClipAccessOperation,
+        done: (ClipOperationStart) -> Unit
+    ) {
+        executor.execute {
+            val result = try {
+                operations()
+                authorizedOps?.beginAuthorizedOperation(clipId, operation)
+                    ?: ClipOperationStart.Denied(ClipAccessDeniedException.Reason.NOT_READY)
+            } catch (error: ClipAccessDeniedException) {
+                ClipOperationStart.Denied(error.reason)
+            } catch (error: Exception) {
+                ClipOperationStart.Denied(ClipAccessDeniedException.Reason.NOT_READY)
+            }
+            main.post { done(result) }
+        }
+    }
+
+    /** Main-thread effects are checked only against in-memory authority state; no SQLite/IO occurs here. */
+    internal fun <T> withAuthorizedEffect(
+        context: ClipOperationContext,
+        clipId: Long,
+        operation: ClipAccessOperation,
+        block: () -> T
+    ): T {
+        val authorized = authorizedOps
+            ?: throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NOT_READY)
+        return authorized.withAuthorizedEffect(context, clipId, operation, block)
     }
 
     /** يحقن بوابة جاهزية مسودات التحرير دون ربط ClipManager بمدير الخزنة. */
