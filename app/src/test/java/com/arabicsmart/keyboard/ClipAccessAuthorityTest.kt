@@ -26,7 +26,7 @@ class ClipAccessAuthorityTest {
 
     private class FakeVaultGuard : ClipVaultAccessGuard {
         private val lock = Any()
-        @Volatile var beforeProtectedBlock: (() -> Unit)? = null
+        @Volatile var beforeWithCurrentLock: (() -> Unit)? = null
         private var epoch = 1L
         private var current: VaultSession? = null
         private var transitioning = false
@@ -60,23 +60,30 @@ class ClipAccessAuthorityTest {
                 current?.takeIf { it.isOpen }?.accessIdentity === token.sessionIdentity
         }
 
+        fun holdLock(block: () -> Unit) {
+            synchronized(lock) { block() }
+        }
+
         override fun <T> withCurrent(
             token: VaultSessionAccessToken,
             requireOpenSession: Boolean,
             block: () -> T
-        ): T = synchronized(lock) {
-            if (epoch != token.epoch ||
-                current?.takeIf { it.isOpen }?.accessIdentity !== token.sessionIdentity
-            ) {
-                throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NO_SESSION)
-            }
-            beforeProtectedBlock?.invoke()
-            if (requireOpenSession) {
-                val opened = current
-                    ?: throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NO_SESSION)
-                opened.withOpen(block)
-            } else {
-                block()
+        ): T {
+            // Pause immediately before attempting the manager-lock acquisition.
+            beforeWithCurrentLock?.invoke()
+            return synchronized(lock) {
+                if (epoch != token.epoch ||
+                    current?.takeIf { it.isOpen }?.accessIdentity !== token.sessionIdentity
+                ) {
+                    throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NO_SESSION)
+                }
+                if (requireOpenSession) {
+                    val opened = current
+                        ?: throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NO_SESSION)
+                    opened.withOpen(block)
+                } else {
+                    block()
+                }
             }
         }
     }
@@ -286,11 +293,11 @@ class ClipAccessAuthorityTest {
         }
         val storedDek = dekField.get(storedGrant) as ByteArray
 
-        val enteredGuard = CountDownLatch(1)
-        val releaseGuard = CountDownLatch(1)
-        guard.beforeProtectedBlock = {
-            enteredGuard.countDown()
-            check(releaseGuard.await(3, TimeUnit.SECONDS))
+        val reachedGuard = CountDownLatch(1)
+        val proceedToLock = CountDownLatch(1)
+        guard.beforeWithCurrentLock = {
+            reachedGuard.countDown()
+            check(proceedToLock.await(3, TimeUnit.SECONDS))
         }
         val effectRan = AtomicBoolean(false)
         val effectFailure = java.util.concurrent.atomic.AtomicReference<Throwable?>()
@@ -305,13 +312,30 @@ class ClipAccessAuthorityTest {
         }
 
         effect.start()
-        assertTrue("effect did not reach the locked guard", enteredGuard.await(3, TimeUnit.SECONDS))
+        assertTrue("effect did not reach the manager-lock boundary", reachedGuard.await(3, TimeUnit.SECONDS))
+
+        val lockAcquired = CountDownLatch(1)
+        val releaseLock = CountDownLatch(1)
+        val lockHolder = Thread {
+            guard.holdLock {
+                lockAcquired.countDown()
+                check(releaseLock.await(3, TimeUnit.SECONDS))
+            }
+        }
+        lockHolder.start()
+        assertTrue("test did not acquire the manager lock", lockAcquired.await(3, TimeUnit.SECONDS))
+
+        proceedToLock.countDown()
+        awaitBlocked(effect)
         assertFalse(effectRan.get())
 
+        // The effect is now blocked on the same monitor used by withCurrent().
         clock.now = 1_010L
-        releaseGuard.countDown()
+        releaseLock.countDown()
         effect.join(3_000L)
+        lockHolder.join(3_000L)
 
+        assertFalse("lock-holder thread did not finish", lockHolder.isAlive)
         assertFalse("effect thread did not finish", effect.isAlive)
         assertFalse("expired grant must not run the effect", effectRan.get())
         assertTrue("expired grant should be rejected", effectFailure.get() is ClipAccessDeniedException)
