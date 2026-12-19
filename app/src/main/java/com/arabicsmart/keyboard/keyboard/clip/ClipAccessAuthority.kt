@@ -96,7 +96,7 @@ class ClipAccessAuthority internal constructor(
     private val metadataLookup: ((Long) -> ClipMeta?)?
 ) {
     constructor(clock: () -> Long) : this(clock, null, null, null)
-    constructor(clock: () -> Long, vaultGuard: ClipVaultAccessGuard?) : this(clock, vaultGuard, null, null)
+    internal constructor(clock: () -> Long, vaultGuard: ClipVaultAccessGuard?) : this(clock, vaultGuard, null, null)
     internal constructor(clock: () -> Long, vaultGuard: ClipVaultAccessGuard?, storage: ClipStorage) :
         this(clock, vaultGuard, storage, storage::get)
     internal constructor(clock: () -> Long, vaultGuard: ClipVaultAccessGuard?, metadataLookup: (Long) -> ClipMeta?) :
