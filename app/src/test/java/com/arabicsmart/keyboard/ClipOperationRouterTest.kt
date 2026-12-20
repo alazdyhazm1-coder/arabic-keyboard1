@@ -10,6 +10,7 @@ import com.arabicsmart.keyboard.clip.ClipHasher
 import com.arabicsmart.keyboard.clip.ClipLimits
 import com.arabicsmart.keyboard.clip.ClipOperationRouter
 import com.arabicsmart.keyboard.clip.ClipShareDelivery
+import com.arabicsmart.keyboard.clip.PasteSession
 import com.arabicsmart.keyboard.clip.ClipRepository
 import com.arabicsmart.keyboard.clip.ClipVaultGate
 import com.arabicsmart.keyboard.clip.ClipVaultAccessGuard
