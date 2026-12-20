@@ -266,12 +266,6 @@ class ClipLiveRefreshTest {
         val delivery = section(engine, "internal object ClipShareDelivery", "}")
         val lock = section(engine, "fun onVaultLocked()", "fun dispose()")
         val factoryLock = section(factory, "onVaultLocked = {", "onStateChanged =")
-        val coldStartCleanup = section(
-            factory,
-            "if (vault.exists() && vault.currentSession() == null) {",
-            "ClipVaultLifecycleBinding("
-        )
-
         assertTrue(service.contains("requestShare(id, ViewerState.fromList(id))"))
         assertTrue(service.contains("requestShare(state.clipId, state)"))
         // التأكيد نفسه لا يُطلق Intent ولا يفتح العارض؛ الإلغاء وحده يغلقه (وبشرط حالة التأكيد).
@@ -293,7 +287,9 @@ class ClipLiveRefreshTest {
         assertFalse("engine lock must not wipe handed-off files", lock.contains("deleteAll()"))
         assertFalse("factory live-lock callback must not wipe handed-off files", factoryLock.contains("deleteAll()"))
         assertTrue(factoryLock.contains("onVaultLocked()"))
-        assertTrue("cold-start cleanup is intentionally retained", coldStartCleanup.contains("shareFiles.deleteAll()"))
+        assertFalse("router factory must not instantiate ShareFiles for startup cleanup", factory.contains("ShareFiles("))
+        assertFalse("router factory must not perform full share-file deletion", factory.contains("deleteAll()"))
+        assertFalse("a closed vault does not establish that handed-off files are unowned", factory.contains("vault.exists() && vault.currentSession() == null"))
         assertTrue(engine.contains("pendingFiles.drainForDiscard()"))
     }
 

@@ -6,7 +6,6 @@ import com.arabicsmart.keyboard.vault.VaultManager
 import com.arabicsmart.keyboard.vault.VaultSession
 import com.arabicsmart.keyboard.vault.VaultAccessTokenRejectedException
 import com.arabicsmart.keyboard.vault.VaultSessionAccessToken
-import java.io.File
 
 /** بوابة الخزنة الفعلية: [VaultManager.exists] لبدء التشفير و[VaultManager.currentSession] للجلسة المفتوحة فقط. */
 internal class VaultClipGate(private val vault: VaultManager) : ClipVaultGate {
@@ -40,11 +39,6 @@ internal object ClipRouterFactory {
         val vault = VaultManager.get(app)
         val accessClock: () -> Long = { SystemClock.elapsedRealtime() }
         val authority = ClipAccessAuthority(accessClock, VaultManagerClipAccessGuard(vault), storage)
-        val shareFiles = ShareFiles(File(app.cacheDir, ShareFiles.DIR_NAME), clock)
-        if (vault.exists() && vault.currentSession() == null) {
-            // بعد موت العملية تبدأ الخزنة مقفلة؛ لا نُبقي ملفات مشاركة صريحة من جلسة سابقة.
-            shareFiles.deleteAll()
-        }
         ClipVaultLifecycleBinding(
             registerLock = vault::addLockListener,
             registerState = vault::addStateListener,

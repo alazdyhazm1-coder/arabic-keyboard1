@@ -174,20 +174,6 @@ class ShareFilesTest {
 
 
     @Test
-    fun coldStartCleanupRemovesLeftoversFromThePreviousProcess() {
-        val dir = shareDir()
-        dir.mkdirs()
-        val first = File(dir, "first.txt").also { it.writeText("previous session one") }
-        val second = File(dir, "second.txt").also { it.writeText("previous session two") }
-        val nested = File(dir, "nested").also { it.mkdirs() }
-
-        assertEquals(2, files().deleteAll())
-        assertFalse(first.exists())
-        assertFalse(second.exists())
-        assertTrue(nested.isDirectory)
-    }
-
-    @Test
     fun cleanupRightAfterCreationKeepsTheFile() {
         val clockNow = System.currentTimeMillis()
         val share = ShareFiles(shareDir()) { clockNow }
