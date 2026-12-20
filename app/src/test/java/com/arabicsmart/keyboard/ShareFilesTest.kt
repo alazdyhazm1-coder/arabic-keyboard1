@@ -2,6 +2,7 @@ package com.arabicsmart.keyboard
 
 import com.arabicsmart.keyboard.clip.ClipPaths
 import com.arabicsmart.keyboard.clip.OperationGate
+import com.arabicsmart.keyboard.clip.PendingShareFileOwnership
 import com.arabicsmart.keyboard.clip.ShareFiles
 import java.io.File
 import java.io.IOException
@@ -134,17 +135,41 @@ class ShareFilesTest {
     }
 
     @Test
-    fun deleteAllRemovesPreparedShareFilesOnVaultLock() {
+    fun vaultLockDiscardsOnlyUnlaunchedOwnedFiles() {
         val dir = shareDir()
         dir.mkdirs()
-        val first = File(dir, "first.txt").also { it.writeText("sensitive one") }
-        val second = File(dir, "second.txt").also { it.writeText("sensitive two") }
-        val nested = File(dir, "nested").also { it.mkdirs() }
+        val pendingFile = File(dir, "pending.txt").also { it.writeText("not handed off") }
+        val launchedFile = File(dir, "launched.txt").also { it.writeText("handed off") }
+        val unrelatedFile = File(dir, "unrelated.txt").also { it.writeText("not owned") }
+        val ownership = PendingShareFileOwnership()
 
-        assertEquals(2, files().deleteAll())
-        assertFalse(first.exists())
-        assertFalse(second.exists())
-        assertTrue(nested.isDirectory)
+        ownership.track(pendingFile)
+        ownership.track(launchedFile)
+        ownership.markLaunched(launchedFile)
+
+        val discarded = ownership.drainForDiscard()
+        assertEquals(listOf(pendingFile), discarded)
+        assertTrue(discarded.single().delete())
+
+        assertFalse(pendingFile.exists())
+        assertTrue(launchedFile.exists())
+        assertTrue(unrelatedFile.exists())
+        assertTrue(ownership.drainForDiscard().isEmpty())
+    }
+
+    @Test
+    fun explicitDiscardCannotDeleteAFileAlreadyHandedOff() {
+        val dir = shareDir()
+        dir.mkdirs()
+        val launchedFile = File(dir, "launched.txt").also { it.writeText("recipient owns this") }
+        val ownership = PendingShareFileOwnership()
+
+        ownership.track(launchedFile)
+        ownership.markLaunched(launchedFile)
+
+        assertFalse(ownership.takeForDiscard(launchedFile))
+        assertTrue(launchedFile.exists())
+        assertTrue(ownership.drainForDiscard().isEmpty())
     }
 
     @Test

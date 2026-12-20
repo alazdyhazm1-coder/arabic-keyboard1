@@ -419,9 +419,18 @@ class ClipEditConfigTest {
 
         val body = s.substring(start, end)
 
-        assertTrue(body.contains("currentInputConnection == null"))
+        val issue = body.indexOf("issueClipOperation(id, ClipAccessOperation.PASTE)")
+        val read = body.indexOf("it.readText(id)")
+        val connectionGuard = body.indexOf("currentInputConnection == null")
+        val paste = body.indexOf("clipPaster.paste(text, tokenAtClick, id, authorization.context)")
+
+        assertTrue("PASTE ticket must be issued", issue >= 0)
+        assertTrue("ticket must be issued before reading", read > issue)
+        assertTrue("missing input connection must be checked", connectionGuard >= 0)
+        assertTrue("connection guard must precede starting paste", paste > connectionGuard)
         assertTrue(body.contains("ClipMessages.NO_INPUT_CONNECTION"))
-        assertTrue(body.contains("clipPaster.paste(text, tokenAtClick)"))
+        assertTrue("opaque original context must reach ClipPaster", body.contains("authorization.context"))
+        assertFalse("legacy unscoped paste call must be absent", body.contains("clipPaster.paste(text, tokenAtClick)"))
         assertEquals(1, Regex("clipPaster\\.paste").findAll(body).count())
     }
 }

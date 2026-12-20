@@ -259,7 +259,11 @@ class ClipLiveRefreshTest {
     @Test
     fun sourceBothShareEntryPointsUseTheSameStandaloneConfirmation() {
         val service = read("ime/ArabicImeService.kt")
+        val engine = read("clip/ClipShareEngine.kt")
         val show = section(service, "private fun requestShare", "private fun startShare")
+        val launch = section(service, "private fun launchShare", "private fun abortShare")
+        val delivery = section(engine, "internal object ClipShareDelivery", "}")
+        val lock = section(engine, "fun onVaultLocked()", "fun dispose()")
 
         assertTrue(service.contains("requestShare(id, ViewerState.fromList(id))"))
         assertTrue(service.contains("requestShare(state.clipId, state)"))
@@ -269,9 +273,18 @@ class ClipLiveRefreshTest {
         assertTrue(show.contains("view.showExclusive(panel.view)"))
         assertEquals(1, Regex("closeExclusive\\(\\)").findAll(show).count())
         assertTrue(show.contains("if (shareFlow.cancel())"))
-        // مسار إطلاق المشاركة الوحيد في الخدمة.
+        // One final handoff in the service, and it is enclosed by the original SHARE ticket.
         assertEquals(1, Regex("shareReturn\\.begin\\(").findAll(service).count())
-        assertEquals(1, Regex("startActivity\\(intent\\)").findAll(service).count())
+        assertEquals(1, Regex("startActivity\\(prepared\\.intent\\)").findAll(service).count())
+        assertTrue(launch.contains("ClipShareDelivery.deliver("))
+        assertTrue(launch.contains("{ startActivity(prepared.intent) }"))
+        assertFalse(launch.contains("startActivity(intent)"))
+        assertTrue(delivery.contains("withAuthorizedEffect(context, clipId, ClipAccessOperation.SHARE)"))
+        assertTrue(delivery.contains("startActivity()"))
+        assertTrue(launch.contains("shareEngine.markLaunched(prepared)"))
+        assertTrue(lock.contains("cancel()"))
+        assertFalse("vault lock must not wipe files outside pending ownership", lock.contains("deleteAll()"))
+        assertTrue(engine.contains("pendingFiles.drainForDiscard()"))
     }
 
     @Test

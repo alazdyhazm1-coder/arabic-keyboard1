@@ -44,27 +44,6 @@ class ShareFiles(private val dir: File, private val clock: () -> Long) {
         return deleted
     }
 
-    /** حذف كل ملفات المشاركة المؤقتة عند قفل الخزنة أو إنهاء دورة المشاركة. */
-    fun deleteAll(): Int {
-        val files = try {
-            dir.listFiles()
-        } catch (e: Exception) {
-            null
-        } ?: return 0
-
-        var deleted = 0
-        for (file in files) {
-            try {
-                if (file.isFile && file.delete()) {
-                    deleted++
-                }
-            } catch (e: Exception) {
-                // يُترك الملف للتنظيف اللاحق.
-            }
-        }
-        return deleted
-    }
-
     /** ينشئ ملف مشاركة بنسخة مطابقة بايتًا ببايت؛ null إن أُلغي. يرمي IOException عند الفشل. */
     fun createFrom(source: ClipByteSource, cancelled: () -> Boolean = { false }): File? {
         if (!dir.isDirectory && !dir.mkdirs() && !dir.isDirectory) {

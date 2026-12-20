@@ -34,7 +34,7 @@ class ClipShareEngine(
     private val gate = OperationGate()
     private val shareDirectory = File(context.cacheDir, ShareFiles.DIR_NAME)
     private val shareFiles = ShareFiles(shareDirectory) { System.currentTimeMillis() }
-    private val pendingFiles = LinkedHashSet<File>()
+    private val pendingFiles = PendingShareFileOwnership()
     private val vaultLockListener: () -> Unit = { onVaultLocked() }
 
     init {
@@ -68,15 +68,14 @@ class ClipShareEngine(
     /** Remove an unlaunched file when its result becomes stale or final authorization fails. */
     fun discard(result: Result.Ready) {
         val file = result.temporaryFile ?: return
-        synchronized(pendingFiles) { pendingFiles.remove(file) }
-        enqueueFileDeletion(listOf(file))
+        if (pendingFiles.takeForDiscard(file)) {
+            enqueueFileDeletion(listOf(file))
+        }
     }
 
     /** Successful launch transfers file ownership to the recipient/provider. */
     fun markLaunched(result: Result.Ready) {
-        result.temporaryFile?.let { file ->
-            synchronized(pendingFiles) { pendingFiles.remove(file) }
-        }
+        result.temporaryFile?.let(pendingFiles::markLaunched)
     }
 
     fun cancel() {
@@ -84,10 +83,9 @@ class ClipShareEngine(
         discardPendingFiles()
     }
 
-    /** Lock cancels active preparation and deletes share cache files on the existing clip-io executor. */
+    /** Lock cancels active preparation and discards only files not handed off to a recipient. */
     fun onVaultLocked() {
         cancel()
-        manager.run({ shareFiles.deleteAll() }, {})
     }
 
     fun dispose() {
@@ -135,7 +133,7 @@ class ClipShareEngine(
 
         if (intent != null) {
             val file = (prep as? Prep.SharedFile)?.file
-            if (file != null) synchronized(pendingFiles) { pendingFiles.add(file) }
+            if (file != null) pendingFiles.track(file)
             return Result.Ready(intent, context, file)
         }
 
@@ -149,10 +147,7 @@ class ClipShareEngine(
     }
 
     private fun discardPendingFiles() {
-        val files = synchronized(pendingFiles) {
-            pendingFiles.toList().also { pendingFiles.clear() }
-        }
-        enqueueFileDeletion(files)
+        enqueueFileDeletion(pendingFiles.drainForDiscard())
     }
 
     private fun enqueueFileDeletion(files: List<File>) {
@@ -169,6 +164,31 @@ class ClipShareEngine(
     }
 }
 
+
+/** Tracks only prepared files whose ownership has not yet been handed to another app. */
+internal class PendingShareFileOwnership {
+    private val pending = LinkedHashSet<File>()
+
+    @Synchronized
+    fun track(file: File) {
+        pending.add(file)
+    }
+
+    /** Transfer ownership on successful startActivity; later lock cleanup must not delete it. */
+    @Synchronized
+    fun markLaunched(file: File) {
+        pending.remove(file)
+    }
+
+    /** Remove one unlaunched file for explicit discard. False means it is not ours to delete. */
+    @Synchronized
+    fun takeForDiscard(file: File): Boolean = pending.remove(file)
+
+    /** Atomically take all unlaunched files for cancellation/lock cleanup. */
+    @Synchronized
+    fun drainForDiscard(): List<File> =
+        pending.toList().also { pending.clear() }
+}
 
 /** Test seam for the final share handoff; UI state remains owned by ShareFlow. */
 internal object ClipShareDelivery {
