@@ -64,7 +64,7 @@ class ClipOperationRouterTest {
     private class FakeGate : ClipVaultGate {
         data class Snapshot(val session: VaultSession?, val revision: Long)
 
-        private val lock = Any()
+        val sessionLock = Any()
         private var currentSession: VaultSession? = null
         private var revision = 0L
 
@@ -74,17 +74,15 @@ class ClipOperationRouterTest {
         var started = false
 
         var current: VaultSession?
-            get() = synchronized(lock) { currentSession }
-            set(value) {
-                val nextRevision = synchronized(lock) {
-                    currentSession = value
-                    revision = Math.addExact(revision, 1L)
-                    revision
-                }
-                onSessionChanged?.invoke(value, nextRevision)
+            get() = synchronized(sessionLock) { currentSession }
+            set(value) = synchronized(sessionLock) {
+                currentSession = value
+                revision = Math.addExact(revision, 1L)
+                // Keep the guard update under the same monitor as the session replacement.
+                onSessionChanged?.invoke(value, revision)
             }
 
-        fun snapshot(): Snapshot = synchronized(lock) {
+        fun snapshot(): Snapshot = synchronized(sessionLock) {
             Snapshot(currentSession?.takeIf { it.isOpen }, revision)
         }
 
@@ -98,7 +96,7 @@ class ClipOperationRouterTest {
      * capture and effect execution both compare the token against the same current gate snapshot.
      */
     private class FakeVaultGuard(private val gate: FakeGate) : ClipVaultAccessGuard {
-        private val lock = Any()
+        private val lock = gate.sessionLock
         private var epoch = 0L
         private var currentSession: VaultSession? = null
         private var observedGateRevision = -1L
