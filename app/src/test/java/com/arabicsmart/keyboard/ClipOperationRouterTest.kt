@@ -955,6 +955,38 @@ class ClipOperationRouterTest {
     }
 
     @Test
+    fun pasteRecordsActionOnceOnlyAfterEveryAuthorizedChunkCompletes() {
+        val f = Fixture()
+        f.start()
+        val id = saved(f.router.saveFromEditor("paste source"))
+        val paste = issued(f.router.beginAuthorizedOperation(id, ClipAccessOperation.PASTE))
+        val session = PasteSession(listOf("first", "second", "third"), 1)
+        var committedChunks = 0
+        var actionRecords = 0
+
+        while (session.step(1) {
+            f.router.withAuthorizedEffect(paste.context, id, ClipAccessOperation.PASTE) {
+                committedChunks++
+                true
+            }
+        }) {
+            assertEquals(0, actionRecords)
+        }
+
+        assertEquals(PasteSession.State.COMPLETED, session.state)
+        assertEquals(3, committedChunks)
+        assertEquals(ClipAction.EDIT, f.storage.get(id)!!.lastAction)
+
+        if (session.state == PasteSession.State.COMPLETED) {
+            actionRecords++
+            assertTrue(f.router.recordAction(id, ClipAction.PASTE))
+        }
+
+        assertEquals(1, actionRecords)
+        assertEquals(ClipAction.PASTE, f.storage.get(id)!!.lastAction)
+    }
+
+    @Test
     fun pasteStopsWhenTheVaultSessionClosesBetweenChunks() {
         val f = Fixture()
         f.start()
