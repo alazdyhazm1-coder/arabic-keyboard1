@@ -11,6 +11,7 @@ import com.arabicsmart.keyboard.clip.ClipLimits
 import com.arabicsmart.keyboard.clip.ClipOperationRouter
 import com.arabicsmart.keyboard.clip.ClipRepository
 import com.arabicsmart.keyboard.clip.ClipVaultGate
+import com.arabicsmart.keyboard.clip.ClipVaultAccessGuard
 import com.arabicsmart.keyboard.clip.EncryptedBodyFiles
 import com.arabicsmart.keyboard.clip.NewRow
 import com.arabicsmart.keyboard.clip.SaveResult
@@ -23,6 +24,7 @@ import com.arabicsmart.keyboard.vault.PinAttemptGuard
 import com.arabicsmart.keyboard.vault.VaultCore
 import com.arabicsmart.keyboard.vault.VaultError
 import com.arabicsmart.keyboard.vault.VaultSession
+import com.arabicsmart.keyboard.vault.VaultSessionAccessToken
 import java.io.File
 import java.io.IOException
 import java.security.SecureRandom
@@ -60,12 +62,99 @@ class ClipOperationRouterTest {
     private val session: VaultSession by lazy { newSession() }
 
     private class FakeGate : ClipVaultGate {
+        data class Snapshot(val session: VaultSession?, val revision: Long)
+
+        private val lock = Any()
+        private var currentSession: VaultSession? = null
+        private var revision = 0L
+
+        @Volatile
+        var onSessionChanged: ((VaultSession?, Long) -> Unit)? = null
+
         var started = false
-        var current: VaultSession? = null
+
+        var current: VaultSession?
+            get() = synchronized(lock) { currentSession }
+            set(value) {
+                val nextRevision = synchronized(lock) {
+                    currentSession = value
+                    revision = Math.addExact(revision, 1L)
+                    revision
+                }
+                onSessionChanged?.invoke(value, nextRevision)
+            }
+
+        fun snapshot(): Snapshot = synchronized(lock) {
+            Snapshot(currentSession?.takeIf { it.isOpen }, revision)
+        }
 
         override fun encryptionStarted(): Boolean = started
 
-        override fun session(): VaultSession? = current?.takeIf { it.isOpen }
+        override fun session(): VaultSession? = snapshot().session
+    }
+
+    /**
+     * Session-aware guard for this fixture. Every gate replacement advances the guard epoch;
+     * capture and effect execution both compare the token against the same current gate snapshot.
+     */
+    private class FakeVaultGuard(private val gate: FakeGate) : ClipVaultAccessGuard {
+        private val lock = Any()
+        private var epoch = 0L
+        private var currentSession: VaultSession? = null
+        private var observedGateRevision = -1L
+
+        init {
+            gate.onSessionChanged = { session, revision ->
+                synchronized(lock) {
+                    currentSession = session
+                    observedGateRevision = revision
+                    epoch = Math.addExact(epoch, 1L)
+                }
+            }
+        }
+
+        override fun capture(session: VaultSession?): VaultSessionAccessToken = synchronized(lock) {
+            val snapshot = gate.snapshot()
+            val active = snapshot.session
+            if (snapshot.revision != observedGateRevision ||
+                active == null ||
+                !active.isOpen ||
+                currentSession !== active ||
+                session == null ||
+                session !== active
+            ) {
+                throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NO_SESSION)
+            }
+            VaultSessionAccessToken(epoch, active.accessIdentity)
+        }
+
+        private fun isCurrentLocked(token: VaultSessionAccessToken): Boolean {
+            val snapshot = gate.snapshot()
+            val active = snapshot.session
+            return snapshot.revision == observedGateRevision &&
+                active != null &&
+                active.isOpen &&
+                currentSession === active &&
+                epoch == token.epoch &&
+                active.accessIdentity === token.sessionIdentity
+        }
+
+        override fun matches(token: VaultSessionAccessToken): Boolean? = synchronized(lock) {
+            isCurrentLocked(token)
+        }
+
+        override fun <T> withCurrent(
+            token: VaultSessionAccessToken,
+            requireOpenSession: Boolean,
+            block: () -> T
+        ): T = synchronized(lock) {
+            if (!isCurrentLocked(token)) {
+                throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NO_SESSION)
+            }
+            val active = currentSession
+                ?: throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NO_SESSION)
+            if (requireOpenSession) active.withOpen(block) else block()
+        }
     }
 
     private inner class Fixture(hook: StepHook = StepHook.NONE) {
@@ -74,15 +163,17 @@ class ClipOperationRouterTest {
         val storage = MemorySecureStorage()
         val bodies = ClipBodyFiles(root)
         val enc = EncryptedBodyFiles(root)
-        val authority = ClipAccessAuthority({ now }, null, storage)
+        val gate = FakeGate()
+        val vaultGuard = FakeVaultGuard(gate)
+        val authority = ClipAccessAuthority({ now }, vaultGuard, storage)
         val hasher = ClipHasher(ByteArray(32) { 3 })
         val legacy = ClipRepository(storage, bodies, { hasher.hash(it) }, { now }, authority, enc)
         val secure = SecureClipRepository(storage, storage, bodies, enc, authority, { hasher.hash(it) }, { now }, random, hook)
-        val gate = FakeGate()
         val router = ClipOperationRouter(storage, legacy, secure, bodies, gate)
 
         fun start(withSession: Boolean = true) {
             gate.started = true
+            // Setting current notifies FakeVaultGuard and advances its session epoch.
             gate.current = if (withSession) session else null
         }
 
@@ -110,6 +201,11 @@ class ClipOperationRouterTest {
 
         fail("expected ClipAccessDeniedException")
         throw IllegalStateException()
+    }
+
+    private fun issued(result: ClipOperationStart): ClipOperationStart.Issued {
+        assertTrue("expected ClipOperationStart.Issued but was $result", result is ClipOperationStart.Issued)
+        return result as ClipOperationStart.Issued
     }
 
     private fun ioHook(point: String) = StepHook { p ->
@@ -782,8 +878,7 @@ class ClipOperationRouterTest {
         f.start()
         val id = saved(f.router.saveFromEditor("before"))
 
-        val publication = f.router.beginAuthorizedOperation(id, ClipAccessOperation.PUBLISH_TEXT)
-            as ClipOperationStart.Issued
+        val publication = issued(f.router.beginAuthorizedOperation(id, ClipAccessOperation.PUBLISH_TEXT))
         assertEquals(UpdateResult.Updated(id), f.router.updateText(id, "after"))
 
         var published = 0
@@ -797,8 +892,7 @@ class ClipOperationRouterTest {
         }
         assertEquals(0, published)
 
-        val copy = f.router.beginAuthorizedOperation(id, ClipAccessOperation.COPY)
-            as ClipOperationStart.Issued
+        val copy = issued(f.router.beginAuthorizedOperation(id, ClipAccessOperation.COPY))
         f.router.delete(id)
 
         var clipboardWrites = 0
@@ -819,8 +913,7 @@ class ClipOperationRouterTest {
         val f = Fixture()
         f.start()
         val id = saved(f.router.saveFromEditor("copy me"))
-        val copy = f.router.beginAuthorizedOperation(id, ClipAccessOperation.COPY)
-            as ClipOperationStart.Issued
+        val copy = issued(f.router.beginAuthorizedOperation(id, ClipAccessOperation.COPY))
 
         var clipboardWrites = 0
         val copied = f.router.withAuthorizedEffect(copy.context, id, ClipAccessOperation.COPY) {
