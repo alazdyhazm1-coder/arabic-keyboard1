@@ -2,6 +2,7 @@ package com.arabicsmart.keyboard
 
 import android.view.inputmethod.InputConnection
 import com.arabicsmart.keyboard.clip.ChunkCommitter
+import com.arabicsmart.keyboard.clip.ClipAccessDeniedException
 import com.arabicsmart.keyboard.clip.ChunkNotSentException
 import com.arabicsmart.keyboard.clip.ChunkUncertainException
 import com.arabicsmart.keyboard.clip.PasteSession
@@ -262,6 +263,46 @@ class ChunkCommitterTest {
             ChunkCommitter.commit(ic.connection, "x")
         }
 
+        assertEquals(1, ic.count("beginBatchEdit"))
+        assertEquals(1, ic.count("endBatchEdit"))
+    }
+
+
+    @Test
+    fun authorizationIsCheckedImmediatelyBeforeEveryChunkCommit() {
+        val ic = FakeIc()
+        val session = PasteSession(listOf("a", "b", "c"), 1)
+        var authorizationChecks = 0
+
+        while (session.step(1) { chunk ->
+            ChunkCommitter.commit(ic.connection, chunk) { effect ->
+                authorizationChecks++
+                assertEquals(authorizationChecks - 1, ic.count("commitText"))
+                effect()
+            }
+        }) {
+        }
+
+        assertEquals(PasteSession.State.COMPLETED, session.state)
+        assertEquals(3, authorizationChecks)
+        assertEquals(3, ic.count("commitText"))
+    }
+
+    @Test
+    fun authorizationDenialDoesNotCallCommitTextOrRetryTheChunk() {
+        val ic = FakeIc()
+        val session = PasteSession(listOf("a", "b", "c"), 1)
+
+        assertFalse(session.step(1) { chunk ->
+            ChunkCommitter.commit(ic.connection, chunk) {
+                throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NO_SESSION)
+            }
+        })
+        assertFalse(session.step(1) { true })
+
+        assertEquals(PasteSession.State.STOPPED_ERROR, session.state)
+        assertFalse(session.uncertainChunk)
+        assertEquals(0, ic.count("commitText"))
         assertEquals(1, ic.count("beginBatchEdit"))
         assertEquals(1, ic.count("endBatchEdit"))
     }

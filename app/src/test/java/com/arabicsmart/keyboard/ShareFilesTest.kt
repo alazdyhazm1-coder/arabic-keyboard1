@@ -1,6 +1,7 @@
 package com.arabicsmart.keyboard
 
 import com.arabicsmart.keyboard.clip.ClipPaths
+import com.arabicsmart.keyboard.clip.OperationGate
 import com.arabicsmart.keyboard.clip.ShareFiles
 import java.io.File
 import java.io.IOException
@@ -70,6 +71,27 @@ class ShareFilesTest {
         val result = files().createFrom(BytesSource("abc".toByteArray())) { true }
 
         assertNull(result)
+        assertEquals(0, shareDir().listFiles()!!.size)
+    }
+
+
+    @Test
+    fun operationGateCancellationDuringLongCopyDeletesThePartialShareFile() {
+        val share = files()
+        val gate = OperationGate()
+        val ticket = gate.begin()
+        var cancellationChecks = 0
+        val source = BytesSource(ByteArray(128 * 1024) { 7 }, maxChunk = 1024)
+
+        val result = share.createFrom(source) {
+            cancellationChecks++
+            if (cancellationChecks == 2) gate.cancelAll()
+            ticket.token.isCancelled
+        }
+
+        assertNull(result)
+        assertTrue(source.reads > 0)
+        assertTrue(ticket.token.isCancelled)
         assertEquals(0, shareDir().listFiles()!!.size)
     }
 

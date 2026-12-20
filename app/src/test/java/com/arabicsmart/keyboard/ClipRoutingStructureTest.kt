@@ -247,4 +247,43 @@ class ClipRoutingStructureTest {
         assertFalse(reconcile.contains("storage.inTransaction"))
     }
 
+
+    @Test
+    fun pasteRevalidatesTheOriginalTicketAtEachCommitTextBoundary() {
+        val service = code("ime/ArabicImeService.kt")
+        val paster = code("clip/ClipPaster.kt")
+        val committer = code("clip/ChunkCommitter.kt")
+        val paste = service.substring(
+            service.indexOf("private fun pasteClip"),
+            service.indexOf("override fun onStopPasteClick")
+        )
+        assertTrue(paste.contains("issueClipOperation(id, ClipAccessOperation.PASTE)"))
+        assertTrue(paste.indexOf("issueClipOperation") < paste.indexOf("work = { it.readText(id) }"))
+        assertTrue(paste.contains("authorization.context"))
+        assertTrue(paster.contains("ChunkCommitter.commit(ic, chunk) { commit ->"))
+        assertTrue(paster.contains("ClipAccessOperation.PASTE"))
+        assertTrue(committer.contains("accepted = authorizeCommit {"))
+        assertTrue(committer.contains("commitAttempted = true"))
+    }
+
+    @Test
+    fun shareRevalidatesTheOriginalTicketAtTheFinalStartActivityBoundary() {
+        val service = code("ime/ArabicImeService.kt")
+        val engine = code("clip/ClipShareEngine.kt")
+        val share = service.substring(
+            service.indexOf("private fun startShare"),
+            service.indexOf("private fun abortShare")
+        )
+        assertTrue(engine.contains("manager.issueClipOperation(clipId, ClipAccessOperation.SHARE)"))
+        assertTrue(engine.contains("Result.Ready(intent, context, file)"))
+        assertTrue(engine.contains("pendingFiles"))
+        assertTrue(engine.contains("fun discard(result: Result.Ready)"))
+        assertTrue(engine.contains("fun onVaultLocked()"))
+        assertTrue(share.contains("ClipShareDelivery.deliver("))
+        assertTrue(share.contains("clipManager.withAuthorizedEffect(context, clipId, operation, effect)"))
+        assertTrue(share.contains("startActivity(prepared.intent)"))
+        assertTrue(share.contains("shareEngine.discard(prepared)"))
+        assertTrue(share.contains("shareEngine.markLaunched(prepared)"))
+    }
+
 }

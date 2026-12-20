@@ -9,6 +9,7 @@ import com.arabicsmart.keyboard.clip.ClipBodyFiles
 import com.arabicsmart.keyboard.clip.ClipHasher
 import com.arabicsmart.keyboard.clip.ClipLimits
 import com.arabicsmart.keyboard.clip.ClipOperationRouter
+import com.arabicsmart.keyboard.clip.ClipShareDelivery
 import com.arabicsmart.keyboard.clip.ClipRepository
 import com.arabicsmart.keyboard.clip.ClipVaultGate
 import com.arabicsmart.keyboard.clip.ClipVaultAccessGuard
@@ -923,6 +924,142 @@ class ClipOperationRouterTest {
         assertEquals(1, clipboardWrites)
         assertTrue(f.router.recordAction(id, ClipAction.COPY))
         assertEquals(ClipAction.COPY, f.storage.get(id)!!.lastAction)
+    }
+
+
+    @Test
+    fun pasteContextIsRevalidatedBetweenChunksAndFailedPasteIsNotRecorded() {
+        val f = Fixture()
+        f.start()
+        val id = saved(f.router.saveFromEditor("paste source"))
+        val paste = issued(f.router.beginAuthorizedOperation(id, ClipAccessOperation.PASTE))
+
+        var committedChunks = 0
+        f.router.withAuthorizedEffect(paste.context, id, ClipAccessOperation.PASTE) {
+            committedChunks++
+        }
+        assertEquals(1, committedChunks)
+
+        assertEquals(UpdateResult.Updated(id), f.router.updateText(id, "replacement invalidates paste"))
+        try {
+            f.router.withAuthorizedEffect(paste.context, id, ClipAccessOperation.PASTE) {
+                committedChunks++
+            }
+            fail("the original PASTE context must be revalidated before the next chunk")
+        } catch (error: ClipAccessDeniedException) {
+            assertEquals(ClipAccessDeniedException.Reason.NOT_READY, error.reason)
+        }
+
+        assertEquals(1, committedChunks)
+        assertEquals(ClipAction.EDIT, f.storage.get(id)!!.lastAction)
+    }
+
+    @Test
+    fun pasteStopsWhenTheVaultSessionClosesBetweenChunks() {
+        val f = Fixture()
+        f.start()
+        val id = saved(f.router.saveFromEditor("paste source"))
+        val paste = issued(f.router.beginAuthorizedOperation(id, ClipAccessOperation.PASTE))
+
+        var committedChunks = 0
+        f.router.withAuthorizedEffect(paste.context, id, ClipAccessOperation.PASTE) {
+            committedChunks++
+        }
+        f.gate.current!!.close()
+
+        try {
+            f.router.withAuthorizedEffect(paste.context, id, ClipAccessOperation.PASTE) {
+                committedChunks++
+            }
+            fail("a closed vault session must reject the next chunk")
+        } catch (error: ClipAccessDeniedException) {
+            assertEquals(ClipAccessDeniedException.Reason.NO_SESSION, error.reason)
+        }
+
+        assertEquals(1, committedChunks)
+        assertEquals(ClipAction.EDIT, f.storage.get(id)!!.lastAction)
+    }
+
+    @Test
+    fun shareDeliveryLaunchesInsideTheOriginalTicketAndRecordsOnlyAfterLaunch() {
+        val f = Fixture()
+        f.start()
+        val id = saved(f.router.saveFromEditor("share source"))
+        val share = issued(f.router.beginAuthorizedOperation(id, ClipAccessOperation.SHARE))
+        val events = ArrayList<String>()
+
+        val delivered = ClipShareDelivery.deliver(
+            share.context,
+            id,
+            { context, clipId, operation, effect ->
+                f.router.withAuthorizedEffect(context, clipId, operation, effect)
+            },
+            { events.add("startActivity") },
+            {
+                events.add("record")
+                assertTrue(f.router.recordAction(id, ClipAction.SHARE))
+            }
+        )
+
+        assertTrue(delivered)
+        assertEquals(listOf("startActivity", "record"), events)
+        assertEquals(ClipAction.SHARE, f.storage.get(id)!!.lastAction)
+    }
+
+    @Test
+    fun shareDeliveryRejectsARevokedTicketBeforeStartingOrRecording() {
+        val f = Fixture()
+        f.start()
+        val id = saved(f.router.saveFromEditor("share before revoke"))
+        val share = issued(f.router.beginAuthorizedOperation(id, ClipAccessOperation.SHARE))
+        assertEquals(UpdateResult.Updated(id), f.router.updateText(id, "share after revoke"))
+        val events = ArrayList<String>()
+
+        val delivered = ClipShareDelivery.deliver(
+            share.context,
+            id,
+            { context, clipId, operation, effect ->
+                f.router.withAuthorizedEffect(context, clipId, operation, effect)
+            },
+            { events.add("startActivity") },
+            {
+                events.add("record")
+                f.router.recordAction(id, ClipAction.SHARE)
+            }
+        )
+
+        assertFalse(delivered)
+        assertTrue(events.isEmpty())
+        assertEquals(ClipAction.EDIT, f.storage.get(id)!!.lastAction)
+    }
+
+    @Test
+    fun shareDeliveryDoesNotRecordWhenStartActivityThrows() {
+        val f = Fixture()
+        f.start()
+        val id = saved(f.router.saveFromEditor("share launch failure"))
+        val share = issued(f.router.beginAuthorizedOperation(id, ClipAccessOperation.SHARE))
+        val events = ArrayList<String>()
+
+        val delivered = ClipShareDelivery.deliver(
+            share.context,
+            id,
+            { context, clipId, operation, effect ->
+                f.router.withAuthorizedEffect(context, clipId, operation, effect)
+            },
+            {
+                events.add("startActivity")
+                throw IllegalStateException("launch failed")
+            },
+            {
+                events.add("record")
+                f.router.recordAction(id, ClipAction.SHARE)
+            }
+        )
+
+        assertFalse(delivered)
+        assertEquals(listOf("startActivity"), events)
+        assertEquals(ClipAction.EDIT, f.storage.get(id)!!.lastAction)
     }
 
     @Test
