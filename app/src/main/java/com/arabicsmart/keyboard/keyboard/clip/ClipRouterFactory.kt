@@ -50,8 +50,7 @@ internal object ClipRouterFactory {
             registerState = vault::addStateListener,
             authority = authority,
             onVaultLocked = {
-                // تُسحب ملفات المشاركة المؤقتة حتى لو كانت شاشة المشاركة/خدمة IME قد أُغلقت.
-                shareFiles.deleteAll()
+                // الإبلاغ عن القفل لإلغاء التجهيزات النشطة؛ لا نحذف الملفات التي سُلّمت إلى مستقبِل.
                 onVaultLocked()
             },
             onStateChanged = onVaultStateChanged

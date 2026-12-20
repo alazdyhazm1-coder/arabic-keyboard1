@@ -260,10 +260,17 @@ class ClipLiveRefreshTest {
     fun sourceBothShareEntryPointsUseTheSameStandaloneConfirmation() {
         val service = read("ime/ArabicImeService.kt")
         val engine = read("clip/ClipShareEngine.kt")
+        val factory = read("clip/ClipRouterFactory.kt")
         val show = section(service, "private fun requestShare", "private fun startShare")
         val launch = section(service, "private fun launchShare", "private fun abortShare")
         val delivery = section(engine, "internal object ClipShareDelivery", "}")
         val lock = section(engine, "fun onVaultLocked()", "fun dispose()")
+        val factoryLock = section(factory, "onVaultLocked = {", "onStateChanged =")
+        val coldStartCleanup = section(
+            factory,
+            "if (vault.exists() && vault.currentSession() == null) {",
+            "ClipVaultLifecycleBinding("
+        )
 
         assertTrue(service.contains("requestShare(id, ViewerState.fromList(id))"))
         assertTrue(service.contains("requestShare(state.clipId, state)"))
@@ -283,7 +290,10 @@ class ClipLiveRefreshTest {
         assertTrue(delivery.contains("startActivity()"))
         assertTrue(launch.contains("shareEngine.markLaunched(prepared)"))
         assertTrue(lock.contains("cancel()"))
-        assertFalse("vault lock must not wipe files outside pending ownership", lock.contains("deleteAll()"))
+        assertFalse("engine lock must not wipe handed-off files", lock.contains("deleteAll()"))
+        assertFalse("factory live-lock callback must not wipe handed-off files", factoryLock.contains("deleteAll()"))
+        assertTrue(factoryLock.contains("onVaultLocked()"))
+        assertTrue("cold-start cleanup is intentionally retained", coldStartCleanup.contains("shareFiles.deleteAll()"))
         assertTrue(engine.contains("pendingFiles.drainForDiscard()"))
     }
 
