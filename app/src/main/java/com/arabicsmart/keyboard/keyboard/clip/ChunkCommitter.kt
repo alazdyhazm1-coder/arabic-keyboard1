@@ -14,7 +14,11 @@ class ChunkUncertainException(cause: Throwable?) : RuntimeException(cause)
  */
 object ChunkCommitter {
 
-    fun commit(ic: InputConnection, chunk: String): Boolean {
+    fun commit(
+        ic: InputConnection,
+        chunk: String,
+        authorizeCommit: ((() -> Boolean) -> Boolean) = { effect -> effect() }
+    ): Boolean {
         // beginBatchEdit: عند IME ترجع true دائمًا ما دام الطلب أُرسل، وfalse فقط إن لم يعد الاتصال صالحًا.
         // false تعني أن الدفعة لم تبدأ: لا commitText ولا endBatchEdit (لا دفعة لإنهائها).
         val began = try {
@@ -28,10 +32,14 @@ object ChunkCommitter {
         }
 
         var accepted = false
+        var commitAttempted = false
         var commitError: Exception? = null
 
         try {
-            accepted = ic.commitText(chunk, 1)
+            accepted = authorizeCommit {
+                commitAttempted = true
+                ic.commitText(chunk, 1)
+            }
         } catch (e: Exception) {
             commitError = e
         }
@@ -50,16 +58,18 @@ object ChunkCommitter {
 
         if (endError != null || !ended) {
             val end = endError ?: IllegalStateException("endBatchEdit returned false")
-            val failure = ChunkUncertainException(commitError ?: end)
-
-            if (commitError != null) {
-                failure.addSuppressed(end)
+            if (!commitAttempted) {
+                val failure = ChunkNotSentException(commitError ?: end)
+                if (commitError != null) failure.addSuppressed(end)
+                throw failure
             }
-
+            val failure = ChunkUncertainException(commitError ?: end)
+            if (commitError != null) failure.addSuppressed(end)
             throw failure
         }
 
         if (commitError != null) {
+            if (!commitAttempted) throw ChunkNotSentException(commitError)
             throw ChunkUncertainException(commitError)
         }
 

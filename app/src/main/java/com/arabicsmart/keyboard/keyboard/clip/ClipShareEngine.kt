@@ -15,7 +15,11 @@ class ClipShareEngine(
 ) {
 
     sealed class Result {
-        class Ready(val intent: Intent) : Result()
+        class Ready internal constructor(
+            val intent: Intent,
+            internal val context: ClipOperationContext,
+            internal val temporaryFile: File?
+        ) : Result()
         object Missing : Result()
         object Failed : Result()
     }
@@ -28,38 +32,67 @@ class ClipShareEngine(
     }
 
     private val gate = OperationGate()
-    private val shareFiles = ShareFiles(File(context.cacheDir, ShareFiles.DIR_NAME)) {
-        System.currentTimeMillis()
-    }
+    private val shareDirectory = File(context.cacheDir, ShareFiles.DIR_NAME)
+    private val shareFiles = ShareFiles(shareDirectory) { System.currentTimeMillis() }
+    private val pendingFiles = LinkedHashSet<File>()
     private val vaultLockListener: () -> Unit = { onVaultLocked() }
 
     init {
         manager.addVaultLockListener(vaultLockListener)
     }
 
-    /** يجهّز مشاركة المقطع [clipId]؛ تجهيز جديد يُبطل السابق، و[cancel] يُبطل النتيجة القادمة. */
+    /** Issue SHARE before opening/reading the body; retain the original context through delivery. */
     fun prepare(clipId: Long, onResult: (Result) -> Unit) {
+        discardPendingFiles()
         val ticket = gate.begin()
 
-        manager.run<Prep>({ repo -> prepareJob(repo, clipId, ticket.token) }) { prep ->
-            if (gate.isCurrent(ticket)) {
-                onResult(toResult(prep))
+        manager.issueClipOperation(clipId, ClipAccessOperation.SHARE) { authorization ->
+            if (!gate.isCurrent(ticket)) return@issueClipOperation
+
+            when (authorization) {
+                is ClipOperationStart.Issued -> {
+                    manager.run<Prep>({ repo -> prepareJob(repo, clipId, ticket.token) }) { prep ->
+                        if (!gate.isCurrent(ticket)) {
+                            discardPreparedFile(prep)
+                            return@run
+                        }
+                        onResult(toResult(prep, authorization.context))
+                    }
+                }
+                is ClipOperationStart.Denied -> onResult(Result.Failed)
+                ClipOperationStart.NotFound -> onResult(Result.Missing)
             }
+        }
+    }
+
+    /** Remove an unlaunched file when its result becomes stale or final authorization fails. */
+    fun discard(result: Result.Ready) {
+        val file = result.temporaryFile ?: return
+        synchronized(pendingFiles) { pendingFiles.remove(file) }
+        enqueueFileDeletion(listOf(file))
+    }
+
+    /** Successful launch transfers file ownership to the recipient/provider. */
+    fun markLaunched(result: Result.Ready) {
+        result.temporaryFile?.let { file ->
+            synchronized(pendingFiles) { pendingFiles.remove(file) }
         }
     }
 
     fun cancel() {
         gate.cancelAll()
+        discardPendingFiles()
     }
 
-    /** يبطل أي تجهيز جارٍ ويحذف ملفات المشاركة المؤقتة عند قفل الخزنة. */
+    /** Lock cancels active preparation and deletes share cache files on the existing clip-io executor. */
     fun onVaultLocked() {
-        gate.cancelAll()
+        cancel()
+        manager.run({ shareFiles.deleteAll() }, {})
     }
 
     fun dispose() {
         manager.removeVaultLockListener(vaultLockListener)
-        gate.cancelAll()
+        cancel()
     }
 
     private fun prepareJob(repo: ClipOperations, clipId: Long, token: CancelToken): Prep {
@@ -89,21 +122,74 @@ class ClipShareEngine(
         }
     }
 
-    private fun toResult(prep: Prep?): Result {
+    private fun toResult(prep: Prep?, context: ClipOperationContext): Result {
         val intent: Intent? = try {
             when (prep) {
                 is Prep.Text -> ShareIntents.textShare(ViewerMessages.CHOOSER_TITLE, prep.text)
-                is Prep.SharedFile -> ShareIntents.fileShare(context, ViewerMessages.CHOOSER_TITLE, prep.file)
+                is Prep.SharedFile -> ShareIntents.fileShare(this.context, ViewerMessages.CHOOSER_TITLE, prep.file)
                 else -> null
             }
         } catch (e: Exception) {
             null
         }
 
-        return when {
-            intent != null -> Result.Ready(intent)
-            prep is Prep.Missing -> Result.Missing
-            else -> Result.Failed
+        if (intent != null) {
+            val file = (prep as? Prep.SharedFile)?.file
+            if (file != null) synchronized(pendingFiles) { pendingFiles.add(file) }
+            return Result.Ready(intent, context, file)
         }
+
+        discardPreparedFile(prep)
+        return if (prep is Prep.Missing) Result.Missing else Result.Failed
+    }
+
+    private fun discardPreparedFile(prep: Prep?) {
+        val file = (prep as? Prep.SharedFile)?.file ?: return
+        enqueueFileDeletion(listOf(file))
+    }
+
+    private fun discardPendingFiles() {
+        val files = synchronized(pendingFiles) {
+            pendingFiles.toList().also { pendingFiles.clear() }
+        }
+        enqueueFileDeletion(files)
+    }
+
+    private fun enqueueFileDeletion(files: List<File>) {
+        if (files.isEmpty()) return
+        manager.run({ files.forEach(::deletePreparedFile) }, {})
+    }
+
+    private fun deletePreparedFile(file: File) {
+        try {
+            if (ClipPaths.isInside(shareDirectory, file) && file.isFile) file.delete()
+        } catch (e: Exception) {
+            // A later cache cleanup may retry.
+        }
+    }
+}
+
+
+/** Test seam for the final share handoff; UI state remains owned by ShareFlow. */
+internal object ClipShareDelivery {
+    fun deliver(
+        context: ClipOperationContext,
+        clipId: Long,
+        withAuthorizedEffect: (
+            ClipOperationContext,
+            Long,
+            ClipAccessOperation,
+            () -> Unit
+        ) -> Unit,
+        startActivity: () -> Unit,
+        recordShare: () -> Unit
+    ): Boolean = try {
+        withAuthorizedEffect(context, clipId, ClipAccessOperation.SHARE) {
+            startActivity()
+        }
+        recordShare()
+        true
+    } catch (error: Exception) {
+        false
     }
 }

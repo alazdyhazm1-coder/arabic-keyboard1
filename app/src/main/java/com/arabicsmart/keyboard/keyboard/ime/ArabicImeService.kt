@@ -29,6 +29,8 @@ import com.arabicsmart.keyboard.clip.ClipCapture
 import com.arabicsmart.keyboard.clip.ClipEditHost
 import com.arabicsmart.keyboard.clip.ClipEditLogic
 import com.arabicsmart.keyboard.clip.ClipAccessDeniedException
+import com.arabicsmart.keyboard.clip.ClipAccessOperation
+import com.arabicsmart.keyboard.clip.ClipOperationStart
 import com.arabicsmart.keyboard.clip.ClipManager
 import com.arabicsmart.keyboard.clip.ClipMessages
 import com.arabicsmart.keyboard.clip.ClipAction
@@ -46,6 +48,7 @@ import com.arabicsmart.keyboard.clip.ClipViewerPanel
 import com.arabicsmart.keyboard.clip.ViewerOverlay
 import com.arabicsmart.keyboard.clip.FieldKey
 import com.arabicsmart.keyboard.clip.ClipShareEngine
+import com.arabicsmart.keyboard.clip.ClipShareDelivery
 import com.arabicsmart.keyboard.clip.ShareConfirmPanel
 import com.arabicsmart.keyboard.clip.ShareFlow
 import com.arabicsmart.keyboard.clip.ShareSource
@@ -174,7 +177,10 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
             { inputToken },
             { pairing.invalidate() },
             { text, warning -> setStatus(text, warning) },
-            { active -> keyboardView?.setPasteActive(active) }
+            { active -> keyboardView?.setPasteActive(active) },
+            { context, clipId, operation, effect ->
+                clipManager.withAuthorizedEffect(context, clipId, operation, effect)
+            }
         )
     }
 
@@ -1065,33 +1071,48 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
         shareEngine.prepare(id) { result ->
             if (shareFlow.readyToLaunch(ticket)) {
                 when (result) {
-                    is ClipShareEngine.Result.Ready -> launchShare(ticket, result.intent, key, state)
+                    is ClipShareEngine.Result.Ready -> launchShare(ticket, result, key, state)
                     is ClipShareEngine.Result.Missing -> abortShare(ticket, ViewerMessages.CLIP_MISSING)
                     is ClipShareEngine.Result.Failed -> abortShare(ticket, ViewerMessages.SHARE_FAILED)
                 }
+            } else if (result is ClipShareEngine.Result.Ready) {
+                shareEngine.discard(result)
             }
         }
     }
 
-    private fun launchShare(ticket: Int, intent: Intent, key: String, state: ViewerState) {
-        // تُسجَّل الحالة قبل الإطلاق وتُلغى عند فشله؛ تبقى في الذاكرة فقط.
+    private fun launchShare(
+        ticket: Int,
+        prepared: ClipShareEngine.Result.Ready,
+        key: String,
+        state: ViewerState
+    ) {
         shareReturn.begin(key, state, SystemClock.elapsedRealtime())
 
         if (!shareFlow.launched(ticket)) {
             shareReturn.cancel()
+            shareEngine.discard(prepared)
             return
         }
 
-        try {
-            startActivity(intent)
-        } catch (e: Exception) {
+        val launched = ClipShareDelivery.deliver(
+            prepared.context,
+            state.clipId,
+            { context, clipId, operation, effect ->
+                clipManager.withAuthorizedEffect(context, clipId, operation, effect)
+            },
+            { startActivity(prepared.intent) },
+            { clipManager.recordAction(state.clipId, ClipAction.SHARE) }
+        )
+
+        if (!launched) {
             shareReturn.cancel()
+            shareEngine.discard(prepared)
             abortShare(ticket, ViewerMessages.SHARE_FAILED)
             return
         }
 
-        // نجاح الإطلاق فقط (لا نعرف إتمام المستلم). الفشل أعلاه لا يسجل شيئًا.
-        clipManager.recordAction(state.clipId, ClipAction.SHARE)
+        shareEngine.markLaunched(prepared)
     }
 
     /** فشل التجهيز أو الإطلاق: تُزال الشاشة الحاجبة فتعود الواجهة السابقة كما كانت مع رسالة الفشل. */
@@ -1140,17 +1161,34 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
     }
 
     private fun pasteClip(id: Long, tokenAtClick: Int) {
-        clipManager.run({ it.readText(id) }) { text ->
-            if (text == null) {
-                setStatus(ClipMessages.CLIP_MISSING, true)
-            } else if (currentInputConnection == null) {
-                // لا مسار بديل ولا افتراض نجاح: رسالة واضحة فقط.
-                setStatus(ClipMessages.NO_INPUT_CONNECTION, true)
-            } else {
-                // PASTE يُسجَّل عند اكتمال اللصق كاملًا فقط (لا عند التوقف أو تغيّر الحقل).
-                clipPaster.paste(text, tokenAtClick) {
-                    clipManager.recordAction(id, ClipAction.PASTE)
+        clipManager.issueClipOperation(id, ClipAccessOperation.PASTE) { authorization ->
+            when (authorization) {
+                is ClipOperationStart.Issued -> {
+                    var deniedDuringRead = false
+                    clipManager.runWithDenial(
+                        work = { it.readText(id) },
+                        onDenied = { reason ->
+                            deniedDuringRead = true
+                            setStatus(ClipMessages.accessDenied(reason), true)
+                        }
+                    ) { text ->
+                        if (!deniedDuringRead) {
+                            if (text == null) {
+                                setStatus(ClipMessages.CLIP_MISSING, true)
+                            } else if (currentInputConnection == null) {
+                                setStatus(ClipMessages.NO_INPUT_CONNECTION, true)
+                            } else {
+                                clipPaster.paste(text, tokenAtClick, id, authorization.context) {
+                                    clipManager.recordAction(id, ClipAction.PASTE)
+                                }
+                            }
+                        }
+                    }
                 }
+                is ClipOperationStart.Denied ->
+                    setStatus(ClipMessages.accessDenied(authorization.reason), true)
+                ClipOperationStart.NotFound ->
+                    setStatus(ClipMessages.CLIP_MISSING, true)
             }
         }
     }

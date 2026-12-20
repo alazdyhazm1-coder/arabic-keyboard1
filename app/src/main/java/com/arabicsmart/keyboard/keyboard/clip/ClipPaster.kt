@@ -9,17 +9,24 @@ import android.view.inputmethod.InputConnection
  * أو رفض كتلة أو استثناء أو طلب المستخدم، ولا يعيد المحاولة، ولا يدّعي الاكتمال
  * (انظر ClipMessages.pasteReport). لا تنتقل الاستثناءات إلى الخدمة.
  */
-class ClipPaster(
+internal class ClipPaster(
     private val handler: Handler,
     private val connection: () -> InputConnection?,
     private val token: () -> Int,
     private val onStart: () -> Unit,
     private val onReport: (String, Boolean) -> Unit,
-    private val onActive: (Boolean) -> Unit
+    private val onActive: (Boolean) -> Unit,
+    private val withAuthorizedEffect: (
+        ClipOperationContext,
+        Long,
+        ClipAccessOperation,
+        () -> Boolean
+    ) -> Boolean
 ) {
 
     private var session: PasteSession? = null
     private var onCompleted: (() -> Unit)? = null
+    private var authorization: Pair<Long, ClipOperationContext>? = null
 
     fun isPasting(): Boolean = session != null
 
@@ -28,7 +35,13 @@ class ClipPaster(
      * إن تغيّر الرمز أثناء القراءة لا يُرسل شيء. [onCompleted] تُستدعى مرة واحدة فقط عند اكتمال اللصق
      * كاملًا (حالة COMPLETED)؛ لا تُستدعى عند التوقف أو تغيّر الحقل أو الخطأ.
      */
-    fun paste(text: String, tokenAtClick: Int, onCompleted: (() -> Unit)? = null) {
+    fun paste(
+        text: String,
+        tokenAtClick: Int,
+        clipId: Long,
+        context: ClipOperationContext,
+        onCompleted: (() -> Unit)? = null
+    ) {
         if (session != null || text.isEmpty()) {
             return
         }
@@ -49,6 +62,7 @@ class ClipPaster(
         }
 
         session = created
+        authorization = clipId to context
         this.onCompleted = onCompleted
         onStart()
         onActive(true)
@@ -77,7 +91,18 @@ class ClipPaster(
                 return
             }
 
-            val more = current.step(token()) { chunk -> ChunkCommitter.commit(ic, chunk) }
+            val authorized = authorization
+                ?: throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NOT_READY)
+            val more = current.step(token()) { chunk ->
+                ChunkCommitter.commit(ic, chunk) { commit ->
+                    withAuthorizedEffect(
+                        authorized.second,
+                        authorized.first,
+                        ClipAccessOperation.PASTE,
+                        commit
+                    )
+                }
+            }
 
             if (more) {
                 handler.post { step() }
@@ -93,6 +118,7 @@ class ClipPaster(
 
     private fun finish(finished: PasteSession) {
         session = null
+        authorization = null
 
         val completion = onCompleted
         onCompleted = null
