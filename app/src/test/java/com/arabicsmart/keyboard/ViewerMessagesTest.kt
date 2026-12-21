@@ -13,7 +13,7 @@ class ViewerMessagesTest {
 
         assertTrue(w.contains("نسخة نصية قابلة للقراءة"))
         assertTrue(w.contains("التطبيق الذي تختاره"))
-        assertTrue(w.contains("يغادر المحتوى مساحة هذا التطبيق"))
+        assertTrue(w.contains("سيغادر المحتوى مساحة هذا التطبيق"))
         assertTrue(w.contains("لا تمتد حماية الخزنة إلى النسخة بعد تسليمها"))
         assertTrue(w.contains("قد يحتفظ التطبيق المستقبِل أو الجهة التي ترسل إليها"))
     }
