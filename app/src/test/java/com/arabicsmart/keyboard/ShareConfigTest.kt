@@ -36,9 +36,9 @@ class ShareConfigTest {
     fun providerIsNotExportedAndGrantsUriPermissions() {
         val block = providerBlock()
 
-        assertTrue(block.contains("android:exported=\\"false\\""))
-        assertTrue(block.contains("android:grantUriPermissions=\\"true\\""))
-        assertTrue(block.contains("\\${applicationId}.fileprovider"))
+        assertTrue(block.contains("android:exported=\"false\""))
+        assertTrue(block.contains("android:grantUriPermissions=\"true\""))
+        assertTrue(block.contains("\${applicationId}.fileprovider"))
         assertTrue(block.contains("android.support.FILE_PROVIDER_PATHS"))
         assertTrue(block.contains("@xml/share_paths"))
     }
@@ -51,15 +51,15 @@ class ShareConfigTest {
     @Test
     fun fileProviderExposesOnlyTheOutboundDirectory() {
         assertEquals(1, Regex("<cache-path").findAll(paths).count())
-        assertTrue(paths.contains("name=\\"share_outbound\\""))
-        assertTrue(paths.contains("path=\\"share/outbound/\\""))
+        assertTrue(paths.contains("name=\"share_outbound\""))
+        assertTrue(paths.contains("path=\"share/outbound/\""))
         assertFalse(paths.contains("share/staging/"))
-        assertFalse(paths.contains("path=\\"share/\\""))
+        assertFalse(paths.contains("path=\"share/\""))
         assertFalse(paths.contains("<root-path"))
         assertFalse(paths.contains("<external"))
         assertFalse(paths.contains("<files-path"))
-        assertFalse(paths.contains("name=\\"all\\""))
-        assertEquals(1, Regex("\\spath=\\"").findAll(paths).count())
+        assertFalse(paths.contains("name=\"all\""))
+        assertEquals(1, Regex("\\spath=\"").findAll(paths).count())
     }
 
     @Test
