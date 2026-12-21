@@ -188,6 +188,7 @@ class ShareFilesTest {
         val fresh = File(outboundDir(), "fresh.txt").also {
             outboundDir().mkdirs()
             it.writeText("keep")
+            it.setLastModified(now)
         }
 
         files().cleanup()
