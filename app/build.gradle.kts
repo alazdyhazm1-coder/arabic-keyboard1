@@ -81,4 +81,5 @@ dependencies {
     // اختبارات Android Keystore الفعلية (8.2-A2، قرار D5): الحد الأدنى فقط.
     androidTestImplementation("androidx.test:runner:1.7.0")
     androidTestImplementation("androidx.test.ext:junit:1.3.0")
+    androidTestImplementation("org.jetbrains.kotlin:kotlin-stdlib:2.5.0")
 }
