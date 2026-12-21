@@ -203,13 +203,25 @@ internal object ClipShareDelivery {
         ) -> Unit,
         startActivity: () -> Unit,
         recordShare: () -> Unit
-    ): Boolean = try {
-        withAuthorizedEffect(context, clipId, ClipAccessOperation.SHARE) {
-            startActivity()
+    ): Boolean {
+        var launched = false
+        try {
+            withAuthorizedEffect(context, clipId, ClipAccessOperation.SHARE) {
+                startActivity()
+                launched = true
+            }
+        } catch (error: Exception) {
+            return false
         }
-        recordShare()
-        true
-    } catch (error: Exception) {
-        false
+
+        if (!launched) return false
+
+        try {
+            recordShare()
+        } catch (_: Exception) {
+            // تم إطلاق تطبيق الاستقبال بالفعل؛ فشل التسجيل لا يلغي التسليم ولا يجيز حذف ملفه.
+        }
+
+        return true
     }
 }

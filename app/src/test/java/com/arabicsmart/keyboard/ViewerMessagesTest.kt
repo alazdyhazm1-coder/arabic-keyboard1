@@ -8,12 +8,14 @@ import org.junit.Test
 class ViewerMessagesTest {
 
     @Test
-    fun shareWarningStatesLeavingTheAppAndRetention() {
+    fun shareWarningExplainsReadableCopyLeavingVaultProtectionAndRetention() {
         val w = ViewerMessages.SHARE_WARNING
 
-        assertTrue(w.contains("تطبيق تختاره"))
-        assertTrue(w.contains("يغادر"))
-        assertTrue(w.contains("يحتفظ"))
+        assertTrue(w.contains("نسخة نصية قابلة للقراءة"))
+        assertTrue(w.contains("التطبيق الذي تختاره"))
+        assertTrue(w.contains("يغادر المحتوى مساحة هذا التطبيق"))
+        assertTrue(w.contains("لا تمتد حماية الخزنة إلى النسخة بعد تسليمها"))
+        assertTrue(w.contains("قد يحتفظ التطبيق المستقبِل أو الجهة التي ترسل إليها"))
     }
 
     @Test

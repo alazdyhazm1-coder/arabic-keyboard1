@@ -10,6 +10,7 @@ import com.arabicsmart.keyboard.clip.ClipHasher
 import com.arabicsmart.keyboard.clip.ClipLimits
 import com.arabicsmart.keyboard.clip.ClipOperationRouter
 import com.arabicsmart.keyboard.clip.ClipShareDelivery
+import com.arabicsmart.keyboard.clip.PendingShareFileOwnership
 import com.arabicsmart.keyboard.clip.PasteSession
 import com.arabicsmart.keyboard.clip.ClipRepository
 import com.arabicsmart.keyboard.clip.ClipVaultGate
@@ -1092,6 +1093,42 @@ class ClipOperationRouterTest {
 
         assertFalse(delivered)
         assertEquals(listOf("startActivity"), events)
+        assertEquals(ClipAction.EDIT, f.storage.get(id)!!.lastAction)
+    }
+
+    @Test
+    fun shareDeliveryStaysSuccessfulWhenRecordingThrowsAndKeepsTheHandedOffFile() {
+        val f = Fixture()
+        f.start()
+        val id = saved(f.router.saveFromEditor("share source"))
+        val share = issued(f.router.beginAuthorizedOperation(id, ClipAccessOperation.SHARE))
+        val events = ArrayList<String>()
+        val handedOffFile = File(f.root, "shared.txt").apply { writeText("shared text") }
+        val pendingFiles = PendingShareFileOwnership().also { it.track(handedOffFile) }
+
+        val delivered = ClipShareDelivery.deliver(
+            share.context,
+            id,
+            { context, clipId, operation, effect ->
+                f.router.withAuthorizedEffect(context, clipId, operation, effect)
+            },
+            { events.add("startActivity") },
+            {
+                events.add("record")
+                throw IllegalStateException("recording failed after launch")
+            }
+        )
+
+        if (delivered) {
+            pendingFiles.markLaunched(handedOffFile)
+        } else if (pendingFiles.takeForDiscard(handedOffFile)) {
+            handedOffFile.delete()
+        }
+
+        assertTrue(delivered)
+        assertEquals(listOf("startActivity", "record"), events)
+        assertFalse(pendingFiles.takeForDiscard(handedOffFile))
+        assertTrue(handedOffFile.isFile)
         assertEquals(ClipAction.EDIT, f.storage.get(id)!!.lastAction)
     }
 
