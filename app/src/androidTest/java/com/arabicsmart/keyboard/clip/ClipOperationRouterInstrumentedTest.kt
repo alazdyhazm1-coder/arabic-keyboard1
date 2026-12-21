@@ -1,6 +1,12 @@
 package com.arabicsmart.keyboard.clip
 
+import android.content.ComponentName
 import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.os.Handler
+import android.os.Looper
+import androidx.core.content.FileProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.arabicsmart.keyboard.vault.AesGcmEnvelopeCipher
@@ -12,13 +18,20 @@ import com.arabicsmart.keyboard.vault.PinAttemptGuard
 import com.arabicsmart.keyboard.vault.VaultCore
 import com.arabicsmart.keyboard.vault.VaultError
 import com.arabicsmart.keyboard.vault.VaultSession
+import com.arabicsmart.keyboard.vault.VaultSessionAccessToken
 import java.io.File
 import java.io.IOException
+import java.security.MessageDigest
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 import java.security.SecureRandom
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
@@ -37,6 +50,9 @@ class ClipOperationRouterInstrumentedTest {
     private val context: Context = InstrumentationRegistry.getInstrumentation().targetContext
     private val random = SecureRandom()
     private val created = ArrayList<File>()
+    private val shareManagers = ArrayList<RouterBackedShareManager>()
+    private val shareEngines = ArrayList<ClipShareEngine>()
+    private val shareFilesCreated = ArrayList<File>()
 
     private val pepperAlias = "askb_b22_pepper"
     private val attemptsAlias = "askb_b22_attempts"
@@ -49,6 +65,14 @@ class ClipOperationRouterInstrumentedTest {
 
     @After
     fun cleanUp() {
+        shareEngines.forEach {
+            try { it.dispose() } catch (_: Exception) { }
+        }
+        shareManagers.forEach {
+            try { it.awaitIdle() } catch (_: Exception) { }
+        }
+        shareFilesCreated.forEach { try { it.delete() } catch (_: Exception) { } }
+        shareManagers.forEach { try { it.close() } catch (_: Exception) { } }
         created.forEach { it.deleteRecursively() }
         KeystoreHmacKey(pepperAlias, VaultError.PEPPER_MISSING).delete()
         KeystoreHmacKey(attemptsAlias, VaultError.KEY_MISSING).delete()
@@ -82,9 +106,46 @@ class ClipOperationRouterInstrumentedTest {
     private fun reopenSession(root: File): VaultSession =
         vaultCore(root).unlockWithPin("123456".toCharArray())
 
-    private class Gate(var started: Boolean, var current: VaultSession?) : ClipVaultGate {
+    private class Gate(var started: Boolean, var current: VaultSession?) :
+        ClipVaultGate, ClipVaultAccessGuard {
+        private var epoch = 1L
+
         override fun encryptionStarted(): Boolean = started
+
         override fun session(): VaultSession? = current?.takeIf { it.isOpen }
+
+        override fun capture(session: VaultSession?): VaultSessionAccessToken =
+            synchronized(this) {
+                val active = current?.takeIf { it.isOpen }
+                if (session != null && active !== session) {
+                    throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NO_SESSION)
+                }
+                VaultSessionAccessToken(epoch, active?.accessIdentity)
+            }
+
+        override fun matches(token: VaultSessionAccessToken): Boolean? =
+            synchronized(this) {
+                if (token.epoch != epoch) return@synchronized false
+                val active = current?.takeIf { it.isOpen }
+                active?.accessIdentity === token.sessionIdentity
+            }
+
+        override fun <T> withCurrent(
+            token: VaultSessionAccessToken,
+            requireOpenSession: Boolean,
+            block: () -> T
+        ): T = synchronized(this) {
+            if (token.epoch != epoch) {
+                throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NO_SESSION)
+            }
+            val active = current?.takeIf { it.isOpen }
+            if (active?.accessIdentity !== token.sessionIdentity ||
+                (requireOpenSession && active == null)
+            ) {
+                throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NO_SESSION)
+            }
+            if (active != null) active.withOpen(block) else block()
+        }
     }
 
     private class Env(val root: File, val gate: Gate, random: SecureRandom, hook: StepHook = StepHook.NONE) {
@@ -93,7 +154,7 @@ class ClipOperationRouterInstrumentedTest {
         val storage = SqliteClipStorage(dbFile)
         val bodies = ClipBodyFiles(root)
         val enc = EncryptedBodyFiles(root)
-        val authority = ClipAccessAuthority({ now }, null, storage)
+        val authority = ClipAccessAuthority({ now }, gate, storage)
         val hasher = ClipHasher(ByteArray(32) { 3 })
         val legacy = ClipRepository(storage, bodies, { hasher.hash(it) }, { now }, authority, enc)
         val secure = SecureClipRepository(storage, storage, bodies, enc, authority, { hasher.hash(it) }, { now }, random, hook)
@@ -382,4 +443,340 @@ class ClipOperationRouterInstrumentedTest {
     }
 
     private class SimulatedCrashForTest(point: String) : Error("simulated crash at $point")
+    // ---------------- تكامل محرك المشاركة مع الملف والمستقبِل ----------------
+
+    private class RouterBackedShareManager(
+        private val router: ClipOperationRouter
+    ) : ClipShareEngineManager {
+        private val executor = Executors.newSingleThreadExecutor()
+        private val main = Handler(Looper.getMainLooper())
+
+        override fun addVaultLockListener(listener: () -> Unit) { }
+        override fun removeVaultLockListener(listener: () -> Unit) { }
+
+        override fun issueClipOperation(
+            clipId: Long,
+            operation: ClipAccessOperation,
+            done: (ClipOperationStart) -> Unit
+        ) {
+            executor.execute {
+                val result = try {
+                    (router as ClipAuthorizedOperations).beginAuthorizedOperation(clipId, operation)
+                } catch (error: ClipAccessDeniedException) {
+                    ClipOperationStart.Denied(error.reason)
+                } catch (_: Exception) {
+                    ClipOperationStart.Denied(ClipAccessDeniedException.Reason.NOT_READY)
+                }
+                main.post { done(result) }
+            }
+        }
+
+        override fun <T> run(work: (ClipOperations) -> T, done: (T?) -> Unit) {
+            executor.execute {
+                val result: T? = try { work(router) } catch (_: Exception) { null }
+                main.post { done(result) }
+            }
+        }
+
+        fun <T> callOnClipThread(work: (ClipOperations) -> T): T =
+            executor.submit<T> { work(router) }.get(20, TimeUnit.SECONDS)
+
+        fun awaitIdle() {
+            repeat(3) {
+                executor.submit {}.get(20, TimeUnit.SECONDS)
+                InstrumentationRegistry.getInstrumentation().waitForIdleSync()
+            }
+        }
+
+        fun close() {
+            executor.shutdownNow()
+            executor.awaitTermination(5, TimeUnit.SECONDS)
+        }
+    }
+
+    private fun makeShareManager(env: Env): RouterBackedShareManager =
+        RouterBackedShareManager(env.router).also { shareManagers.add(it) }
+
+    private fun makeShareEngine(
+        manager: RouterBackedShareManager,
+        dispatch: ((() -> Unit) -> Unit) = { callback -> callback() }
+    ): ClipShareEngine =
+        ClipShareEngine(context, manager, dispatch).also { shareEngines.add(it) }
+
+    private fun longUnicodeText(): String {
+        val text = buildString {
+            append("⟦BEGIN-ARABIC-SHARE⟧")
+            repeat(17_001) { append("ع😀é") }
+            append("⟦END-ARABIC-SHARE⟧")
+        }
+        assertTrue(text.codePointCount(0, text.length) > 50_000)
+        return text
+    }
+
+    private fun sha256(bytes: ByteArray): String =
+        MessageDigest.getInstance("SHA-256").digest(bytes)
+            .joinToString("") { byte -> "%02x".format(byte.toInt() and 0xff) }
+
+    private fun prepareReady(engine: ClipShareEngine, clipId: Long): ClipShareEngine.Result.Ready {
+        val delivered = CountDownLatch(1)
+        val result = AtomicReference<ClipShareEngine.Result>()
+        engine.prepare(clipId) {
+            result.set(it)
+            delivered.countDown()
+        }
+        assertTrue("share preparation callback timed out", delivered.await(30, TimeUnit.SECONDS))
+        val value = result.get()
+        assertTrue("expected Ready but received $value", value is ClipShareEngine.Result.Ready)
+        return value as ClipShareEngine.Result.Ready
+    }
+
+    private fun sendIntent(chooser: Intent): Intent {
+        @Suppress("DEPRECATION")
+        val send = chooser.getParcelableExtra<Intent>(Intent.EXTRA_INTENT)
+        assertNotNull(send)
+        return send!!
+    }
+
+    private fun recipientIntent(
+        chooser: Intent,
+        expectedTarget: Context,
+        testContext: Context,
+        deferRead: Boolean
+    ): Intent {
+        val send = sendIntent(chooser)
+        return Intent(send).apply {
+            component = ComponentName(testContext.packageName, ShareUriRecipientActivity::class.java.name)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            putExtra(ShareUriRecipientActivity.EXTRA_TARGET_PACKAGE, expectedTarget.packageName)
+            putExtra(ShareUriRecipientActivity.EXTRA_TARGET_UID, expectedTarget.applicationInfo.uid)
+            putExtra(ShareUriRecipientActivity.EXTRA_DEFER_READ, deferRead)
+        }
+    }
+
+    private fun reportProviderUri(testContext: Context): Uri =
+        Uri.parse("content://${testContext.packageName}.share-uri-test-report")
+
+    private fun resetRecipientReport(testContext: Context) {
+        val response = context.contentResolver.call(
+            reportProviderUri(testContext),
+            ShareUriTestReportProvider.METHOD_RESET,
+            null,
+            null
+        )
+        assertNotNull("report provider reset failed", response)
+    }
+
+    private fun requestRecipientRead(testContext: Context) {
+        val response = context.contentResolver.call(
+            reportProviderUri(testContext),
+            ShareUriTestReportProvider.METHOD_READ_ACTIVE,
+            null,
+            null
+        )
+        assertTrue("recipient Activity did not process the URI", response?.getBoolean("read_requested") == true)
+    }
+
+    private fun awaitRecipientReport(testContext: Context): android.os.Bundle {
+        val response = context.contentResolver.call(
+            reportProviderUri(testContext),
+            ShareUriTestReportProvider.METHOD_TAKE,
+            null,
+            null
+        )
+        assertNotNull("recipient report provider returned no result", response)
+        return response!!
+    }
+
+    @Test
+    fun longEncryptedClipIsStreamedByteForByteIntoOutboundAndLeavesNoStagingFile() {
+        val root = dir()
+        val env = Env(root, Gate(true, session(root)), random)
+        val manager = makeShareManager(env)
+        val sourceText = longUnicodeText()
+        val clipId = saved(manager.callOnClipThread { it.saveFromEditor(sourceText) })
+        val engine = makeShareEngine(manager)
+
+        val result = prepareReady(engine, clipId)
+        val expected = sourceText.toByteArray(Charsets.UTF_8)
+        val file = result.temporaryFile
+        assertNotNull(file)
+        shareFilesCreated.add(file!!)
+
+        val shareRoot = File(context.cacheDir, ShareFiles.DIR_NAME)
+        val staging = File(shareRoot, ShareFiles.STAGING_DIR_NAME)
+        val outbound = File(shareRoot, ShareFiles.OUTBOUND_DIR_NAME)
+        val actual = file.readBytes()
+
+        assertTrue("file must be inside share/outbound", ClipPaths.isInside(outbound, file))
+        assertEquals(outbound.canonicalFile, file.parentFile!!.canonicalFile)
+        assertTrue("staging must be empty", staging.listFiles().isNullOrEmpty())
+        assertEquals(expected.size, actual.size)
+        assertTrue("UTF-8 bytes differ", expected.contentEquals(actual))
+        assertEquals(sha256(expected), sha256(actual))
+        assertTrue("missing start marker", String(actual, Charsets.UTF_8).startsWith("⟦BEGIN-ARABIC-SHARE⟧"))
+        assertTrue("missing end marker", String(actual, Charsets.UTF_8).endsWith("⟦END-ARABIC-SHARE⟧"))
+        assertTrue("outbound must contain the completed share file", outbound.listFiles()?.contains(file) == true)
+
+        engine.discard(result)
+        manager.awaitIdle()
+        assertFalse("discard should remove the unlaunched outbound file", file.exists())
+    }
+
+    @Test
+    fun delayedPrepareResultAfterCancelNeverPublishesReadyOrLeavesAnOutboundFile() {
+        val root = dir()
+        val env = Env(root, Gate(true, session(root)), random)
+        val manager = makeShareManager(env)
+        val clipId = saved(manager.callOnClipThread { it.saveFromEditor(longUnicodeText()) })
+        val outbound = File(File(context.cacheDir, ShareFiles.DIR_NAME), ShareFiles.OUTBOUND_DIR_NAME)
+        val priorOutbound = outbound.listFiles()?.toSet().orEmpty()
+        val callbackReady = CountDownLatch(1)
+        val queuedCallback = AtomicReference<(() -> Unit)?>(null)
+        val engine = makeShareEngine(manager) { callback ->
+            queuedCallback.set(callback)
+            callbackReady.countDown()
+        }
+        val receivedCount = java.util.concurrent.atomic.AtomicInteger(0)
+
+        engine.prepare(clipId) {
+            receivedCount.incrementAndGet()
+        }
+
+        assertTrue("result callback was not queued", callbackReady.await(30, TimeUnit.SECONDS))
+        val staged = File(File(context.cacheDir, ShareFiles.DIR_NAME), ShareFiles.STAGING_DIR_NAME)
+        val completed = outbound.listFiles()?.filterNot { it in priorOutbound }?.singleOrNull()
+        assertNotNull("preparation must have completed before callback publication", completed)
+        shareFilesCreated.add(completed!!)
+
+        engine.cancel()
+        manager.awaitIdle()
+        queuedCallback.get()?.invoke()
+        manager.awaitIdle()
+
+        assertEquals("stale Result.Ready must not reach the caller", 0, receivedCount.get())
+        assertFalse("completed unhanded outbound file must be removed", completed.exists())
+        assertTrue("staging must be empty", staged.listFiles().isNullOrEmpty())
+        assertTrue(
+            "no new outbound file may survive stale callback cleanup",
+            outbound.listFiles()?.none { it !in priorOutbound } != false
+        )
+    }
+
+    @Test
+    fun recipientWithDifferentPackageAndUidCanReadButCannotWriteOrPersistTheUriGrant() {
+        val root = dir()
+        val env = Env(root, Gate(true, session(root)), random)
+        val manager = makeShareManager(env)
+        val sourceText = longUnicodeText()
+        val originalBytes = sourceText.toByteArray(Charsets.UTF_8)
+        val clipId = saved(manager.callOnClipThread { it.saveFromEditor(sourceText) })
+        val engine = makeShareEngine(manager)
+        val ready = prepareReady(engine, clipId)
+        val file = ready.temporaryFile!!
+        shareFilesCreated.add(file)
+
+        val testContext = InstrumentationRegistry.getInstrumentation().context
+        assertNotEquals("recipient must be a different package", context.packageName, testContext.packageName)
+        assertNotEquals("recipient must have a different UID", context.applicationInfo.uid, testContext.applicationInfo.uid)
+
+        val chooser = ready.intent
+        val send = sendIntent(chooser)
+        val uri = send.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)
+        assertNotNull(uri)
+        assertEquals("content", uri!!.scheme)
+        assertEquals(uri, send.clipData?.getItemAt(0)?.uri)
+
+        val readFlag = Intent.FLAG_GRANT_READ_URI_PERMISSION
+        val forbiddenFlags = Intent.FLAG_GRANT_WRITE_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION
+        assertTrue("send intent must grant read", send.flags and readFlag != 0)
+        assertTrue("chooser must grant read", chooser.flags and readFlag != 0)
+        assertEquals(0, send.flags and forbiddenFlags)
+        assertEquals(0, chooser.flags and forbiddenFlags)
+
+        val stagingFile = File(
+            File(File(context.cacheDir, ShareFiles.DIR_NAME), ShareFiles.STAGING_DIR_NAME),
+            "must-not-be-shareable.tmp"
+        ).also {
+            it.parentFile!!.mkdirs()
+            it.writeText("staging is private")
+        }
+        try {
+            FileProvider.getUriForFile(context, ShareIntents.authority(context), stagingFile)
+            fail("FileProvider must reject a URI inside share/staging")
+        } catch (_: IllegalArgumentException) {
+            // Expected: only share/outbound is exposed by the production paths XML.
+        } finally {
+            stagingFile.delete()
+        }
+
+        resetRecipientReport(testContext)
+        val recipient = recipientIntent(chooser, context, testContext, deferRead = true)
+        val activity = InstrumentationRegistry.getInstrumentation().startActivitySync(recipient)
+        assertTrue(activity is ShareUriRecipientActivity)
+        requestRecipientRead(testContext)
+        val report = awaitRecipientReport(testContext)
+
+        assertTrue(report.getBoolean(ShareUriRecipientActivity.REPORT_DIFFERENT_PACKAGE))
+        assertTrue(report.getBoolean(ShareUriRecipientActivity.REPORT_DIFFERENT_UID))
+        assertTrue(report.getBoolean(ShareUriRecipientActivity.REPORT_CONTENT_URI))
+        assertTrue(report.getBoolean(ShareUriRecipientActivity.REPORT_EXTRA_CLIP_MATCH))
+        assertTrue(report.getBoolean(ShareUriRecipientActivity.REPORT_READ_SUCCEEDED))
+        assertTrue(report.getBoolean(ShareUriRecipientActivity.REPORT_WRITE_REJECTED))
+        assertTrue(report.getBoolean(ShareUriRecipientActivity.REPORT_PERSISTABLE_REJECTED))
+        assertTrue(report.getBoolean(ShareUriRecipientActivity.REPORT_INTENT_READ_GRANTED))
+        assertTrue(report.getBoolean(ShareUriRecipientActivity.REPORT_NO_WRITE_OR_PERSISTABLE_FLAGS))
+        assertEquals(originalBytes.size.toLong(), report.getLong(ShareUriRecipientActivity.REPORT_BYTE_COUNT))
+        assertEquals(sha256(originalBytes), report.getString(ShareUriRecipientActivity.REPORT_SHA256))
+
+        engine.discard(ready)
+        manager.awaitIdle()
+        assertFalse(file.exists())
+    }
+
+    @Test
+    fun successfulDeliveryTransfersFileOwnershipAcrossCancelAndRecipientCanStillReadIt() {
+        val root = dir()
+        val env = Env(root, Gate(true, session(root)), random)
+        val manager = makeShareManager(env)
+        val sourceText = longUnicodeText()
+        val originalBytes = sourceText.toByteArray(Charsets.UTF_8)
+        val clipId = saved(manager.callOnClipThread { it.saveFromEditor(sourceText) })
+        val engine = makeShareEngine(manager)
+        val ready = prepareReady(engine, clipId)
+        val file = ready.temporaryFile!!
+        shareFilesCreated.add(file)
+
+        val testContext = InstrumentationRegistry.getInstrumentation().context
+        resetRecipientReport(testContext)
+        val recipient = recipientIntent(ready.intent, context, testContext, deferRead = true)
+        val authorization = env.router as ClipAuthorizedOperations
+        val delivered = ClipShareDelivery.deliver(
+            ready.context,
+            clipId,
+            withAuthorizedEffect = { accessContext, id, operation, block ->
+                authorization.withAuthorizedEffect(accessContext, id, operation, block)
+            },
+            startActivity = {
+                val activity = InstrumentationRegistry.getInstrumentation().startActivitySync(recipient)
+                assertTrue(activity is ShareUriRecipientActivity)
+            },
+            recordShare = {
+                assertTrue(manager.callOnClipThread { it.recordAction(clipId, ClipAction.SHARE) })
+            }
+        )
+        assertTrue("delivery should succeed", delivered)
+
+        engine.markLaunched(ready)
+        engine.cancel()
+        manager.awaitIdle()
+        assertTrue("successful launch transferred ownership; cancel must not delete file", file.isFile)
+
+        requestRecipientRead(testContext)
+        val report = awaitRecipientReport(testContext)
+        assertTrue("recipient must retain read access after engine cancellation", report.getBoolean(ShareUriRecipientActivity.REPORT_READ_SUCCEEDED))
+        assertEquals(originalBytes.size.toLong(), report.getLong(ShareUriRecipientActivity.REPORT_BYTE_COUNT))
+        assertEquals(sha256(originalBytes), report.getString(ShareUriRecipientActivity.REPORT_SHA256))
+        assertTrue("local retention policy keeps the outbound file", file.isFile)
+    }
+
 }

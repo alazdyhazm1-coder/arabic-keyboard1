@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <queries>
+        <package android:name="com.arabicsmart.keyboard" />
+    </queries>
+    <application>
+        <activity
+            android:name="com.arabicsmart.keyboard.clip.ShareUriRecipientActivity"
+            android:exported="true"
+            android:theme="@android:style/Theme.Material.Light.NoActionBar" />
+
+        <provider
+            android:name="com.arabicsmart.keyboard.clip.ShareUriTestReportProvider"
+            android:authorities="com.arabicsmart.keyboard.test.share-uri-test-report"
+            android:exported="true"
+            android:grantUriPermissions="false" />
+    </application>
+</manifest>
