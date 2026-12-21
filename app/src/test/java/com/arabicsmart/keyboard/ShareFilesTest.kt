@@ -26,11 +26,18 @@ class ShareFilesTest {
     private val now = 1_800_000_000_000L
 
     private fun shareDir(): File = File(tmp.root, "cache/share")
+    private fun stagingDir(): File = File(shareDir(), ShareFiles.STAGING_DIR_NAME)
+    private fun outboundDir(): File = File(shareDir(), ShareFiles.OUTBOUND_DIR_NAME)
 
     private fun files(clock: () -> Long = { now }) = ShareFiles(shareDir(), clock)
 
+    private fun assertNoFiles(directory: File) {
+        assertTrue(directory.isDirectory)
+        assertTrue(directory.listFiles().orEmpty().none { it.isFile })
+    }
+
     @Test
-    fun copyIsByteIdenticalToTheOriginal() {
+    fun copyIsByteIdenticalAndPublishesOnlyInsideOutbound() {
         val random = Random(7)
         val original = ByteArray(300_000)
         random.nextBytes(original)
@@ -39,6 +46,9 @@ class ShareFilesTest {
 
         assertTrue(file != null)
         assertTrue(original.contentEquals(file!!.readBytes()))
+        assertEquals(outboundDir().canonicalFile, file.parentFile!!.canonicalFile)
+        assertTrue(ClipPaths.isInside(outboundDir(), file))
+        assertNoFiles(stagingDir())
     }
 
     @Test
@@ -48,36 +58,38 @@ class ShareFilesTest {
 
         val file = files().createFrom(BytesSource(original))!!
 
+        assertTrue(original.contentEquals(file.readBytes()))
         assertEquals(text, String(file.readBytes(), Charsets.UTF_8))
         assertEquals(original.size.toLong(), file.length())
     }
 
     @Test
-    fun fileNameIsRandomUuidAndLivesInsideShareDir() {
+    fun finalFileNameIsRandomAndDoesNotExposeClipData() {
         val share = files()
-        val a = share.createFrom(BytesSource("a".toByteArray()))!!
-        val b = share.createFrom(BytesSource("a".toByteArray()))!!
+        val a = share.createFrom(BytesSource("private-clip-123".toByteArray()))!!
+        val b = share.createFrom(BytesSource("private-clip-123".toByteArray()))!!
 
         val uuid = Regex("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\\.txt")
 
         assertTrue(uuid.matches(a.name))
         assertTrue(uuid.matches(b.name))
+        assertFalse(a.name.contains("private"))
+        assertFalse(a.name.contains("123"))
         assertNotEquals(a.name, b.name)
-        assertEquals(shareDir().canonicalFile, a.parentFile!!.canonicalFile)
-        assertTrue(ClipPaths.isInside(shareDir(), a))
+        assertEquals(outboundDir().canonicalFile, a.parentFile!!.canonicalFile)
     }
 
     @Test
-    fun cancelledCopyLeavesNoFile() {
+    fun cancelledCopyDeletesTheStagingFileAndReturnsNoShareFile() {
         val result = files().createFrom(BytesSource("abc".toByteArray())) { true }
 
         assertNull(result)
-        assertEquals(0, shareDir().listFiles()!!.size)
+        assertNoFiles(stagingDir())
+        assertNoFiles(outboundDir())
     }
 
-
     @Test
-    fun operationGateCancellationDuringLongCopyDeletesThePartialShareFile() {
+    fun operationGateCancellationDuringLongCopyDeletesThePartialStagingFile() {
         val share = files()
         val gate = OperationGate()
         val ticket = gate.begin()
@@ -86,18 +98,19 @@ class ShareFilesTest {
 
         val result = share.createFrom(source) {
             cancellationChecks++
-            if (cancellationChecks == 2) gate.cancelAll()
+            if (cancellationChecks == 3) gate.cancelAll()
             ticket.token.isCancelled
         }
 
         assertNull(result)
         assertTrue(source.reads > 0)
         assertTrue(ticket.token.isCancelled)
-        assertEquals(0, shareDir().listFiles()!!.size)
+        assertNoFiles(stagingDir())
+        assertNoFiles(outboundDir())
     }
 
     @Test
-    fun failingSourceLeavesNoFileAndReportsError() {
+    fun failingSourceDeletesTheStagingFileAndReportsError() {
         try {
             files().createFrom(FailingSource(10L))
             fail("expected IOException")
@@ -105,38 +118,92 @@ class ShareFilesTest {
             // المتوقع.
         }
 
-        assertEquals(0, shareDir().listFiles()!!.size)
+        assertNoFiles(stagingDir())
+        assertNoFiles(outboundDir())
     }
 
     @Test
-    fun cleanupDeletesOnlyFilesOlderThan24Hours() {
-        val dir = shareDir()
-        dir.mkdirs()
+    fun cleanupDeletesPreviousStagingFilesAndOnlyOutboundFilesOlderThan24Hours() {
+        val staging = stagingDir()
+        val outbound = outboundDir()
+        staging.mkdirs()
+        outbound.mkdirs()
 
-        val old = File(dir, "old.txt").also { it.writeText("x"); it.setLastModified(now - 25 * hour) }
-        val justOver = File(dir, "justover.txt").also {
-            it.writeText("x")
+        val staged = File(staging, "leftover.tmp").also { it.writeText("partial") }
+        val old = File(outbound, "old.txt").also {
+            it.writeText("expired")
+            it.setLastModified(now - 25 * hour)
+        }
+        val justOver = File(outbound, "justover.txt").also {
+            it.writeText("expired")
             it.setLastModified(now - 24 * hour - 2000)
         }
-        val exactly = File(dir, "exactly.txt").also { it.writeText("x"); it.setLastModified(now - 24 * hour) }
-        val recent = File(dir, "recent.txt").also { it.writeText("x"); it.setLastModified(now - 23 * hour) }
-        val fresh = File(dir, "fresh.txt").also { it.writeText("x"); it.setLastModified(now) }
-        val subDir = File(dir, "nested").also { it.mkdirs(); it.setLastModified(now - 48 * hour) }
+        val exactly = File(outbound, "exactly.txt").also {
+            it.writeText("keep")
+            it.setLastModified(now - 24 * hour)
+        }
+        val recent = File(outbound, "recent.txt").also {
+            it.writeText("keep")
+            it.setLastModified(now - 23 * hour)
+        }
+        val fresh = File(outbound, "fresh.txt").also {
+            it.writeText("keep")
+            it.setLastModified(now)
+        }
+        val nested = File(outbound, "nested").also {
+            it.mkdirs()
+            it.setLastModified(now - 48 * hour)
+        }
 
         val deleted = files().cleanup()
 
-        assertEquals(2, deleted)
+        assertEquals(3, deleted)
+        assertFalse(staged.exists())
         assertFalse(old.exists())
         assertFalse(justOver.exists())
         assertTrue(exactly.exists())
         assertTrue(recent.exists())
         assertTrue(fresh.exists())
-        assertTrue(subDir.isDirectory)
+        assertTrue(nested.isDirectory)
+    }
+
+    @Test
+    fun cleanupDoesNotTouchFilesOrDirectoriesOutsideTheSharePaths() {
+        val outside = File(tmp.root, "cache/outside.txt").also {
+            it.writeText("keep")
+            it.setLastModified(now - 72 * hour)
+        }
+        val outsideDirectory = File(tmp.root, "cache/unrelated").also {
+            it.mkdirs()
+            File(it, "old.txt").writeText("keep")
+            it.setLastModified(now - 72 * hour)
+        }
+        val staged = File(stagingDir(), "partial.tmp").also {
+            stagingDir().mkdirs()
+            it.writeText("remove")
+        }
+        val fresh = File(outboundDir(), "fresh.txt").also {
+            outboundDir().mkdirs()
+            it.writeText("keep")
+        }
+
+        files().cleanup()
+
+        assertFalse(staged.exists())
+        assertTrue(outside.exists())
+        assertTrue(outsideDirectory.isDirectory)
+        assertTrue(File(outsideDirectory, "old.txt").exists())
+        assertTrue(fresh.exists())
+    }
+
+    @Test
+    fun cleanupWithMissingShareDirectoriesIsHarmless() {
+        assertEquals(0, files().cleanup())
     }
 
     @Test
     fun vaultLockDiscardsOnlyUnlaunchedOwnedFiles() {
-        val dir = shareDir()
+        val dir = outboundDir()
         dir.mkdirs()
         val pendingFile = File(dir, "pending.txt").also { it.writeText("not handed off") }
         val launchedFile = File(dir, "launched.txt").also { it.writeText("handed off") }
@@ -159,7 +226,7 @@ class ShareFilesTest {
 
     @Test
     fun explicitDiscardCannotDeleteAFileAlreadyHandedOff() {
-        val dir = shareDir()
+        val dir = outboundDir()
         dir.mkdirs()
         val launchedFile = File(dir, "launched.txt").also { it.writeText("recipient owns this") }
         val ownership = PendingShareFileOwnership()
@@ -172,19 +239,14 @@ class ShareFilesTest {
         assertTrue(ownership.drainForDiscard().isEmpty())
     }
 
-
     @Test
-    fun cleanupRightAfterCreationKeepsTheFile() {
+    fun cleanupRightAfterCreationKeepsTheCompletedOutboundFile() {
         val clockNow = System.currentTimeMillis()
         val share = ShareFiles(shareDir()) { clockNow }
         val file = share.createFrom(BytesSource("keep".toByteArray()))!!
 
         assertEquals(0, share.cleanup())
         assertTrue(file.exists())
-    }
-
-    @Test
-    fun cleanupWithMissingDirectoryIsHarmless() {
-        assertEquals(0, files().cleanup())
+        assertEquals(outboundDir().canonicalFile, file.parentFile!!.canonicalFile)
     }
 }
