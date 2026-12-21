@@ -169,11 +169,14 @@ class ShareFilesTest {
 
     @Test
     fun cleanupDoesNotTouchFilesOrDirectoriesOutsideTheSharePaths() {
-        val outside = File(tmp.root, "cache/outside.txt").also {
+        val cacheDir = File(tmp.root, "cache").also {
+            assertTrue(it.mkdirs() || it.isDirectory)
+        }
+        val outside = File(cacheDir, "outside.txt").also {
             it.writeText("keep")
             it.setLastModified(now - 72 * hour)
         }
-        val outsideDirectory = File(tmp.root, "cache/unrelated").also {
+        val outsideDirectory = File(cacheDir, "unrelated").also {
             it.mkdirs()
             File(it, "old.txt").writeText("keep")
             it.setLastModified(now - 72 * hour)
