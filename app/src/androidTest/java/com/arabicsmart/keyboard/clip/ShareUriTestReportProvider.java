@@ -40,6 +40,7 @@ public class ShareUriTestReportProvider extends ContentProvider {
         enforceTestCaller();
 
         if (METHOD_RESET.equals(method)) {
+            ShareUriRecipientActivity.resetActiveForTest();
             synchronized (LOCK) {
                 latestReport = null;
                 reportReady = new CountDownLatch(1);

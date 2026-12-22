@@ -8,6 +8,7 @@ import android.net.Uri;
 import android.os.Bundle;
 import android.os.ParcelFileDescriptor;
 import android.os.Process;
+import android.os.SystemClock;
 
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
@@ -43,14 +44,19 @@ public class ShareUriRecipientActivity extends Activity {
     public static final String REPORT_WRITE_REJECTED = "write_rejected";
     public static final String REPORT_PERSISTABLE_REJECTED = "persistable_rejected";
 
-    private static volatile ShareUriRecipientActivity activeInstance;
+    private static final Object ACTIVE_LOCK = new Object();
+    private static final long ACTIVE_WAIT_TIMEOUT_MS = 10_000L;
+    private static ShareUriRecipientActivity activeInstance;
 
     private boolean reported;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        activeInstance = this;
+        synchronized (ACTIVE_LOCK) {
+            activeInstance = this;
+            ACTIVE_LOCK.notifyAll();
+        }
         if (!getIntent().getBooleanExtra(EXTRA_DEFER_READ, false)) {
             readIncomingShare();
         }
@@ -58,19 +64,49 @@ public class ShareUriRecipientActivity extends Activity {
 
     @Override
     protected void onDestroy() {
-        if (activeInstance == this) {
-            activeInstance = null;
+        synchronized (ACTIVE_LOCK) {
+            if (activeInstance == this) {
+                activeInstance = null;
+            }
+            ACTIVE_LOCK.notifyAll();
         }
         super.onDestroy();
     }
 
     /**
-     * Public static entry point retained for the existing Kotlin instrumentation tests.
+     * Clears a prior Activity reference before the test launches a fresh recipient instance.
+     */
+    public static void resetActiveForTest() {
+        synchronized (ACTIVE_LOCK) {
+            activeInstance = null;
+            ACTIVE_LOCK.notifyAll();
+        }
+    }
+
+    /**
+     * Waits for the newly launched recipient Activity to register, then reads its URI.
      */
     public static void readActiveNow() {
-        ShareUriRecipientActivity active = activeInstance;
-        if (active == null) {
-            throw new IllegalStateException("recipient Activity is not active");
+        final long deadline = SystemClock.elapsedRealtime() + ACTIVE_WAIT_TIMEOUT_MS;
+        final ShareUriRecipientActivity active;
+        synchronized (ACTIVE_LOCK) {
+            while (activeInstance == null) {
+                long remainingMs = deadline - SystemClock.elapsedRealtime();
+                if (remainingMs <= 0L) {
+                    throw new IllegalStateException(
+                            "Timed out after " + ACTIVE_WAIT_TIMEOUT_MS
+                                    + " ms waiting for recipient Activity registration");
+                }
+                try {
+                    ACTIVE_LOCK.wait(remainingMs);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw new IllegalStateException(
+                            "Interrupted while waiting for recipient Activity registration",
+                            interrupted);
+                }
+            }
+            active = activeInstance;
         }
         active.reported = false;
         active.readIncomingShare();

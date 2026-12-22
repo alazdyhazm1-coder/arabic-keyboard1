@@ -711,8 +711,7 @@ class ClipOperationRouterInstrumentedTest {
 
         resetRecipientReport(testContext)
         val recipient = recipientIntent(chooser, context, testContext, deferRead = true)
-        val activity = InstrumentationRegistry.getInstrumentation().startActivitySync(recipient)
-        assertTrue(activity is ShareUriRecipientActivity)
+        context.startActivity(recipient)
         requestRecipientRead(testContext)
         val report = awaitRecipientReport(testContext)
 
@@ -757,8 +756,7 @@ class ClipOperationRouterInstrumentedTest {
                 authorization.withAuthorizedEffect(accessContext, id, operation, block)
             },
             startActivity = {
-                val activity = InstrumentationRegistry.getInstrumentation().startActivitySync(recipient)
-                assertTrue(activity is ShareUriRecipientActivity)
+                context.startActivity(recipient)
             },
             recordShare = {
                 assertTrue(manager.callOnClipThread { it.recordAction(clipId, ClipAction.SHARE) })
