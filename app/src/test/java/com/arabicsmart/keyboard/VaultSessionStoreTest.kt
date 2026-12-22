@@ -267,13 +267,27 @@ class VaultSessionStoreTest {
     }
 
     @Test
-    fun structuralNoRecoveryKeyAndNoSqliteWereAddedInA2() {
+    fun structuralAllowsOnlyTheClipDekRecoveryKeyAndStillBlocksGenericRecoveryAndSqlite() {
         for (file in vaultSources()) {
             val text = file.readText(Charsets.UTF_8).lowercase()
+            val isKeystoreKeys = file.name == "KeystoreKeys.kt"
+            val allowedTypeName = "keystoreclipdekrecoverykey"
 
-            assertFalse(file.name, text.contains("recoverykey"))
+            // الاستثناء يزيل اسم الصنف المحدد وحده؛ لا يستثني الملف ولا بقية نصوصه.
+            val recoveryKeyScan = if (isKeystoreKeys) text.replace(allowedTypeName, "") else text
+            assertFalse(file.name, recoveryKeyScan.contains("recoverykey"))
             assertFalse(file.name, text.contains("recovery_code"))
+            assertFalse(file.name, text.contains("recoverycode"))
+            assertFalse(file.name, text.contains("vmk_recovery"))
+            assertFalse(file.name, text.contains("recovery_vmk"))
+            assertFalse(file.name, text.contains("vmkrecovery"))
+            assertFalse(file.name, text.contains("recoveryvmk"))
             assertFalse(file.name, text.contains("sqlite"))
+
+            if (isKeystoreKeys) {
+                assertEquals(1, Regex(allowedTypeName).findAll(text).count())
+                assertTrue(text.contains("askb_clip_dek_recovery_v1"))
+            }
         }
 
         val manifest = File("src/main/AndroidManifest.xml").readText(Charsets.UTF_8)

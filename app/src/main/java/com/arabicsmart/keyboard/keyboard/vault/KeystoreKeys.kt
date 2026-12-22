@@ -6,11 +6,14 @@ import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.KeyProperties
 import android.security.keystore.UserNotAuthenticatedException
 import java.security.GeneralSecurityException
+import java.security.MessageDigest
+import java.security.SecureRandom
 import java.security.UnrecoverableKeyException
 import java.security.KeyStore
 import java.security.KeyPairGenerator
 import java.security.PrivateKey
 import java.security.PublicKey
+import java.security.spec.MGF1ParameterSpec
 import java.security.spec.RSAKeyGenParameterSpec
 import com.arabicsmart.keyboard.clip.ClipDekEnvelope
 import javax.crypto.AEADBadTagException
@@ -19,6 +22,8 @@ import javax.crypto.KeyGenerator
 import javax.crypto.Mac
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
+import javax.crypto.spec.OAEPParameterSpec
+import javax.crypto.spec.PSource
 
 /** أسماء مفاتيح Android Keystore (بإصدار صريح). لكل منها وظيفة واحدة ولا يُستخدم أحدها لغرض آخر. */
 object VaultAliases {
@@ -300,7 +305,7 @@ class KeystoreClipDekRecoveryKey(
         try {
             val builder = KeyGenParameterSpec.Builder(
                 alias,
-                KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
+                KeyProperties.PURPOSE_DECRYPT
             )
                 .setAlgorithmParameterSpec(RSAKeyGenParameterSpec(RECOVERY_RSA_BITS, RSAKeyGenParameterSpec.F4))
                 .setKeySize(RECOVERY_RSA_BITS)
@@ -329,8 +334,64 @@ class KeystoreClipDekRecoveryKey(
         }
     }
 
-    /** المفتاح العام غير السري؛ لا يتطلب مصادقة الجهاز. لا ينشئ alias مفقودًا. */
-    fun publicKey(): PublicKey {
+    /**
+     * إنشاء غلاف DEK لا يُعتمد إلا بعد إثبات اقتران المفتاحين فعليًا.
+     * يتطلب التحقق عملية فك خاصة داخل Keystore؛ لا يُعاد التحدي أو أي ناتج وسيط.
+     */
+    fun createEnvelope(
+        dek: ByteArray,
+        pinWrapKey: ByteArray,
+        vaultId: ByteArray,
+        clipId: Long
+    ): ByteArray {
+        val publicKey = validateKeyPairForEnvelopeCreation()
+        return ClipDekEnvelope.create(dek, pinWrapKey, publicKey, vaultId, clipId)
+    }
+
+    /**
+     * يشفّر تحديًا عشوائيًا بالمفتاح العام ثم يفكه بالمفتاح الخاص داخل Keystore.
+     * لا يكفي وجود الشهادة: نجاح العملية يثبت أن المفتاح الخاص المقابل حاضر وقابل للاستخدام.
+     */
+    private fun validateKeyPairForEnvelopeCreation(): PublicKey {
+        val publicKey = loadPublicKey()
+        val privateKey = loadPrivateKey()
+        val challenge = ByteArray(PAIR_VALIDATION_CHALLENGE_BYTES)
+        SecureRandom().nextBytes(challenge)
+        var encryptedChallenge: ByteArray? = null
+        var decryptedChallenge: ByteArray? = null
+
+        try {
+            val cipher = Cipher.getInstance(RECOVERY_TRANSFORMATION)
+            cipher.init(Cipher.ENCRYPT_MODE, publicKey, RECOVERY_OAEP_PARAMETERS)
+            val encrypted = cipher.doFinal(challenge)
+            encryptedChallenge = encrypted
+
+            // هذه هي العملية الخاصة التي تفرض مصادقة الجهاز وتتحقق من صلاحية الزوج.
+            cipher.init(Cipher.DECRYPT_MODE, privateKey, RECOVERY_OAEP_PARAMETERS)
+            val decrypted = cipher.doFinal(encrypted)
+            decryptedChallenge = decrypted
+
+            if (!MessageDigest.isEqual(challenge, decrypted)) {
+                throw VaultException(
+                    VaultError.KEY_INVALIDATED,
+                    "clip DEK recovery public/private key pair mismatch"
+                )
+            }
+
+            return publicKey
+        } catch (error: VaultException) {
+            throw error
+        } catch (error: Exception) {
+            throw mapKeystoreException(error)
+        } finally {
+            challenge.fill(0)
+            encryptedChallenge?.fill(0)
+            decryptedChallenge?.fill(0)
+        }
+    }
+
+    /** تحميل الشهادة العامة فقط؛ لا يُستخدم هذا المسار وحده لإنشاء أي غلاف. */
+    private fun loadPublicKey(): PublicKey {
         val store = try {
             keyStore()
         } catch (error: Exception) {
@@ -341,8 +402,6 @@ class KeystoreClipDekRecoveryKey(
             throw VaultException(VaultError.KEY_MISSING, "clip DEK recovery key missing")
         }
 
-        // تحقق من وجود handle للمفتاح الخاص وصلاحيته دون تنفيذ عملية تتطلب المصادقة.
-        loadPrivateKey()
         val publicKey = try {
             store.getCertificate(alias)?.publicKey
         } catch (error: Exception) {
@@ -426,5 +485,13 @@ class KeystoreClipDekRecoveryKey(
     companion object {
         const val DEFAULT_VALIDITY_SECONDS = 30
         private const val RECOVERY_RSA_BITS = ClipDekEnvelope.RECOVERY_RSA_BITS
+        private const val PAIR_VALIDATION_CHALLENGE_BYTES = 32
+        private const val RECOVERY_TRANSFORMATION = "RSA/ECB/OAEPWithSHA-256AndMGF1Padding"
+        private val RECOVERY_OAEP_PARAMETERS = OAEPParameterSpec(
+            "SHA-256",
+            "MGF1",
+            MGF1ParameterSpec.SHA1,
+            PSource.PSpecified.DEFAULT
+        )
     }
 }
