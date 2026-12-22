@@ -4,6 +4,8 @@
         <package android:name="com.arabicsmart.keyboard" />
     </queries>
     <application>
+        <uses-library android:name="android.test.runner" />
+
         <activity
             android:name="com.arabicsmart.keyboard.clip.ShareUriRecipientActivity"
             android:exported="true"
