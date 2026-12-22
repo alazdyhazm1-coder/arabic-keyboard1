@@ -4,10 +4,12 @@ import android.app.KeyguardManager
 import android.content.Context
 import android.os.ParcelFileDescriptor
 import android.security.keystore.KeyInfo
+import com.arabicsmart.keyboard.clip.ClipDekEnvelope
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import java.io.File
 import java.security.KeyStore
+import java.security.PrivateKey
 import java.security.SecureRandom
 import javax.crypto.SecretKey
 import javax.crypto.SecretKeyFactory
@@ -17,6 +19,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Assume.assumeTrue
@@ -52,11 +55,34 @@ class KeystoreVaultInstrumentedTest {
     private fun deviceKey(validity: Int = KeystoreDeviceKey.DEFAULT_VALIDITY_SECONDS) =
         KeystoreDeviceKey(deviceAlias, validity)
 
+    private fun recoveryKey() =
+        KeystoreClipDekRecoveryKey(VaultAliases.CLIP_DEK_RECOVERY)
+
+    private fun authenticateRecoveryOrSkip(
+        key: KeystoreClipDekRecoveryKey,
+        envelope: ByteArray,
+        newPinWrapKey: ByteArray,
+        vaultId: ByteArray,
+        clipId: Long
+    ): ByteArray {
+        shell("locksettings verify --old $testPin")
+        return try {
+            key.rewrapPinFromRecovery(envelope, newPinWrapKey, vaultId, clipId)
+        } catch (error: VaultException) {
+            assumeTrue(
+                "shell credential verification did not authorize clip recovery Keystore use (${error.error})",
+                false
+            )
+            throw IllegalStateException("unreachable after skipped authentication")
+        }
+    }
+
     @Before
     fun cleanKeys() {
         pepper().delete()
         attempts().delete()
         deviceKey().delete()
+        recoveryKey().delete()
     }
 
     @After
@@ -64,6 +90,7 @@ class KeystoreVaultInstrumentedTest {
         pepper().delete()
         attempts().delete()
         deviceKey().delete()
+        recoveryKey().delete()
         clearLockScreen()
     }
 
@@ -408,6 +435,196 @@ class KeystoreVaultInstrumentedTest {
         Thread.sleep(12_000)
 
         assertEquals(VaultError.AUTH_REQUIRED, errorOf { key.cipher().seal("a".toByteArray(), ByteArray(32)) })
+    }
+
+
+    // ---------------- مفتاح استرداد DEK للمقاطع (RSA-OAEP مستقل عن مفتاح VMK) ----------------
+
+    @Test
+    fun clipDekRecoveryKeyUsesItsDedicatedAliasAndPrivateKeyIsNonExportable() {
+        requireLockScreen()
+        deviceKey().create()
+
+        val storeBefore = androidKeyStore()
+        val devicePrivate = storeBefore.getKey(deviceAlias, null) as SecretKey
+        assertEquals("AES", devicePrivate.algorithm)
+
+        val recovery = recoveryKey()
+        recovery.create()
+
+        val store = androidKeyStore()
+        assertTrue(recovery.exists())
+        assertTrue(store.containsAlias(VaultAliases.CLIP_DEK_RECOVERY))
+        assertEquals("askb_clip_dek_recovery_v1", VaultAliases.CLIP_DEK_RECOVERY)
+        assertEquals("askb_vault_device_v1", VaultAliases.DEVICE)
+        assertNotEquals(VaultAliases.DEVICE, VaultAliases.CLIP_DEK_RECOVERY)
+
+        val publicKey = store.getCertificate(VaultAliases.CLIP_DEK_RECOVERY)!!.publicKey
+        val privateKey = store.getKey(VaultAliases.CLIP_DEK_RECOVERY, null) as PrivateKey
+
+        assertEquals("RSA", publicKey.algorithm)
+        assertEquals("RSA", privateKey.algorithm)
+        assertNull("Android Keystore private key must not be exportable", privateKey.encoded)
+        assertEquals(KeystoreClipDekRecoveryKey.DEFAULT_VALIDITY_SECONDS, 30)
+        assertTrue("creating recovery key must not replace the device key", deviceKey().exists())
+        assertEquals("AES", store.getKey(deviceAlias, null).algorithm)
+    }
+
+    @Test
+    fun clipDekRecoveryPublicWrappingNeedsNoAuthenticationButPrivateRewrapDoes() {
+        requireLockScreen()
+        val recovery = recoveryKey()
+        recovery.create()
+
+        val vaultId = ByteArray(16).also { random.nextBytes(it) }
+        val dek = ByteArray(32).also { random.nextBytes(it) }
+        val oldPinWrapKey = ByteArray(32).also { random.nextBytes(it) }
+        val newPinWrapKey = ByteArray(32).also { random.nextBytes(it) }
+
+        // استعمال المفتاح العام وتكوين الغلاف لا يستهلكان نافذة مصادقة الجهاز.
+        val envelope = ClipDekEnvelope.create(
+            dek,
+            oldPinWrapKey,
+            recovery.publicKey(),
+            vaultId,
+            23L
+        )
+
+        assertEquals(
+            VaultError.AUTH_REQUIRED,
+            errorOf {
+                recovery.rewrapPinFromRecovery(envelope, newPinWrapKey, vaultId, 23L)
+            }
+        )
+
+        val rewrapped = authenticateRecoveryOrSkip(
+            recovery,
+            envelope,
+            newPinWrapKey,
+            vaultId,
+            23L
+        )
+        val opened = ClipDekEnvelope.openForPin(rewrapped, newPinWrapKey, vaultId, 23L)
+        try {
+            assertArrayEquals(dek, opened)
+        } finally {
+            opened.fill(0)
+        }
+
+        assertEquals(
+            VaultError.ENVELOPE_CORRUPT,
+            errorOf {
+                ClipDekEnvelope.openForPin(rewrapped, oldPinWrapKey, vaultId, 23L)
+            }
+        )
+
+        dek.fill(0)
+        oldPinWrapKey.fill(0)
+        newPinWrapKey.fill(0)
+    }
+
+    @Test
+    fun anExistingClipDekRecoveryKeyIsNeverReplacedSilently() {
+        requireLockScreen()
+        val recovery = recoveryKey()
+        recovery.create()
+        val originalPublic = recovery.publicKey().encoded.copyOf()
+
+        assertEquals(VaultError.ALREADY_INITIALIZED, errorOf { recovery.create() })
+        assertArrayEquals(originalPublic, recovery.publicKey().encoded)
+    }
+
+    @Test
+    fun aMissingClipDekRecoveryKeyFailsClosed() {
+        val recovery = recoveryKey()
+        recovery.delete()
+
+        assertEquals(VaultError.KEY_MISSING, errorOf { recovery.publicKey() })
+        assertEquals(
+            VaultError.KEY_MISSING,
+            errorOf {
+                recovery.rewrapPinFromRecovery(
+                    ByteArray(0),
+                    ByteArray(32),
+                    ByteArray(16),
+                    1L
+                )
+            }
+        )
+        assertFalse(recovery.exists())
+    }
+
+    @Test
+    fun clipDekRecoveryPrivateKeyCannotBeUsedAfterTheThirtySecondWindowExpires() {
+        requireLockScreen()
+        val recovery = recoveryKey()
+        recovery.create()
+
+        val vaultId = ByteArray(16).also { random.nextBytes(it) }
+        val dek = ByteArray(32).also { random.nextBytes(it) }
+        val oldPinWrapKey = ByteArray(32).also { random.nextBytes(it) }
+        val newPinWrapKey = ByteArray(32).also { random.nextBytes(it) }
+        val envelope = ClipDekEnvelope.create(
+            dek,
+            oldPinWrapKey,
+            recovery.publicKey(),
+            vaultId,
+            29L
+        )
+
+        val firstRewrap = authenticateRecoveryOrSkip(
+            recovery,
+            envelope,
+            newPinWrapKey,
+            vaultId,
+            29L
+        )
+        assertTrue(firstRewrap.isNotEmpty())
+
+        Thread.sleep(32_000L)
+
+        assertEquals(
+            VaultError.AUTH_REQUIRED,
+            errorOf {
+                recovery.rewrapPinFromRecovery(envelope, newPinWrapKey, vaultId, 29L)
+            }
+        )
+
+        dek.fill(0)
+        oldPinWrapKey.fill(0)
+        newPinWrapKey.fill(0)
+    }
+
+    @Test
+    fun removingTheSecureLockScreenInvalidatesOrRemovesTheClipDekRecoveryKey() {
+        assumeTrue(
+            "this test requires an emulator without a pre-existing secure lock screen",
+            !isDeviceSecure()
+        )
+        requireLockScreen()
+
+        val recovery = recoveryKey()
+        recovery.create()
+
+        val vaultId = ByteArray(16).also { random.nextBytes(it) }
+        val dek = ByteArray(32).also { random.nextBytes(it) }
+        val pinWrapKey = ByteArray(32).also { random.nextBytes(it) }
+        val envelope = ClipDekEnvelope.create(dek, pinWrapKey, recovery.publicKey(), vaultId, 31L)
+
+        shell("locksettings clear --old $testPin")
+        lockScreenSetByTest = false
+        assumeTrue("the lock screen could not be removed on this image", !isDeviceSecure())
+
+        val error = errorOf {
+            recovery.rewrapPinFromRecovery(envelope, pinWrapKey, vaultId, 31L)
+        }
+        assertTrue(
+            "unexpected recovery-key state: $error",
+            error == VaultError.KEY_INVALIDATED || error == VaultError.KEY_MISSING
+        )
+
+        dek.fill(0)
+        pinWrapKey.fill(0)
     }
 
     @Test
