@@ -1,5 +1,9 @@
 package com.arabicsmart.keyboard.clip
 
+import com.arabicsmart.keyboard.vault.VaultError
+import com.arabicsmart.keyboard.vault.VaultException
+import java.security.MessageDigest
+import java.security.SecureRandom
 import java.io.IOException
 
 /**
@@ -22,7 +26,9 @@ internal class ClipOperationRouter(
     private val legacy: ClipRepository,
     private val secure: SecureClipRepository,
     private val legacyBodies: ClipBodies,
-    private val gate: ClipVaultGate
+    private val gate: ClipVaultGate,
+    private val recoveryKey: ClipDekRecoveryKeyProvider = AndroidClipDekRecoveryKeyProvider(),
+    private val random: SecureRandom = SecureRandom()
 ) : ClipOperations, ClipAuthorizedOperations {
 
     override fun beginAuthorizedOperation(
@@ -237,6 +243,66 @@ internal class ClipOperationRouter(
             is SecureUpdateResult.Denied -> UpdateResult.Denied(updated.reason)
             is SecureUpdateResult.Failed -> UpdateResult.Failed
         }
+
+    /**
+     * مسار القفل الإنتاجي: جلسة ثم تذكرة EDIT، وبعدها فقط إثبات PIN عبر G1. لا يُستعمل
+     * مسار LEGACY/PENDING ولا تُمنح صلاحية DEK تلقائيًا بعد اعتماد القفل.
+     */
+    override fun lockClip(id: Long, pin: CharArray): Boolean {
+        try {
+            val session = gate.session()
+                ?: throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NO_SESSION)
+            if (!session.isOpen) {
+                throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NO_SESSION)
+            }
+
+            val row = storage.getIncludingHidden(id) ?: return false
+            if (row.storageState != StorageState.ACTIVE ||
+                row.pendingKind != PendingKind.NONE ||
+                row.formatVersion != BodyFormat.ENCRYPTED_V1 ||
+                row.locked
+            ) return false
+
+            val context = when (val issued = secure.beginAuthorizedOperation(id, ClipAccessOperation.EDIT, session)) {
+                is ClipOperationStart.Issued -> issued.context
+                is ClipOperationStart.Denied -> throw ClipAccessDeniedException(issued.reason)
+                ClipOperationStart.NotFound -> return false
+            }
+
+            return gate.withVerifiedPinWrapKey(pin) { vaultId, pinWrapKey ->
+                if (!recoveryKey.exists()) {
+                    val lockedRowsExist = storage.allIncludingHidden().any {
+                        it.storageState == StorageState.ACTIVE && it.locked
+                    }
+                    if (lockedRowsExist) {
+                        throw VaultException(VaultError.KEY_MISSING, "clip DEK recovery key is required by locked clips")
+                    }
+                    recoveryKey.create()
+                }
+
+                val dek = ByteArray(ClipDekEnvelope.DEK_BYTES)
+                random.nextBytes(dek)
+                var wrap: ByteArray? = null
+                try {
+                    wrap = recoveryKey.createEnvelope(dek, pinWrapKey, vaultId, id)
+                    val opened = ClipDekEnvelope.openForPin(wrap, pinWrapKey, vaultId, id)
+                    try {
+                        if (!MessageDigest.isEqual(opened, dek)) {
+                            throw VaultException(VaultError.ENVELOPE_CORRUPT, "new DEK envelope failed verification")
+                        }
+                    } finally {
+                        opened.fill(0)
+                    }
+                    secure.lockActiveClip(id, session, context, LockMaterial(dek, wrap))
+                } finally {
+                    dek.fill(0)
+                    wrap?.fill(0)
+                }
+            }
+        } finally {
+            pin.fill('\u0000')
+        }
+    }
 
     // ---------------- العمليات التنظيمية ----------------
 

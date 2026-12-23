@@ -8,6 +8,11 @@ import com.arabicsmart.keyboard.clip.ClipAccessAuthority
 import com.arabicsmart.keyboard.vault.VaultSessionAccessToken
 import com.arabicsmart.keyboard.clip.ClipVaultAccessGuard
 import com.arabicsmart.keyboard.clip.ClipAccessOperation
+import com.arabicsmart.keyboard.clip.ClipDekEnvelope
+import com.arabicsmart.keyboard.clip.ClipOperationStart
+import com.arabicsmart.keyboard.clip.ClipStreams
+import com.arabicsmart.keyboard.clip.SecureContentHasher
+import com.arabicsmart.keyboard.clip.Utf8
 import com.arabicsmart.keyboard.clip.ClipAccessDeniedException
 import com.arabicsmart.keyboard.clip.ClipAction
 import com.arabicsmart.keyboard.clip.ClipBodyFiles
@@ -40,9 +45,14 @@ import com.arabicsmart.keyboard.vault.purposeKey
 import java.io.File
 import java.io.IOException
 import java.security.SecureRandom
+import java.security.KeyPairGenerator
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
@@ -167,6 +177,30 @@ class SecureClipRepositoryTest {
     }
 
     private fun key32() = ByteArray(32).also { random.nextBytes(it) }
+
+    private fun guardedSecure(
+        f: Fixture,
+        activeSession: VaultSession
+    ): Pair<SecureClipRepository, ClipAccessAuthority> {
+        val guard = FakeClipVaultAccessGuard().also { it.current = activeSession }
+        val authority = ClipAccessAuthority({ f.now }, guard, f.storage)
+        val hasher = ClipHasher(ByteArray(32) { 3 })
+        val repository = SecureClipRepository(
+            f.storage, f.storage, f.legacyBodies, f.enc, authority,
+            { hasher.hash(it) }, { f.now }, random
+        )
+        return repository to authority
+    }
+
+    private fun validDekWrap(dek: ByteArray, activeSession: VaultSession, clipId: Long): ByteArray {
+        val pair = KeyPairGenerator.getInstance("RSA").apply { initialize(2048) }.generateKeyPair()
+        val pinWrapKey = key32()
+        return try {
+            ClipDekEnvelope.create(dek, pinWrapKey, pair.public, activeSession.vaultId, clipId)
+        } finally {
+            pinWrapKey.fill(0)
+        }
+    }
 
     // ---------------- الإنشاء والعرض ----------------
 
@@ -650,6 +684,327 @@ class SecureClipRepositoryTest {
         } catch (e: IllegalArgumentException) {
             // المتوقع.
         }
+    }
+
+    @Test
+    fun lockingAnActiveClipReencryptsBodyAndMetadataWithAnIndependentDekAndPreservesRowIdentity() {
+        val f = Fixture()
+        val live = newSession()
+        val (repo, authority) = guardedSecure(f, live)
+        val text = "LOCK-C1-G2-A-marker\nسطر ثان 😀"
+        val id = saved(repo.createClip(text, live))
+        f.storage.setPinned(id, true, 3)
+        f.storage.recordAction(id, ClipAction.EDIT, 7_777L)
+        val before = f.storage.get(id)!!
+        val oldBody = before.bodyFile
+        val oldSecure = f.storage.readSecure(id)!!
+        val context = (repo.beginAuthorizedOperation(id, ClipAccessOperation.EDIT, live) as ClipOperationStart.Issued).context
+        val dek = key32()
+        val wrap = validDekWrap(dek, live, id)
+
+        assertTrue(repo.lockActiveClip(id, live, context, LockMaterial(dek, wrap)))
+
+        val after = f.storage.get(id)!!
+        val newSecure = f.storage.readSecure(id)!!
+        assertTrue(after.locked)
+        try {
+            context.withAuthorizedEffect(authority, id, ClipAccessOperation.EDIT) {
+                fail("the pre-lock access ticket must be stale after the generation change")
+            }
+            fail("the pre-lock access ticket must not authorize an effect after locking")
+        } catch (_: ClipAccessDeniedException) {
+            // expected: committing the lock changes the clip authorization generation.
+        }
+        assertEquals(StorageState.ACTIVE, after.storageState)
+        assertEquals(PendingKind.NONE, after.pendingKind)
+        assertEquals(BodyFormat.ENCRYPTED_V1, after.formatVersion)
+        assertEquals(before.id, after.id)
+        assertEquals(before.createdAt, after.createdAt)
+        assertEquals(before.updatedAt, after.updatedAt)
+        assertEquals(before.pinned, after.pinned)
+        assertEquals(before.pinPos, after.pinPos)
+        assertEquals(before.lastAction, after.lastAction)
+        assertEquals(before.lastActionAt, after.lastActionAt)
+        assertNotEquals(oldBody, after.bodyFile)
+        assertNotEquals(before.fileIdHex, after.fileIdHex)
+        assertTrue(wrap.contentEquals(newSecure.dekWrap))
+        assertFalse(f.enc.exists(oldBody))
+        assertEquals(1, f.encFiles().size)
+        assertFalse(anyFileContains(f.root, text))
+
+        try {
+            f.enc.open(after.bodyFile, id, live.keyWrapper()).use { source ->
+                ClipStreams.readRange(source, 0L, source.length) { false }
+            }
+            fail("the old VMK wrapper must not open the re-encrypted body")
+        } catch (_: Exception) {
+            // expected
+        }
+        val oldMetaKey = live.purposeKey(KeyPurpose.METADATA)
+        try {
+            ClipMetaCodec.open(newSecure.metaBlob!!, oldMetaKey, id, newSecure.fileId!!)
+            fail("the old VMK metadata key must not open the new metadata")
+        } catch (_: Exception) {
+            // expected
+        } finally {
+            oldMetaKey.fill(0)
+        }
+
+        authority.keysForNew(id, live, dek).use { fresh ->
+            f.enc.open(after.bodyFile, id, fresh.wrapper).use { source ->
+                val bytes = ClipStreams.readRange(source, 0L, source.length) { false }!!
+                assertEquals(text, Utf8.decodeStrict(bytes, 0, bytes.size))
+                bytes.fill(0)
+            }
+            val metadata = ClipMetaCodec.open(newSecure.metaBlob!!, fresh.metaKey, id, newSecure.fileId!!)
+            assertEquals(ClipLimits.statsOf(text).bytes, metadata.byteCount)
+            assertEquals(SecureContentHasher.hash(fresh.hashKey, text), metadata.contentHash)
+        }
+
+        oldSecure.fileId?.fill(0)
+        oldSecure.metaBlob?.fill(0)
+        newSecure.fileId?.fill(0)
+        newSecure.metaBlob?.fill(0)
+        newSecure.dekWrap?.fill(0)
+        dek.fill(0)
+        wrap.fill(0)
+        live.close()
+    }
+
+    @Test
+    fun lockRejectsLegacyAlreadyLockedAndWrongClipDekEnvelopeIdentityWithoutWritingFiles() {
+        val f = Fixture()
+        val live = newSession()
+        val (repo, _) = guardedSecure(f, live)
+        val legacy = f.legacyClip("legacy remains legacy")
+        val alreadyLockedDek = key32()
+        val alreadyLocked = saved(repo.createClip("already locked", live, lockMaterial(alreadyLockedDek)))
+        val active = saved(repo.createClip("active target", live))
+        val activeContext = (repo.beginAuthorizedOperation(active, ClipAccessOperation.EDIT, live) as ClipOperationStart.Issued).context
+        assertFalse(repo.lockActiveClip(legacy, live, activeContext, LockMaterial(key32(), byteArrayOf(1))))
+        assertFalse(repo.lockActiveClip(alreadyLocked, live, activeContext, LockMaterial(key32(), byteArrayOf(1))))
+
+        val wrongDek = key32()
+        val wrongWrap = validDekWrap(wrongDek, live, active + 100)
+        val before = f.storage.get(active)!!
+        val oldFiles = f.encFiles().map { it.name }.toSet()
+        assertFalse(repo.lockActiveClip(active, live, activeContext, LockMaterial(wrongDek, wrongWrap)))
+        assertEquals(before, f.storage.get(active))
+        assertEquals(oldFiles, f.encFiles().map { it.name }.toSet())
+        assertTrue(f.tmpFiles().isEmpty())
+        live.close()
+    }
+
+    @Test
+    fun staleEditTicketAndOrdinaryFailureDoNotReplaceTheOldRowOrBody() {
+        val f = Fixture()
+        val live = newSession()
+        val (repo, authority) = guardedSecure(f, live)
+        val id = saved(repo.createClip("stale authorization", live))
+        val context = (repo.beginAuthorizedOperation(id, ClipAccessOperation.EDIT, live) as ClipOperationStart.Issued).context
+        authority.withStorageMutation { changed -> changed(id) }
+        val dek = key32()
+        val wrap = validDekWrap(dek, live, id)
+        assertFalse(repo.lockActiveClip(id, live, context, LockMaterial(dek, wrap)))
+        assertFalse(f.storage.get(id)!!.locked)
+        assertEquals("stale authorization", repo.readText(id, live))
+        assertTrue(f.tmpFiles().isEmpty())
+        live.close()
+
+        val f2 = Fixture()
+        val live2 = newSession()
+        val (repo2, authority2) = guardedSecure(f2, live2)
+        val second = saved(repo2.createClip("ordinary failure", live2))
+        val ctx2 = (repo2.beginAuthorizedOperation(second, ClipAccessOperation.EDIT, live2) as ClipOperationStart.Issued).context
+        val dek2 = key32()
+        val wrap2 = validDekWrap(dek2, live2, second)
+        val oldName = f2.storage.get(second)!!.bodyFile
+        val failing = SecureClipRepository(
+            f2.storage, f2.storage, f2.legacyBodies, f2.enc, authority2,
+            { ClipHasher(ByteArray(32) { 3 }).hash(it) }, { f2.now }, random,
+            StepHook { point -> if (point == SecurePoints.LOCK_AFTER_META) throw IllegalStateException("fail before row swap") }
+        )
+        assertFalse(failing.lockActiveClip(second, live2, ctx2, LockMaterial(dek2, wrap2)))
+        assertFalse(f2.storage.get(second)!!.locked)
+        assertEquals("ordinary failure", repo2.readText(second, live2))
+        assertTrue(f2.enc.exists(oldName))
+        assertTrue(f2.tmpFiles().isEmpty())
+        assertEquals(listOf(oldName), f2.encFiles().map { it.name })
+        live2.close()
+    }
+
+    @Test
+    fun aSessionClosedAtTheLockCommitBarrierIsRejectedUsingRealThreadSynchronization() {
+        val f = Fixture()
+        val live = newSession()
+        val (repo, authority) = guardedSecure(f, live)
+        val id = saved(repo.createClip("close-session-race", live))
+        val context = (repo.beginAuthorizedOperation(id, ClipAccessOperation.EDIT, live) as ClipOperationStart.Issued).context
+        val dek = key32()
+        val wrap = validDekWrap(dek, live, id)
+        val reached = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val failure = AtomicReference<Throwable?>(null)
+        val result = AtomicReference<Boolean?>(null)
+        val racing = SecureClipRepository(
+            f.storage, f.storage, f.legacyBodies, f.enc, authority,
+            { ClipHasher(ByteArray(32) { 3 }).hash(it) }, { f.now }, random,
+            StepHook { point ->
+                if (point == SecurePoints.LOCK_AFTER_META) {
+                    reached.countDown()
+                    if (!release.await(10, TimeUnit.SECONDS)) throw AssertionError("lock barrier timed out")
+                }
+            }
+        )
+        val oldName = f.storage.get(id)!!.bodyFile
+        val worker = Thread({
+            try {
+                result.set(racing.lockActiveClip(id, live, context, LockMaterial(dek, wrap)))
+            } catch (error: Throwable) {
+                failure.set(error)
+            }
+        }, "clip-lock-session-race")
+        worker.start()
+        assertTrue("worker must reach metadata barrier", reached.await(10, TimeUnit.SECONDS))
+        live.close()
+        release.countDown()
+        worker.join(10_000L)
+        assertFalse("worker must terminate", worker.isAlive)
+        failure.get()?.let { throw AssertionError("lock worker failed", it) }
+        assertEquals(false, result.get())
+        assertFalse(f.storage.get(id)!!.locked)
+        assertEquals(oldName, f.storage.get(id)!!.bodyFile)
+        assertTrue(f.enc.exists(oldName))
+        assertTrue(f.tmpFiles().isEmpty())
+    }
+
+    @Test
+    fun crashesAtLockStepsNeverLoseTheOldBodyAndNeverUndoACommittedLock() {
+        for (point in SecurePoints.LOCK_POINTS) {
+            val f = Fixture()
+            val live = newSession()
+            val (repo, authority) = guardedSecure(f, live)
+            val text = "crash marker $point"
+            val id = saved(repo.createClip(text, live))
+            val context = (repo.beginAuthorizedOperation(id, ClipAccessOperation.EDIT, live) as ClipOperationStart.Issued).context
+            val oldName = f.storage.get(id)!!.bodyFile
+            val dek = key32()
+            val wrap = validDekWrap(dek, live, id)
+            val crashRepo = SecureClipRepository(
+                f.storage, f.storage, f.legacyBodies, f.enc, authority,
+                { ClipHasher(ByteArray(32) { 3 }).hash(it) }, { f.now }, random, crashAt(point)
+            )
+            crashDuring { crashRepo.lockActiveClip(id, live, context, LockMaterial(dek, wrap)) }
+            val after = f.storage.get(id)!!
+            assertTrue("old body must remain after $point", f.enc.exists(oldName))
+            if (point == SecurePoints.LOCK_AFTER_SWAP) {
+                assertTrue("committed lock must remain committed", after.locked)
+                authority.keysForNew(id, live, dek).use { fresh ->
+                    f.enc.open(after.bodyFile, id, fresh.wrapper).use { source ->
+                        val bytes = ClipStreams.readRange(source, 0L, source.length) { false }!!
+                        assertEquals(text, Utf8.decodeStrict(bytes, 0, bytes.size))
+                        bytes.fill(0)
+                    }
+                }
+            } else {
+                assertFalse("pre-commit crash must not lock the row", after.locked)
+                assertEquals(oldName, after.bodyFile)
+                assertEquals(text, repo.readText(id, live))
+            }
+            dek.fill(0)
+            wrap.fill(0)
+            live.close()
+        }
+    }
+
+    @Test
+    fun lockRejectsCorruptOldMetadataAndCorruptEncryptedBodyWithoutChangingTheRow() {
+        run {
+            val f = Fixture()
+            val live = newSession()
+            val (repo, _) = guardedSecure(f, live)
+            val id = saved(repo.createClip("metadata corruption marker", live))
+            val before = f.storage.get(id)!!
+            val context = (repo.beginAuthorizedOperation(id, ClipAccessOperation.EDIT, live) as ClipOperationStart.Issued).context
+            val row = f.storage.readSecure(id)!!
+            val corrupt = row.metaBlob!!.copyOf().also { it[it.lastIndex] = (it.last().toInt() xor 1).toByte() }
+            assertTrue(f.storage.setMetaBlobForTest(id, corrupt))
+            val dek = key32()
+            val wrap = validDekWrap(dek, live, id)
+            assertFalse(repo.lockActiveClip(id, live, context, LockMaterial(dek, wrap)))
+            assertEquals(before, f.storage.get(id))
+            assertFalse(f.storage.get(id)!!.locked)
+            assertTrue(f.enc.exists(before.bodyFile))
+            assertEquals(1, f.encFiles().size)
+            assertTrue(f.tmpFiles().isEmpty())
+            row.fileId?.fill(0)
+            row.metaBlob?.fill(0)
+            corrupt.fill(0)
+            dek.fill(0)
+            wrap.fill(0)
+            live.close()
+        }
+
+        run {
+            val f = Fixture()
+            val live = newSession()
+            val (repo, _) = guardedSecure(f, live)
+            val id = saved(repo.createClip("body corruption marker", live))
+            val before = f.storage.get(id)!!
+            val context = (repo.beginAuthorizedOperation(id, ClipAccessOperation.EDIT, live) as ClipOperationStart.Issued).context
+            val body = File(File(f.root, "enc"), before.bodyFile)
+            val corrupted = body.readBytes().also { bytes ->
+                val index = bytes.lastIndex
+                bytes[index] = (bytes[index].toInt() xor 1).toByte()
+            }
+            body.writeBytes(corrupted)
+            val dek = key32()
+            val wrap = validDekWrap(dek, live, id)
+            assertFalse(repo.lockActiveClip(id, live, context, LockMaterial(dek, wrap)))
+            assertEquals(before, f.storage.get(id))
+            assertFalse(f.storage.get(id)!!.locked)
+            assertTrue(f.enc.exists(before.bodyFile))
+            assertTrue(f.tmpFiles().isEmpty())
+            corrupted.fill(0)
+            dek.fill(0)
+            wrap.fill(0)
+            live.close()
+        }
+    }
+
+    @Test
+    fun lockStrictlyRejectsInvalidUtf8EvenWhenTheReplacementBodyIsAuthenticated() {
+        val f = Fixture()
+        val live = newSession()
+        val (repo, _) = guardedSecure(f, live)
+        val id = saved(repo.createClip("valid body before test", live))
+        val before = f.storage.get(id)!!
+        val secure = f.storage.readSecure(id)!!
+        val fileId = secure.fileId!!
+        val blob = secure.metaBlob!!
+        val replacement = f.enc.newFileName()
+        val invalidUtf8 = byteArrayOf(0xC3.toByte(), 0x28)
+        f.enc.writeTemp(replacement, id, fileId, invalidUtf8, live.keyWrapper())
+        f.enc.commit(replacement)
+        assertTrue(f.storage.replaceActiveContent(id, before.bodyFile, replacement, fileId, blob))
+        f.enc.delete(before.bodyFile)
+
+        val changed = f.storage.get(id)!!
+        val context = (repo.beginAuthorizedOperation(id, ClipAccessOperation.EDIT, live) as ClipOperationStart.Issued).context
+        val dek = key32()
+        val wrap = validDekWrap(dek, live, id)
+        assertFalse(repo.lockActiveClip(id, live, context, LockMaterial(dek, wrap)))
+        assertEquals(changed, f.storage.get(id))
+        assertFalse(f.storage.get(id)!!.locked)
+        assertTrue(f.enc.exists(replacement))
+        assertTrue(f.tmpFiles().isEmpty())
+
+        fileId.fill(0)
+        blob.fill(0)
+        invalidUtf8.fill(0)
+        dek.fill(0)
+        wrap.fill(0)
+        live.close()
     }
 
     // ---------------- الانقطاع أثناء الإنشاء ----------------

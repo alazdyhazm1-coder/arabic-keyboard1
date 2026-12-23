@@ -29,6 +29,10 @@ interface ClipOperations : ClipMigrationOperations {
 
     fun updateText(id: Long, text: String): UpdateResult
 
+    /** قفل دائم لمقطع ACTIVE قائم بعد إثبات PIN؛ true عند اعتماد تبديل الصف. */
+    fun lockClip(id: Long, pin: CharArray): Boolean =
+        throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NOT_READY)
+
     fun recordAction(id: Long, action: Int): Boolean
 
     fun setPinned(id: Long, pinned: Boolean): Boolean
@@ -65,6 +69,12 @@ interface ClipVaultGate {
 
     /** الجلسة المفتوحة فقط، وإلا null. */
     fun session(): VaultSession?
+
+    /** إثبات PIN مؤقت عبر VaultManager؛ لا تنشئ Session ولا تعيد VMK. */
+    fun <T> withVerifiedPinWrapKey(
+        pin: CharArray,
+        block: (vaultId: ByteArray, pinWrapKey: ByteArray) -> T
+    ): T = throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NOT_READY)
 }
 
 /** يربط دورة حياة الخزنة بالحافظة: سحب التصاريح فور القفل وتحديث العرض عند تغير الحالة. */

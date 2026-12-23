@@ -48,4 +48,15 @@ interface SecureRowStorage {
         newFileId: ByteArray,
         metaBlob: ByteArray
     ): Boolean = false
+
+    /** انتقال ACTIVE غير المقفل إلى ACTIVE مقفل بتبديل مشروط واحد. */
+    fun replaceActiveContentAndLock(
+        id: Long,
+        expectedBodyFile: String,
+        expectedFileId: ByteArray,
+        newBodyFile: String,
+        newFileId: ByteArray,
+        metaBlob: ByteArray,
+        dekWrap: ByteArray
+    ): Boolean = false
 }

@@ -623,6 +623,186 @@ class SqliteSecureStorageInstrumentedTest {
         assertEquals("valid-tail", storage.get(eligibleId)!!.previewTail)
     }
 
+    @Test
+    fun activeContentAndLockAreReplacedTogetherAndAllOrderingFieldsRemainUnchanged() {
+        val file = File(dir(), "lock-atomic.db")
+        val storage = SqliteClipStorage(file)
+        val oldFileId = ByteArray(16) { (it + 1).toByte() }
+        val id = storage.reserveCreate(11L, oldFileId, "old-body.enc", false)
+        val oldMetaBlob = ByteArray(48) { 4 }
+        assertTrue(storage.activateCreate(id, oldMetaBlob, null))
+
+        SQLiteDatabase.openDatabase(file.path, null, SQLiteDatabase.OPEN_READWRITE).use { db ->
+            val stable = ContentValues().apply {
+                put("created_at", 1_001L)
+                put("updated_at", 2_002L)
+                put("pinned", 1)
+                put("pin_pos", 9)
+                put("last_action", 3)
+                put("last_action_at", 8_008L)
+            }
+            assertEquals(1, db.update("clips", stable, "id = ?", arrayOf(id.toString())))
+        }
+        val before = storage.getIncludingHidden(id)!!
+        val newFileId = ByteArray(16) { (it + 33).toByte() }
+        val newMetaBlob = ByteArray(64) { 9 }
+        val newWrap = ByteArray(528) { 7 }
+
+        assertTrue(
+            storage.replaceActiveContentAndLock(
+                id, "old-body.enc", oldFileId, "new-body.enc", newFileId, newMetaBlob, newWrap
+            )
+        )
+
+        val after = storage.getIncludingHidden(id)!!
+        val secure = storage.readSecure(id)!!
+        assertEquals("new-body.enc", after.bodyFile)
+        assertEquals(newFileId.joinToString("") { "%02x".format(it.toInt() and 0xFF) }, after.fileIdHex)
+        assertTrue(after.locked)
+        assertEquals(before.id, after.id)
+        assertEquals(before.createdAt, after.createdAt)
+        assertEquals(before.updatedAt, after.updatedAt)
+        assertEquals(before.pinned, after.pinned)
+        assertEquals(before.pinPos, after.pinPos)
+        assertEquals(before.lastAction, after.lastAction)
+        assertEquals(before.lastActionAt, after.lastActionAt)
+        assertTrue(newFileId.contentEquals(secure.fileId))
+        assertTrue(newMetaBlob.contentEquals(secure.metaBlob))
+        assertTrue(newWrap.contentEquals(secure.dekWrap))
+        raw(file).use { db ->
+            db.rawQuery(
+                "SELECT preview, preview_tail, content_hash, char_count, line_count, byte_count FROM clips WHERE id = ?",
+                arrayOf(id.toString())
+            ).use { cursor ->
+                assertTrue(cursor.moveToFirst())
+                assertEquals("", cursor.getString(0))
+                assertEquals("", cursor.getString(1))
+                assertEquals("", cursor.getString(2))
+                assertEquals(0, cursor.getInt(3))
+                assertEquals(0, cursor.getInt(4))
+                assertEquals(0L, cursor.getLong(5))
+            }
+        }
+        assertFalse(
+            storage.replaceActiveContentAndLock(
+                id, "old-body.enc", oldFileId, "third.enc",
+                ByteArray(16) { 1 }, ByteArray(50) { 2 }, ByteArray(528) { 3 }
+            )
+        )
+        secure.fileId?.fill(0)
+        secure.metaBlob?.fill(0)
+        secure.dekWrap?.fill(0)
+    }
+
+    @Test
+    fun activeLockTransitionRejectsStaleBodyAndBinaryFileIdAndEveryIneligibleState() {
+        fun candidate(name: String): Triple<SqliteClipStorage, Long, File> {
+            val file = File(dir(), "$name.db")
+            val storage = SqliteClipStorage(file)
+            val fileId = ByteArray(16) { (it + 1).toByte() }
+            val id = storage.reserveCreate(10L, fileId, "$name-old.enc", false)
+            assertTrue(storage.activateCreate(id, ByteArray(40) { 2 }, null))
+            return Triple(storage, id, file)
+        }
+
+        run {
+            val (storage, id, _) = candidate("stale-body")
+            val expected = storage.readSecure(id)!!.fileId!!
+            assertFalse(
+                storage.replaceActiveContentAndLock(
+                    id, "wrong-body.enc", expected, "new.enc",
+                    ByteArray(16) { 4 }, ByteArray(40) { 5 }, ByteArray(528) { 6 }
+                )
+            )
+            assertFalse(storage.get(id)!!.locked)
+            expected.fill(0)
+        }
+        run {
+            val (storage, id, _) = candidate("binary-id")
+            val expected = storage.readSecure(id)!!.fileId!!
+            val wrong = expected.copyOf().also { it[15] = (it[15].toInt() xor 1).toByte() }
+            assertFalse(
+                storage.replaceActiveContentAndLock(
+                    id, "binary-id-old.enc", wrong, "new.enc",
+                    ByteArray(16) { 4 }, ByteArray(40) { 5 }, ByteArray(528) { 6 }
+                )
+            )
+            assertFalse(storage.get(id)!!.locked)
+            expected.fill(0)
+            wrong.fill(0)
+        }
+        for (scenario in listOf("locked", "wrapped", "wrong-format", "pending-kind", "pending-state")) {
+            val (storage, id, file) = candidate(scenario)
+            SQLiteDatabase.openDatabase(file.path, null, SQLiteDatabase.OPEN_READWRITE).use { db ->
+                val values = ContentValues()
+                when (scenario) {
+                    "locked" -> values.put("locked", 1)
+                    "wrapped" -> values.put("dek_wrap", ByteArray(528) { 1 })
+                    "wrong-format" -> values.put("format_version", BodyFormat.LEGACY_UTF8)
+                    "pending-kind" -> values.put("pending_kind", PendingKind.MIGRATE)
+                    "pending-state" -> values.put("storage_state", StorageState.PENDING)
+                }
+                assertEquals(1, db.update("clips", values, "id = ?", arrayOf(id.toString())))
+            }
+            val expected = storage.readSecure(id)!!.fileId!!
+            assertFalse(
+                storage.replaceActiveContentAndLock(
+                    id, "$scenario-old.enc", expected, "new.enc",
+                    ByteArray(16) { 4 }, ByteArray(40) { 5 }, ByteArray(528) { 6 }
+                )
+            )
+            assertEquals("$scenario-old.enc", storage.getIncludingHidden(id)!!.bodyFile)
+            expected.fill(0)
+        }
+        val pendingFile = File(dir(), "unactivated-pending.db")
+        val pendingStorage = SqliteClipStorage(pendingFile)
+        val pendingFileId = ByteArray(16) { 2 }
+        val pendingId = pendingStorage.reserveCreate(10L, pendingFileId, "pending.enc", false)
+        assertFalse(
+            pendingStorage.replaceActiveContentAndLock(
+                pendingId, "pending.enc", pendingFileId, "new.enc",
+                ByteArray(16) { 4 }, ByteArray(40) { 5 }, ByteArray(528) { 6 }
+            )
+        )
+    }
+
+    @Test
+    fun anOuterSqliteRollbackRestoresAllOldLockColumnsTogether() {
+        val file = File(dir(), "lock-rollback.db")
+        val storage = SqliteClipStorage(file)
+        val oldFileId = ByteArray(16) { 4 }
+        val id = storage.reserveCreate(10L, oldFileId, "rollback-old.enc", false)
+        val oldBlob = ByteArray(40) { 3 }
+        assertTrue(storage.activateCreate(id, oldBlob, null))
+        val newFileId = ByteArray(16) { 5 }
+        val newBlob = ByteArray(48) { 6 }
+        val wrap = ByteArray(528) { 7 }
+
+        try {
+            storage.inTransaction {
+                assertTrue(
+                    storage.replaceActiveContentAndLock(
+                        id, "rollback-old.enc", oldFileId, "rollback-new.enc", newFileId, newBlob, wrap
+                    )
+                )
+                throw IllegalStateException("force outer rollback")
+            }
+            fail("the surrounding transaction should throw")
+        } catch (_: IllegalStateException) {
+            // expected
+        }
+
+        val after = storage.get(id)!!
+        val secure = storage.readSecure(id)!!
+        assertEquals("rollback-old.enc", after.bodyFile)
+        assertFalse(after.locked)
+        assertTrue(oldFileId.contentEquals(secure.fileId))
+        assertTrue(oldBlob.contentEquals(secure.metaBlob))
+        assertNull(secure.dekWrap)
+        secure.fileId?.fill(0)
+        secure.metaBlob?.fill(0)
+    }
+
     // ---------------- المستودع المشفر فوق SQLite الفعلي ----------------
 
     private class SoftDevice : EnvelopeCipher {

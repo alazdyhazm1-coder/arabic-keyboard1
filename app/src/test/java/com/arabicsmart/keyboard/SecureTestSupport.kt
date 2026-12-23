@@ -315,6 +315,46 @@ class MemorySecureStorage : ClipStorage, SecureRowStorage, ClipMigrationMaintena
 
         return true
     }
+
+    override fun replaceActiveContentAndLock(
+        id: Long,
+        expectedBodyFile: String,
+        expectedFileId: ByteArray,
+        newBodyFile: String,
+        newFileId: ByteArray,
+        metaBlob: ByteArray,
+        dekWrap: ByteArray
+    ): Boolean {
+        val row = rows[id] ?: return false
+        if (row.meta.storageState != StorageState.ACTIVE ||
+            row.meta.pendingKind != PendingKind.NONE ||
+            row.meta.formatVersion != BodyFormat.ENCRYPTED_V1 ||
+            row.meta.locked ||
+            row.dekWrap != null ||
+            row.meta.bodyFile != expectedBodyFile ||
+            row.fileId?.contentEquals(expectedFileId) != true ||
+            expectedFileId.size != 16 ||
+            newFileId.size != 16 ||
+            dekWrap.isEmpty()
+        ) return false
+
+        row.meta = row.meta.copy(
+            bodyFile = newBodyFile,
+            fileIdHex = hex(newFileId),
+            locked = true
+        )
+        row.fileId = newFileId.copyOf()
+        row.metaBlob = metaBlob.copyOf()
+        row.dekWrap = dekWrap.copyOf()
+        return true
+    }
+
+    /** Test-only corruption hook for authenticated metadata. */
+    fun setMetaBlobForTest(id: Long, blob: ByteArray): Boolean {
+        val row = rows[id] ?: return false
+        row.metaBlob = blob.copyOf()
+        return true
+    }
 }
 
 /** انقطاع محاكى (Error لا Exception كي لا تلتقطه خطوات التنظيف العادية). */

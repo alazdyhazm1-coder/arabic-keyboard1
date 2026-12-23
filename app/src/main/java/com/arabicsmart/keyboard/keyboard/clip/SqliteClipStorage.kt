@@ -762,6 +762,46 @@ class SqliteClipStorage(dbFile: File) : ClipStorage, SecureRowStorage, ClipMigra
         ) > 0
     }
 
+    /**
+     * اعتماد القفل الدائم بعبارة UPDATE واحدة داخل معاملة SQLite واحدة. bindBlob على file_id
+     * يضمن مقارنة BLOB الثنائية الفعلية، ولا تُمس أعمدة الهوية أو الترتيب أو التواريخ.
+     */
+    override fun replaceActiveContentAndLock(
+        id: Long,
+        expectedBodyFile: String,
+        expectedFileId: ByteArray,
+        newBodyFile: String,
+        newFileId: ByteArray,
+        metaBlob: ByteArray,
+        dekWrap: ByteArray
+    ): Boolean {
+        if (!db.inTransaction()) {
+            return inTransaction {
+                replaceActiveContentAndLock(
+                    id, expectedBodyFile, expectedFileId, newBodyFile, newFileId, metaBlob, dekWrap
+                )
+            }
+        }
+        if (expectedFileId.size != 16 || newFileId.size != 16 || dekWrap.isEmpty()) return false
+
+        val sql = "UPDATE clips SET body_file = ?, file_id = ?, meta_blob = ?, locked = 1, dek_wrap = ? " +
+            "WHERE id = ? AND storage_state = ? AND pending_kind = ? AND format_version = ? " +
+            "AND locked = 0 AND dek_wrap IS NULL AND body_file = ? AND file_id = ?"
+        db.compileStatement(sql).use { statement ->
+            statement.bindString(1, newBodyFile)
+            statement.bindBlob(2, newFileId)
+            statement.bindBlob(3, metaBlob)
+            statement.bindBlob(4, dekWrap)
+            statement.bindLong(5, id)
+            statement.bindLong(6, StorageState.ACTIVE.toLong())
+            statement.bindLong(7, PendingKind.NONE.toLong())
+            statement.bindLong(8, BodyFormat.ENCRYPTED_V1.toLong())
+            statement.bindString(9, expectedBodyFile)
+            statement.bindBlob(10, expectedFileId)
+            return statement.executeUpdateDelete() == 1
+        }
+    }
+
     companion object {
         const val SCHEMA_VERSION = ClipSchema.CURRENT_VERSION
 

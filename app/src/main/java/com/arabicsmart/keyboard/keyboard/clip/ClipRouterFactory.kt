@@ -4,6 +4,7 @@ import android.content.Context
 import android.os.SystemClock
 import com.arabicsmart.keyboard.vault.VaultManager
 import com.arabicsmart.keyboard.vault.VaultSession
+import com.arabicsmart.keyboard.vault.KeystoreClipDekRecoveryKey
 import com.arabicsmart.keyboard.vault.VaultAccessTokenRejectedException
 import com.arabicsmart.keyboard.vault.VaultSessionAccessToken
 
@@ -13,6 +14,31 @@ internal class VaultClipGate(private val vault: VaultManager) : ClipVaultGate {
     override fun encryptionStarted(): Boolean = vault.exists()
 
     override fun session(): VaultSession? = vault.currentSession()
+
+    override fun <T> withVerifiedPinWrapKey(
+        pin: CharArray,
+        block: (vaultId: ByteArray, pinWrapKey: ByteArray) -> T
+    ): T = vault.withVerifiedPinWrapKey(pin, block)
+}
+
+/** موفر قابل للاختبار لمفتاح الاسترداد الحالي؛ لا يبدّل alias قائمًا ولا ينشئ بديلًا عند تلفه. */
+internal interface ClipDekRecoveryKeyProvider {
+    fun exists(): Boolean
+    fun create()
+    fun createEnvelope(dek: ByteArray, pinWrapKey: ByteArray, vaultId: ByteArray, clipId: Long): ByteArray
+}
+
+internal class AndroidClipDekRecoveryKeyProvider(
+    private val key: KeystoreClipDekRecoveryKey = KeystoreClipDekRecoveryKey()
+) : ClipDekRecoveryKeyProvider {
+    override fun exists(): Boolean = key.exists()
+    override fun create() = key.create()
+    override fun createEnvelope(
+        dek: ByteArray,
+        pinWrapKey: ByteArray,
+        vaultId: ByteArray,
+        clipId: Long
+    ): ByteArray = key.createEnvelope(dek, pinWrapKey, vaultId, clipId)
 }
 
 /**
@@ -56,7 +82,9 @@ internal object ClipRouterFactory {
         val legacy = ClipRepository(storage, bodies, hash, clock, authority, enc)
         val secure = SecureClipRepository(storage, storage, bodies, enc, authority, hash, clock)
 
-        return ClipOperationRouter(storage, legacy, secure, bodies, VaultClipGate(vault))
+        return ClipOperationRouter(
+            storage, legacy, secure, bodies, VaultClipGate(vault), AndroidClipDekRecoveryKeyProvider()
+        )
     }
 }
 

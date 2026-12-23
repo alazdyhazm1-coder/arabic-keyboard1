@@ -35,6 +35,15 @@ object SecurePoints {
     const val UPD_AFTER_VERIFY = "upd_after_verify"
     const val UPD_AFTER_SWAP = "upd_after_swap"
 
+    const val LOCK_AFTER_TEMP_WRITE = "lock_after_temp_write"
+    const val LOCK_AFTER_COMMIT = "lock_after_commit"
+    const val LOCK_AFTER_VERIFY = "lock_after_verify"
+    const val LOCK_AFTER_META = "lock_after_meta"
+    const val LOCK_AFTER_SWAP = "lock_after_swap"
+    val LOCK_POINTS = listOf(
+        LOCK_AFTER_TEMP_WRITE, LOCK_AFTER_COMMIT, LOCK_AFTER_VERIFY, LOCK_AFTER_META, LOCK_AFTER_SWAP
+    )
+
     val UPDATE_POINTS = listOf(UPD_AFTER_TEMP_WRITE, UPD_AFTER_COMMIT, UPD_AFTER_VERIFY, UPD_AFTER_SWAP)
 
     val CREATE_POINTS = listOf(AFTER_RESERVE, AFTER_TEMP_WRITE, AFTER_COMMIT, AFTER_VERIFY, AFTER_META, AFTER_ACTIVATE)
@@ -722,6 +731,236 @@ class SecureClipRepository(
      * دمج المقطع المعدَّل في المقطع المطابق: حذف المعدَّل ورفع المطابق إلى المقدمة في معاملة واحدة (المثبّت يبقى
      * مثبتًا ويصير أول المثبتة، وغير المثبّت يصير أول غير المثبتة). أي فشل يتراجع كله.
      */
+    /**
+     * يقفل مقطع ACTIVE قائمًا بإعادة تشفيره تحت DEK مستقل. لا يبدأ مسار ترحيل ولا يغيّر
+     * LEGACY/PENDING. يصدر السياق قبل PIN ويُعاد فحصه داخل معاملة اعتماد الصف.
+     */
+    internal fun lockActiveClip(
+        id: Long,
+        session: VaultSession,
+        context: ClipOperationContext,
+        material: LockMaterial
+    ): Boolean {
+        val initial = storage.getIncludingHidden(id) ?: return false
+        if (initial.storageState != StorageState.ACTIVE ||
+            initial.pendingKind != PendingKind.NONE ||
+            initial.formatVersion != BodyFormat.ENCRYPTED_V1 ||
+            initial.locked
+        ) return false
+
+        val oldRow = rows.readSecure(id) ?: return false
+        val oldFileId = oldRow.fileId
+        val oldBlob = oldRow.metaBlob
+        if (oldFileId == null || oldBlob == null) {
+            oldFileId?.fill(0)
+            oldBlob?.fill(0)
+            oldRow.dekWrap?.fill(0)
+            return false
+        }
+        if (oldFileId.size != 16 || oldRow.dekWrap != null ||
+            initial.fileIdHex != fileIdHex(oldFileId) ||
+            material.dek.size != ClipDekEnvelope.DEK_BYTES
+        ) {
+            oldFileId.fill(0)
+            oldBlob.fill(0)
+            oldRow.dekWrap?.fill(0)
+            return false
+        }
+
+        // تحقق من بنية الغلاف وهويته قبل أي كتابة. يتحقق Router أيضًا من PIN-wrap نفسه
+        // بمفتاح الإثبات، فلا يصل إلى المستودع إلا غلاف أنشأه مسار المصادقة لهذه الهوية.
+        val parsed = try {
+            ClipDekEnvelope.parse(material.dekWrap)
+        } catch (_: Exception) {
+            oldFileId.fill(0)
+            oldBlob.fill(0)
+            oldRow.dekWrap?.fill(0)
+            return false
+        }
+        val envelopeMatches = try {
+            parsed.clipId == id &&
+                java.security.MessageDigest.isEqual(parsed.vaultId, session.vaultId)
+        } finally {
+            parsed.vaultId.fill(0)
+            parsed.pinWrap.fill(0)
+            parsed.recoveryWrap.fill(0)
+        }
+        if (!envelopeMatches) {
+            oldFileId.fill(0)
+            oldBlob.fill(0)
+            oldRow.dekWrap?.fill(0)
+            return false
+        }
+
+        var plainBytes: ByteArray? = null
+        var newBlob: ByteArray? = null
+        var newFileId: ByteArray? = null
+        val newBodyFile = enc.newFileName()
+        var swapped = false
+
+        try {
+            val oldKeys = authority.openKeys(initial, session)
+            oldKeys.use { old ->
+                val oldPlain = try {
+                    ClipMetaCodec.open(oldBlob, old.metaKey, id, oldFileId)
+                } catch (_: Exception) {
+                    return false
+                }
+
+                val oldHeader = enc.peekHeader(initial.bodyFile) ?: return false
+                if (oldHeader.clipId != id ||
+                    oldHeader.fileIdHex != fileIdHex(oldFileId) ||
+                    !oldHeader.sizeConsistent
+                ) return false
+
+                val originalBytes = try {
+                    enc.open(initial.bodyFile, id, old.wrapper).use { source ->
+                        if (source.length < 0L ||
+                            source.length > ClipLimits.MAX_CODE_POINTS.toLong() * 4L ||
+                            source.length > Int.MAX_VALUE.toLong()
+                        ) return false
+                        ClipStreams.readRange(source, 0L, source.length) { false } ?: return false
+                    }
+                } catch (_: Exception) {
+                    return false
+                }
+                plainBytes = originalBytes
+
+                val text = try {
+                    Utf8.decodeStrict(originalBytes, 0, originalBytes.size)
+                } catch (_: Exception) {
+                    return false
+                }
+                if (!text.toByteArray(Charsets.UTF_8).contentEquals(originalBytes)) return false
+
+                val stats = ClipLimits.statsOf(text)
+                val oldHash = SecureContentHasher.hash(old.hashKey, text)
+                val expectedPlain = metaOf(text, stats, oldHash)
+                if (oldHash != oldPlain.contentHash ||
+                    stats.lines != oldPlain.lineCount ||
+                    stats.codePoints != oldPlain.charCount ||
+                    stats.bytes != oldPlain.byteCount ||
+                    (initial.lineCount != 0 && stats.lines != initial.lineCount) ||
+                    (initial.charCount != 0 && stats.codePoints != initial.charCount) ||
+                    expectedPlain.preview != oldPlain.preview ||
+                    expectedPlain.previewTail != oldPlain.previewTail
+                ) return false
+
+                if (!old.isValid() || !session.isOpen) return false
+
+                val freshFileId = randomBytes(16)
+                if (freshFileId.contentEquals(oldFileId)) {
+                    freshFileId[0] = (freshFileId[0].toInt() xor 0x01).toByte()
+                }
+                newFileId = freshFileId
+
+                val freshKeys = authority.keysForNew(id, session, material.dek)
+                freshKeys.use { fresh ->
+                    val newHash = SecureContentHasher.hash(fresh.hashKey, text)
+                    val newPlain = metaOf(text, stats, newHash)
+
+                    enc.writeTemp(newBodyFile, id, freshFileId, originalBytes, fresh.wrapper)
+                    hook.at(SecurePoints.LOCK_AFTER_TEMP_WRITE)
+
+                    enc.commit(newBodyFile)
+                    hook.at(SecurePoints.LOCK_AFTER_COMMIT)
+
+                    val newHeader = enc.peekHeader(newBodyFile)
+                        ?: throw CryptoException("new encrypted body header is missing")
+                    if (newHeader.clipId != id ||
+                        newHeader.fileIdHex != fileIdHex(freshFileId) ||
+                        newHeader.plainLength != originalBytes.size.toLong() ||
+                        !newHeader.sizeConsistent
+                    ) throw CryptoException("new encrypted body header does not match the locked row")
+
+                    verifyFile(newBodyFile, id, fresh.wrapper, originalBytes)
+                    hook.at(SecurePoints.LOCK_AFTER_VERIFY)
+
+                    val sealedMeta = ClipMetaCodec.seal(newPlain, fresh.metaKey, id, freshFileId, random)
+                    newBlob = sealedMeta
+                    val reopened = ClipMetaCodec.open(sealedMeta, fresh.metaKey, id, freshFileId)
+                    if (reopened.preview != newPlain.preview ||
+                        reopened.previewTail != newPlain.previewTail ||
+                        reopened.lineCount != newPlain.lineCount ||
+                        reopened.charCount != newPlain.charCount ||
+                        reopened.byteCount != newPlain.byteCount ||
+                        reopened.contentHash != newPlain.contentHash
+                    ) throw IllegalStateException("new encrypted metadata verification failed")
+                    hook.at(SecurePoints.LOCK_AFTER_META)
+
+                    if (!old.isValid() || !fresh.isValid() || !session.isOpen) {
+                        throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NO_SESSION)
+                    }
+
+                    val committed = withStorageMutation { changed ->
+                        val current = storage.getIncludingHidden(id)
+                        val secureNow = rows.readSecure(id)
+                        try {
+                            if (current == null || current != initial ||
+                                current.storageState != StorageState.ACTIVE ||
+                                current.pendingKind != PendingKind.NONE ||
+                                current.formatVersion != BodyFormat.ENCRYPTED_V1 ||
+                                current.locked ||
+                                current.bodyFile != initial.bodyFile ||
+                                secureNow == null ||
+                                secureNow.fileId?.contentEquals(oldFileId) != true ||
+                                secureNow.metaBlob?.contentEquals(oldBlob) != true ||
+                                secureNow.dekWrap != null
+                            ) {
+                                false
+                            } else {
+                                context.withAuthorizedEffect(authority, id, ClipAccessOperation.EDIT) {
+                                    rows.replaceActiveContentAndLock(
+                                        id,
+                                        initial.bodyFile,
+                                        oldFileId,
+                                        newBodyFile,
+                                        freshFileId,
+                                        sealedMeta,
+                                        material.dekWrap
+                                    ).also { replaced ->
+                                        if (replaced) changed(id)
+                                    }
+                                }
+                            }
+                        } finally {
+                            secureNow?.fileId?.fill(0)
+                            secureNow?.metaBlob?.fill(0)
+                            secureNow?.dekWrap?.fill(0)
+                        }
+                    }
+                    if (!committed) throw IllegalStateException("active row changed before lock commit")
+                    swapped = true
+                    hook.at(SecurePoints.LOCK_AFTER_SWAP)
+                }
+            }
+        } catch (_: ClipAccessDeniedException) {
+            if (!swapped) {
+                ClipReconcileExecutor.quietly { enc.deleteTemp(newBodyFile) }
+                ClipReconcileExecutor.quietly { enc.delete(newBodyFile) }
+                return false
+            }
+        } catch (_: Exception) {
+            if (!swapped) {
+                ClipReconcileExecutor.quietly { enc.deleteTemp(newBodyFile) }
+                ClipReconcileExecutor.quietly { enc.delete(newBodyFile) }
+                return false
+            }
+        } finally {
+            plainBytes?.fill(0)
+            oldFileId.fill(0)
+            oldBlob.fill(0)
+            oldRow.dekWrap?.fill(0)
+            newBlob?.fill(0)
+            newFileId?.fill(0)
+        }
+
+        if (!swapped) return false
+        // بعد اعتماد الصف فقط. فشل حذف القديم يتركه يتيمًا للمصالحة ولا يعيد القفل.
+        ClipReconcileExecutor.quietly { enc.delete(initial.bodyFile) }
+        return true
+    }
+
     private fun mergeInto(
         editedId: Long,
         edited: ClipMeta,

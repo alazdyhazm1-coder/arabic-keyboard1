@@ -4,6 +4,10 @@ import com.arabicsmart.keyboard.clip.ClipAccessAuthority
 import com.arabicsmart.keyboard.clip.ClipAccessDeniedException
 import com.arabicsmart.keyboard.clip.ClipAccessOperation
 import com.arabicsmart.keyboard.clip.ClipOperationStart
+import com.arabicsmart.keyboard.clip.ClipDekEnvelope
+import com.arabicsmart.keyboard.clip.ClipDekRecoveryKeyProvider
+import com.arabicsmart.keyboard.clip.ClipStreams
+import com.arabicsmart.keyboard.clip.ClipMetaCodec
 import com.arabicsmart.keyboard.clip.ClipAction
 import com.arabicsmart.keyboard.clip.ClipBodyFiles
 import com.arabicsmart.keyboard.clip.ClipHasher
@@ -26,11 +30,13 @@ import com.arabicsmart.keyboard.clip.UpdateResult
 import com.arabicsmart.keyboard.vault.PinAttemptGuard
 import com.arabicsmart.keyboard.vault.VaultCore
 import com.arabicsmart.keyboard.vault.VaultError
+import com.arabicsmart.keyboard.vault.VaultException
 import com.arabicsmart.keyboard.vault.VaultSession
 import com.arabicsmart.keyboard.vault.VaultSessionAccessToken
 import java.io.File
 import java.io.IOException
 import java.security.SecureRandom
+import java.security.KeyPairGenerator
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -75,6 +81,8 @@ class ClipOperationRouterTest {
         var onSessionChanged: ((VaultSession?, Long) -> Unit)? = null
 
         var started = false
+        val pinWrapKey = ByteArray(32) { (it * 7 + 3).toByte() }
+        var pinProofCalls = 0
 
         var current: VaultSession?
             get() = synchronized(sessionLock) { currentSession }
@@ -92,6 +100,26 @@ class ClipOperationRouterTest {
         override fun encryptionStarted(): Boolean = started
 
         override fun session(): VaultSession? = snapshot().session
+
+        override fun <T> withVerifiedPinWrapKey(
+            pin: CharArray,
+            block: (vaultId: ByteArray, pinWrapKey: ByteArray) -> T
+        ): T {
+            pinProofCalls++
+            val active = snapshot().session
+                ?: throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NO_SESSION)
+            if (!pin.contentEquals("123456".toCharArray())) {
+                throw VaultException(VaultError.WRONG_PIN, "wrong PIN")
+            }
+            val vaultIdCopy = active.vaultId.copyOf()
+            val keyCopy = pinWrapKey.copyOf()
+            return try {
+                block(vaultIdCopy, keyCopy)
+            } finally {
+                vaultIdCopy.fill(0)
+                keyCopy.fill(0)
+            }
+        }
     }
 
     /**
@@ -158,6 +186,33 @@ class ClipOperationRouterTest {
         }
     }
 
+    private class FakeRecoveryKeyProvider : ClipDekRecoveryKeyProvider {
+        var present = false
+        var createCalls = 0
+        var corruptEnvelope = false
+        private val publicKey by lazy {
+            KeyPairGenerator.getInstance("RSA").apply { initialize(2048) }.generateKeyPair().public
+        }
+
+        override fun exists(): Boolean = present
+
+        override fun create() {
+            if (present) throw VaultException(VaultError.ALREADY_INITIALIZED, "already exists")
+            createCalls++
+            present = true
+        }
+
+        override fun createEnvelope(
+            dek: ByteArray,
+            pinWrapKey: ByteArray,
+            vaultId: ByteArray,
+            clipId: Long
+        ): ByteArray {
+            if (corruptEnvelope) return byteArrayOf(1, 2, 3)
+            return ClipDekEnvelope.create(dek, pinWrapKey, publicKey, vaultId, clipId)
+        }
+    }
+
     private inner class Fixture(hook: StepHook = StepHook.NONE) {
         val root: File = tmp.newFolder()
         var now: Long = System.currentTimeMillis()
@@ -170,7 +225,8 @@ class ClipOperationRouterTest {
         val hasher = ClipHasher(ByteArray(32) { 3 })
         val legacy = ClipRepository(storage, bodies, { hasher.hash(it) }, { now }, authority, enc)
         val secure = SecureClipRepository(storage, storage, bodies, enc, authority, { hasher.hash(it) }, { now }, random, hook)
-        val router = ClipOperationRouter(storage, legacy, secure, bodies, gate)
+        val recovery = FakeRecoveryKeyProvider()
+        val router = ClipOperationRouter(storage, legacy, secure, bodies, gate, recovery)
 
         fun start(withSession: Boolean = true) {
             gate.started = true
@@ -431,6 +487,149 @@ class ClipOperationRouterTest {
         f.gate.current = null
 
         assertTrue(f.router.snapshot().items.isEmpty())
+    }
+
+    @Test
+    fun lockingAnActiveClipRoutesThroughVerifiedPinAndStoresANewIndependentDek() {
+        val f = Fixture()
+        f.start()
+        val text = "router lock secret marker\nثان"
+        val id = saved(f.router.saveFromEditor(text))
+        val before = f.storage.get(id)!!
+
+        val pin = "123456".toCharArray()
+        assertTrue(f.router.lockClip(id, pin))
+
+        val after = f.storage.get(id)!!
+        val row = f.storage.readSecure(id)!!
+        assertTrue(after.locked)
+        assertEquals(StorageState.ACTIVE, after.storageState)
+        assertEquals(before.id, after.id)
+        assertEquals(before.createdAt, after.createdAt)
+        assertEquals(before.updatedAt, after.updatedAt)
+        assertEquals(before.pinned, after.pinned)
+        assertEquals(before.pinPos, after.pinPos)
+        assertEquals(before.lastAction, after.lastAction)
+        assertEquals(before.lastActionAt, after.lastActionAt)
+        assertTrue(f.recovery.present)
+        assertEquals(1, f.recovery.createCalls)
+        assertEquals(1, f.gate.pinProofCalls)
+        assertTrue(pin.all { it == '\u0000' })
+        assertFalse(anyFileContains(f.root, text))
+        assertEquals(
+            ClipAccessDeniedException.Reason.NO_GRANT,
+            denied { f.router.readText(id) }
+        )
+
+        val dek = ClipDekEnvelope.openForPin(row.dekWrap!!, f.gate.pinWrapKey, session.vaultId, id)
+        try {
+            f.authority.keysForNew(id, session, dek).use { fresh ->
+                f.enc.open(after.bodyFile, id, fresh.wrapper).use { source ->
+                    val bytes = ClipStreams.readRange(source, 0L, source.length) { false }!!
+                    assertEquals(text, String(bytes, Charsets.UTF_8))
+                    bytes.fill(0)
+                }
+                ClipMetaCodec.open(row.metaBlob!!, fresh.metaKey, id, row.fileId!!)
+            }
+            try {
+                f.enc.open(after.bodyFile, id, session.keyWrapper()).use { source ->
+                    ClipStreams.readRange(source, 0L, source.length) { false }
+                }
+                fail("the old VMK wrapper must not open the locked body")
+            } catch (_: Exception) {
+                // expected
+            }
+        } finally {
+            dek.fill(0)
+            row.fileId?.fill(0)
+            row.metaBlob?.fill(0)
+            row.dekWrap?.fill(0)
+        }
+    }
+
+    @Test
+    fun lockRequiresSessionBeforePinAndRejectsLegacyWithoutCallingPinProof() {
+        val f = Fixture()
+        val legacy = f.legacyClip("legacy cannot be locked")
+        f.start(withSession = false)
+        val pin = "123456".toCharArray()
+        assertEquals(
+            ClipAccessDeniedException.Reason.NO_SESSION,
+            denied { f.router.lockClip(legacy, pin) }
+        )
+        assertEquals(0, f.gate.pinProofCalls)
+        assertTrue(pin.all { it == '\u0000' })
+
+        f.start()
+        val legacyPin = "123456".toCharArray()
+        assertFalse(f.router.lockClip(legacy, legacyPin))
+        assertEquals(0, f.gate.pinProofCalls)
+        assertTrue(legacyPin.all { it == '\u0000' })
+    }
+
+    @Test
+    fun missingRecoveryAliasIsNotRecreatedWhenLockedClipsAlreadyDependOnIt() {
+        val f = Fixture()
+        f.start()
+        val lockedDek = ByteArray(32) { 8 }
+        val locked = f.secure.createClip(
+            "existing locked", session,
+            com.arabicsmart.keyboard.clip.LockMaterial(lockedDek, ByteArray(60) { 2 })
+        )
+        assertTrue(locked is com.arabicsmart.keyboard.clip.SecureSaveResult.Saved)
+        val target = saved(f.router.saveFromEditor("new target"))
+        val pin = "123456".toCharArray()
+
+        try {
+            f.router.lockClip(target, pin)
+            fail("missing key with dependent locked clips must be rejected")
+        } catch (error: VaultException) {
+            assertEquals(VaultError.KEY_MISSING, error.error)
+        }
+        assertEquals(0, f.recovery.createCalls)
+        assertFalse(f.storage.get(target)!!.locked)
+        assertTrue(pin.all { it == '\u0000' })
+    }
+
+    @Test
+    fun anExistingButInvalidRecoveryAliasIsNeverSilentlyReplaced() {
+        val f = Fixture()
+        f.start()
+        val target = saved(f.router.saveFromEditor("target with damaged alias"))
+        f.recovery.present = true
+        f.recovery.corruptEnvelope = true
+        val pin = "123456".toCharArray()
+
+        try {
+            f.router.lockClip(target, pin)
+            fail("corrupt existing alias output must be rejected")
+        } catch (error: VaultException) {
+            assertEquals(VaultError.ENVELOPE_CORRUPT, error.error)
+        }
+        assertEquals(0, f.recovery.createCalls)
+        assertFalse(f.storage.get(target)!!.locked)
+        assertTrue(f.enc.exists(f.storage.get(target)!!.bodyFile))
+        assertTrue(f.tmpFiles().isEmpty())
+        assertTrue(pin.all { it == '\u0000' })
+    }
+
+    @Test
+    fun wrongPinDoesNotCreateOrLockAndTheSuppliedPinBufferIsWiped() {
+        val f = Fixture()
+        f.start()
+        val id = saved(f.router.saveFromEditor("wrong PIN should not lock"))
+        val before = f.storage.get(id)!!
+        val pin = "000000".toCharArray()
+        try {
+            f.router.lockClip(id, pin)
+            fail("wrong PIN must be rejected")
+        } catch (error: VaultException) {
+            assertEquals(VaultError.WRONG_PIN, error.error)
+        }
+        assertEquals(before, f.storage.get(id))
+        assertFalse(f.recovery.present)
+        assertEquals(0, f.recovery.createCalls)
+        assertTrue(pin.all { it == '\u0000' })
     }
 
     // ---------------- العرض ----------------
