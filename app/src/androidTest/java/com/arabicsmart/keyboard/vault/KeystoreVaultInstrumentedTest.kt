@@ -475,6 +475,8 @@ class KeystoreVaultInstrumentedTest {
     @Test
     fun clipDekRecoveryEnvelopeCreationNeedsNoAuthenticationButPrivateRewrapDoes() {
         requireRecoveryLockScreen()
+        // قد يمنح locksettings set-pin رمز مصادقة؛ انتظر انتهاء نافذته قبل اختبار رفض العملية الخاصة.
+        Thread.sleep(32_000L)
         val recovery = recoveryKey()
 
         // إنشاء زوج المفاتيح وقراءة مقبض الخاص/خصائصه لا ينفذان عملية RSA خاصة.
