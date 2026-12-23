@@ -24,7 +24,8 @@ internal object ClipRouterFactory {
     fun create(
         context: Context,
         onVaultStateChanged: () -> Unit = {},
-        onVaultLocked: () -> Unit = {}
+        onVaultLocked: () -> Unit = {},
+        rotationGate: ClipDekRotationGate? = null
     ): ClipOperationRouter {
         val app = context.applicationContext
         val root = ClipPaths.root(app)
@@ -38,7 +39,8 @@ internal object ClipRouterFactory {
         val clock: () -> Long = { System.currentTimeMillis() }
         val vault = VaultManager.get(app)
         val accessClock: () -> Long = { SystemClock.elapsedRealtime() }
-        val authority = ClipAccessAuthority(accessClock, VaultManagerClipAccessGuard(vault), storage)
+        val authority = ClipAccessAuthority(accessClock, VaultManagerClipAccessGuard(vault), storage, storage::get, rotationGate)
+        rotationGate?.attachRevoker(authority::revokeAll)
         ClipVaultLifecycleBinding(
             registerLock = vault::addLockListener,
             registerState = vault::addStateListener,

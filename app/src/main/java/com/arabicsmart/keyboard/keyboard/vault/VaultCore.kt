@@ -17,6 +17,27 @@ import java.security.SecureRandom
  *
  * الاشتقاق (PBKDF2) ثقيل عمدًا: على المستدعي تنفيذ هذه الدوال على منفّذ خلفي لا على خيط الواجهة.
  */
+
+/** نوع انتقال PIN الذي يحدد مصدر مفتاح إعادة تغليف DEK. */
+enum class PinRotationMode { CHANGE, RESET }
+
+/** حد التكامل بين VaultCore ومنسق أغلفة DEK؛ لا تستقبل الواجهة VMK أو DEK. */
+interface PinEnvelopeRotationCoordinator {
+    /** استرداد سجل سابق قبل أي عملية PIN أو منح وصول للمقاطع. false تعني حالة غير محسومة. */
+    fun recover(currentPinEnvelope: ByteArray?): Boolean
+
+    /** يجهّز أغلفة DEK أولًا ثم يستدعي commitVaultEnvelope كنقطة تبديل PIN الفعلية. */
+    fun rotate(
+        sourcePinEnvelope: ByteArray,
+        targetPinEnvelope: ByteArray,
+        vaultId: ByteArray,
+        oldPinWrapKey: ByteArray?,
+        newPinWrapKey: ByteArray,
+        mode: PinRotationMode,
+        commitVaultEnvelope: () -> Unit
+    )
+}
+
 class VaultCore(
     private val store: VaultStore,
     private val pepper: HmacKey,
@@ -143,7 +164,7 @@ class VaultCore(
      * تغيير الرقم مع معرفة القديم: يفتح بالقديم (يُحسب كمحاولة)، ثم ملح جديد وغلاف جديد، يتحقق من فتحه
      * ومطابقة VMK، ثم يستبدل غلاف الرقم فقط بكتابة ذرية ويُبقي غلاف الجهاز. لا يُعاد تشفير أي محتوى.
      */
-    fun changePin(oldPin: CharArray, newPin: CharArray) {
+    fun changePin(oldPin: CharArray, newPin: CharArray, pinRotation: PinEnvelopeRotationCoordinator? = null) {
         try {
             requireValidPin(oldPin)
             requireValidPin(newPin)
@@ -161,7 +182,41 @@ class VaultCore(
                 val newBlob = buildPinEnvelope(parsed.vaultId, vmk, newPin)
 
                 verifyPinEnvelope(newBlob, newPin, vmk)
-                write(record.withPinEnvelope(newBlob))
+                if (pinRotation == null) {
+                    write(record.withPinEnvelope(newBlob))
+                } else {
+                    val oldParams = parsed.kdf
+                        ?: throw VaultException(VaultError.ENVELOPE_CORRUPT, "missing source PIN KDF params")
+                    val newParams = VaultEnvelope.parse(newBlob).kdf
+                        ?: throw VaultException(VaultError.ENVELOPE_CORRUPT, "missing target PIN KDF params")
+                    val oldPinWrapKey = kdf.deriveWrapKey(oldPin, oldParams)
+                    var newPinWrapKey: ByteArray? = null
+                    var sourceEnvelope: ByteArray? = null
+                    var targetEnvelope: ByteArray? = null
+                    var vaultId: ByteArray? = null
+                    try {
+                        newPinWrapKey = kdf.deriveWrapKey(newPin, newParams)
+                        sourceEnvelope = record.pinEnvelope.copyOf()
+                        targetEnvelope = newBlob.copyOf()
+                        vaultId = parsed.vaultId.copyOf()
+                        pinRotation.rotate(
+                            checkNotNull(sourceEnvelope),
+                            checkNotNull(targetEnvelope),
+                            checkNotNull(vaultId),
+                            oldPinWrapKey,
+                            checkNotNull(newPinWrapKey),
+                            PinRotationMode.CHANGE
+                        ) {
+                            write(record.withPinEnvelope(newBlob))
+                        }
+                    } finally {
+                        sourceEnvelope?.fill(0)
+                        targetEnvelope?.fill(0)
+                        vaultId?.fill(0)
+                        oldPinWrapKey.fill(0)
+                        newPinWrapKey?.fill(0)
+                    }
+                }
             } finally {
                 vmk.fill(0)
             }
@@ -176,7 +231,7 @@ class VaultCore(
      * يعيد إنشاء Pepper ومفتاح التوثيق إن فُقدا (استعادة صريحة فقط)، يبني غلاف رقم جديدًا ويتحقق منه
      * ثم يستبدل القديم ذريًا ويصفّر المحاولات. VMK لا يتغير ولا يُعاد تشفير شيء.
      */
-    fun resetPin(deviceCipher: EnvelopeCipher, newPin: CharArray): VaultSession {
+    fun resetPin(deviceCipher: EnvelopeCipher, newPin: CharArray, pinRotation: PinEnvelopeRotationCoordinator? = null): VaultSession {
         try {
             requireValidPin(newPin)
 
@@ -194,7 +249,33 @@ class VaultCore(
                 val newBlob = buildPinEnvelope(deviceParsed.vaultId, vmk, newPin)
 
                 verifyPinEnvelope(newBlob, newPin, vmk)
-                write(record.withPinEnvelope(newBlob))
+                if (pinRotation == null) {
+                    write(record.withPinEnvelope(newBlob))
+                } else {
+                    val newParams = VaultEnvelope.parse(newBlob).kdf
+                        ?: throw VaultException(VaultError.ENVELOPE_CORRUPT, "missing target PIN KDF params")
+                    val newPinWrapKey = kdf.deriveWrapKey(newPin, newParams)
+                    val sourceEnvelope = record.pinEnvelope.copyOf()
+                    val targetEnvelope = newBlob.copyOf()
+                    val vaultId = deviceParsed.vaultId.copyOf()
+                    try {
+                        pinRotation.rotate(
+                            sourceEnvelope,
+                            targetEnvelope,
+                            vaultId,
+                            null,
+                            newPinWrapKey,
+                            PinRotationMode.RESET
+                        ) {
+                            write(record.withPinEnvelope(newBlob))
+                        }
+                    } finally {
+                        sourceEnvelope.fill(0)
+                        targetEnvelope.fill(0)
+                        vaultId.fill(0)
+                        newPinWrapKey.fill(0)
+                    }
+                }
                 guard.recordSuccess()
 
                 return VaultSession(vmk.copyOf(), deviceParsed.vaultId)
@@ -207,6 +288,11 @@ class VaultCore(
     }
 
     // ---------------- داخلي ----------------
+
+    /** نسخة من غلاف PIN الفعلي لاسترداد سجل تدوير بعد بدء العملية/التطبيق. */
+    fun currentPinEnvelope(): ByteArray? = readRaw()?.let { raw ->
+        decodeRecord(raw).pinEnvelope.copyOf()
+    }
 
     private fun requireValidPin(pin: CharArray) {
         if (!PinKdf.isValidPin(pin)) {

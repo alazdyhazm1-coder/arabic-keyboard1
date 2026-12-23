@@ -4,6 +4,10 @@ import com.arabicsmart.keyboard.vault.EnvelopeCipher
 import com.arabicsmart.keyboard.vault.HmacKey
 import com.arabicsmart.keyboard.vault.PinAttemptGuard
 import com.arabicsmart.keyboard.vault.VaultCore
+import com.arabicsmart.keyboard.vault.PinEnvelopeRotationCoordinator
+import com.arabicsmart.keyboard.vault.PinRotationMode
+import com.arabicsmart.keyboard.vault.PinKdf
+import com.arabicsmart.keyboard.vault.VaultEnvelope
 import com.arabicsmart.keyboard.vault.VaultError
 import com.arabicsmart.keyboard.vault.VaultException
 import com.arabicsmart.keyboard.vault.VaultRecord
@@ -717,6 +721,102 @@ class VaultCoreTest {
         assertEquals(null, store.data)
         assertEquals(0, store.writes)
         assertTrue(p.all { it == '\u0000' })
+    }
+    @Test
+    fun changePinCoordinatorReceivesActualSourceAndTargetKdfKeysBeforeVaultWrite() {
+        val vault = core()
+        val originalSession = setupVault(vault)
+        val oldPin = pin()
+        val newPin = pin("246810")
+        val sourceRecord = checkNotNull(store.data).copyOf()
+        var coordinatorEntered = false
+        var committed = false
+
+        val coordinator = object : PinEnvelopeRotationCoordinator {
+            override fun recover(currentPinEnvelope: ByteArray?): Boolean = true
+
+            override fun rotate(
+                sourcePinEnvelope: ByteArray,
+                targetPinEnvelope: ByteArray,
+                vaultId: ByteArray,
+                oldPinWrapKey: ByteArray?,
+                newPinWrapKey: ByteArray,
+                mode: PinRotationMode,
+                commitVaultEnvelope: () -> Unit
+            ) {
+                coordinatorEntered = true
+                assertEquals(PinRotationMode.CHANGE, mode)
+                assertNotNull(oldPinWrapKey)
+                val before = VaultRecord.decode(sourceRecord)
+                val source = VaultEnvelope.parse(sourcePinEnvelope)
+                val target = VaultEnvelope.parse(targetPinEnvelope)
+                assertArrayEquals(before.pinEnvelope, sourcePinEnvelope)
+                assertArrayEquals(source.vaultId, vaultId)
+
+                val expectedOld = PinKdf(pepper).deriveWrapKey(pin(), checkNotNull(source.kdf))
+                val expectedNew = PinKdf(pepper).deriveWrapKey(pin("246810"), checkNotNull(target.kdf))
+                try {
+                    assertArrayEquals(expectedOld, checkNotNull(oldPinWrapKey))
+                    assertArrayEquals(expectedNew, newPinWrapKey)
+                } finally {
+                    expectedOld.fill(0)
+                    expectedNew.fill(0)
+                }
+
+                assertArrayEquals(sourceRecord, checkNotNull(store.data))
+                commitVaultEnvelope()
+                committed = true
+            }
+        }
+
+        vault.changePin(oldPin, newPin, coordinator)
+
+        assertTrue(coordinatorEntered)
+        assertTrue(committed)
+        assertTrue(oldPin.all { it == '\u0000' })
+        assertTrue(newPin.all { it == '\u0000' })
+        val reopened = vault.unlockWithPin(pin("246810"))
+        assertTrue(sameVmk(originalSession, reopened))
+    }
+
+    @Test
+    fun resetPinCoordinatorUsesRecoveryModeWithoutSupplyingAnOldPinKey() {
+        val vault = core()
+        val originalSession = setupVault(vault)
+        val newPin = pin("999999")
+        var committed = false
+
+        val coordinator = object : PinEnvelopeRotationCoordinator {
+            override fun recover(currentPinEnvelope: ByteArray?): Boolean = true
+
+            override fun rotate(
+                sourcePinEnvelope: ByteArray,
+                targetPinEnvelope: ByteArray,
+                vaultId: ByteArray,
+                oldPinWrapKey: ByteArray?,
+                newPinWrapKey: ByteArray,
+                mode: PinRotationMode,
+                commitVaultEnvelope: () -> Unit
+            ) {
+                assertEquals(PinRotationMode.RESET, mode)
+                assertEquals(null, oldPinWrapKey)
+                val target = VaultEnvelope.parse(targetPinEnvelope)
+                val expected = PinKdf(pepper).deriveWrapKey(pin("999999"), checkNotNull(target.kdf))
+                try {
+                    assertArrayEquals(expected, newPinWrapKey)
+                } finally {
+                    expected.fill(0)
+                }
+                commitVaultEnvelope()
+                committed = true
+            }
+        }
+
+        val reopened = vault.resetPin(device, newPin, coordinator)
+
+        assertTrue(committed)
+        assertTrue(newPin.all { it == '\u0000' })
+        assertTrue(sameVmk(originalSession, reopened))
     }
 }
 

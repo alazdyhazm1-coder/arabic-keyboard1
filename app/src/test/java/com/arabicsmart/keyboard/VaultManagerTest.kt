@@ -14,6 +14,8 @@ import com.arabicsmart.keyboard.vault.VaultError
 import com.arabicsmart.keyboard.vault.VaultException
 import com.arabicsmart.keyboard.vault.VaultFault
 import com.arabicsmart.keyboard.vault.VaultManager
+import com.arabicsmart.keyboard.vault.PinEnvelopeRotationCoordinator
+import com.arabicsmart.keyboard.vault.PinRotationMode
 import com.arabicsmart.keyboard.vault.VaultLockLease
 import com.arabicsmart.keyboard.vault.VaultLockPreparation
 import com.arabicsmart.keyboard.vault.VaultOutcome
@@ -1644,5 +1646,43 @@ class VaultManagerTest {
 
     private companion object {
         const val PIN = "123456"
+    }
+
+    @Test
+    fun aVaultStoreWriteFollowedByUnresolvedRotationClosesTheOpenSession() {
+        val env = Env()
+        val manager = env.manager()
+        env.setup(manager)
+        var recoverCalls = 0
+
+        manager.registerPinRotationCoordinator(object : PinEnvelopeRotationCoordinator {
+            override fun recover(currentPinEnvelope: ByteArray?): Boolean {
+                recoverCalls++
+                return recoverCalls < 3
+            }
+
+            override fun rotate(
+                sourcePinEnvelope: ByteArray,
+                targetPinEnvelope: ByteArray,
+                vaultId: ByteArray,
+                oldPinWrapKey: ByteArray?,
+                newPinWrapKey: ByteArray,
+                mode: PinRotationMode,
+                commitVaultEnvelope: () -> Unit
+            ) {
+                commitVaultEnvelope()
+                throw IllegalStateException("synthetic SQLite finalization failure")
+            }
+        })
+
+        val changed = call { manager.changePin(pin(), pin("654321"), it) }
+
+        assertEquals(VaultError.CRYPTO_FAILURE, changed.error)
+        assertNull("an unresolved READY journal must not leave the old VMK session usable", manager.currentSession())
+        assertFalse(manager.isUnlocked())
+
+        val reopen = call { manager.unlock(pin("654321"), it) }
+        assertEquals(VaultError.STORE_FAILURE, reopen.error)
+        assertNull(manager.currentSession())
     }
 }

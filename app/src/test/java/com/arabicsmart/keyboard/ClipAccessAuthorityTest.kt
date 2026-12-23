@@ -3,6 +3,7 @@ package com.arabicsmart.keyboard
 import com.arabicsmart.keyboard.clip.ClipAccessAuthority
 import com.arabicsmart.keyboard.clip.ClipAccessDeniedException
 import com.arabicsmart.keyboard.clip.ClipAccessOperation
+import com.arabicsmart.keyboard.clip.ClipDekRotationGate
 import com.arabicsmart.keyboard.clip.ClipAccessTicket
 import com.arabicsmart.keyboard.clip.ClipMeta
 import com.arabicsmart.keyboard.clip.NewRow
@@ -538,5 +539,48 @@ class ClipAccessAuthorityTest {
             }
         }
         assertFalse(ran)
+    }
+
+    @Test
+    fun rotationGateRevokesExistingGrantsAndRejectsNewGrantsWithoutStorageAccess() {
+        val gate = ClipDekRotationGate()
+        val authority = ClipAccessAuthority({ 1_000L }, null, null, { null }, gate)
+        val locked = meta(locked = true)
+
+        assertFalse(authority.isAllowed(locked))
+        try {
+            authority.grantLocked(locked.id, ByteArray(32) { 7 }, 10_000L)
+            fail("rotation gate must reject new grants before startup recovery")
+        } catch (error: ClipAccessDeniedException) {
+            assertEquals(ClipAccessDeniedException.Reason.NOT_READY, error.reason)
+        }
+
+        gate.releaseAfterRecovery()
+        authority.grantLocked(locked.id, ByteArray(32) { 8 }, 10_000L)
+        assertTrue(authority.hasGrant(locked.id))
+        assertTrue(authority.isAllowed(locked))
+
+        // كائن ClipKeys سابق يحمل نسخة DEK مستقلة عن سجل المنحة؛ يجب مسحها أيضًا.
+        val issuedKeys = authority.keysForNew(locked.id, null, ByteArray(32) { 6 })
+        issuedKeys.wrapper.wrap(ByteArray(32) { 4 }, "probe".toByteArray())
+
+        gate.attachRevoker(authority::revokeAll)
+        gate.blockAndRevoke()
+
+        assertFalse(authority.hasGrant(locked.id))
+        assertFalse(issuedKeys.isValid())
+        try {
+            issuedKeys.wrapper.wrap(ByteArray(32) { 5 }, "probe".toByteArray())
+            fail("rotation revoke must wipe already-issued DEK key wrappers")
+        } catch (_: Exception) {
+            // Expected: the tracked ClipKeys instance was closed and its DEK wiped.
+        }
+        assertFalse(authority.isAllowed(locked))
+        try {
+            authority.grantLocked(locked.id, ByteArray(32) { 9 }, 10_000L)
+            fail("rotation gate must reject grants during an unresolved rotation")
+        } catch (error: ClipAccessDeniedException) {
+            assertEquals(ClipAccessDeniedException.Reason.NOT_READY, error.reason)
+        }
     }
 }

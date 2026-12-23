@@ -11,7 +11,7 @@ import java.io.File
  * (SQLiteDatabase.openOrCreateDatabase(File)) فتبقى هي وملف journal بجوارها خارج
  * مجلد databases الافتراضي، وتُدار user_version يدويًا.
  */
-class SqliteClipStorage(dbFile: File) : ClipStorage, SecureRowStorage, ClipMigrationMaintenance {
+class SqliteClipStorage(dbFile: File) : ClipStorage, SecureRowStorage, ClipMigrationMaintenance, ClipDekRotationStorage {
 
     private val databaseFile = dbFile.absoluteFile
     private val db: SQLiteDatabase = open(databaseFile)
@@ -28,6 +28,7 @@ class SqliteClipStorage(dbFile: File) : ClipStorage, SecureRowStorage, ClipMigra
                 database.execSQL(ClipSchema.CREATE_ORDER_INDEX)
                 database.execSQL(ClipSchema.CREATE_HASH_INDEX)
                 database.execSQL(ClipSchema.CREATE_STATE_INDEX)
+                for (statement in ClipSchema.CREATE_ROTATION_TABLES) database.execSQL(statement)
                 database.version = ClipSchema.CURRENT_VERSION
                 database.setTransactionSuccessful()
             } finally {
@@ -57,6 +58,20 @@ class SqliteClipStorage(dbFile: File) : ClipStorage, SecureRowStorage, ClipMigra
                         database.execSQL(statement)
                     }
                     database.version = ClipSchema.VERSION_3
+                    database.setTransactionSuccessful()
+                } finally {
+                    database.endTransaction()
+                }
+            }
+
+            if (database.version == ClipSchema.VERSION_3) {
+                // إضافة سجل تدوير DEK منفصل دون تعديل صفوف المقاطع أو عمود dek_wrap.
+                database.beginTransaction()
+                try {
+                    for (statement in ClipSchema.UPGRADE_3_TO_4) {
+                        database.execSQL(statement)
+                    }
+                    database.version = ClipSchema.VERSION_4
                     database.setTransactionSuccessful()
                 } finally {
                     database.endTransaction()
@@ -552,6 +567,173 @@ class SqliteClipStorage(dbFile: File) : ClipStorage, SecureRowStorage, ClipMigra
                 null
             }
         }
+
+    // ---------------- تدوير أغلفة DEK (C1-B1) ----------------
+
+    override fun lockedActiveRowsForRotation(): List<ClipMeta> =
+        db.rawQuery(
+            "SELECT $COLUMNS FROM clips WHERE storage_state = ? AND locked = 1 ORDER BY id",
+            arrayOf(StorageState.ACTIVE.toString())
+        ).use { cursor ->
+            buildList {
+                while (cursor.moveToNext()) add(toMeta(cursor))
+            }
+        }
+
+    override fun readSecureForRotation(clipId: Long): SecureRow? = readSecure(clipId)
+
+    override fun readDekRotationRecord(): ClipDekRotationRecord? =
+        db.rawQuery(
+            "SELECT state, source_pin_sha256, target_pin_sha256, expected_count " +
+                "FROM clip_dek_rotation WHERE id = 1",
+            null
+        ).use { cursor ->
+            if (!cursor.moveToFirst()) null else ClipDekRotationRecord(
+                state = cursor.getString(0),
+                sourcePinSha256 = cursor.getString(1),
+                targetPinSha256 = cursor.getString(2),
+                expectedCount = cursor.getInt(3)
+            )
+        }
+
+    override fun readDekRotationItems(): List<ClipDekRotationItem> =
+        db.rawQuery(
+            "SELECT clip_id, source_wrap_sha256, new_dek_wrap " +
+                "FROM clip_dek_rotation_items ORDER BY clip_id",
+            null
+        ).use { cursor ->
+            buildList {
+                while (cursor.moveToNext()) {
+                    add(
+                        ClipDekRotationItem(
+                            clipId = cursor.getLong(0),
+                            sourceWrapSha256 = cursor.getString(1),
+                            newDekWrap = cursor.getBlob(2)
+                        )
+                    )
+                }
+            }
+        }
+
+    override fun beginDekRotation(record: ClipDekRotationRecord) {
+        inTransaction {
+            if (readDekRotationRecord() != null) {
+                throw IllegalStateException("a DEK rotation journal already exists")
+            }
+            if (record.state != ClipDekPinRotationCoordinator.PREPARING || record.expectedCount <= 0) {
+                throw IllegalArgumentException("invalid initial DEK rotation record")
+            }
+            db.delete("clip_dek_rotation_items", null, null)
+            val values = ContentValues().apply {
+                put("id", 1)
+                put("state", record.state)
+                put("source_pin_sha256", record.sourcePinSha256)
+                put("target_pin_sha256", record.targetPinSha256)
+                put("expected_count", record.expectedCount)
+            }
+            db.insertOrThrow("clip_dek_rotation", null, values)
+        }
+    }
+
+    override fun insertDekRotationItem(item: ClipDekRotationItem) {
+        val record = readDekRotationRecord()
+            ?: throw IllegalStateException("DEK rotation journal is missing")
+        if (record.state != ClipDekPinRotationCoordinator.PREPARING ||
+            item.clipId <= 0L || item.sourceWrapSha256.length != 64 || item.newDekWrap.isEmpty()
+        ) {
+            throw IllegalStateException("invalid DEK rotation item")
+        }
+        val values = ContentValues().apply {
+            put("clip_id", item.clipId)
+            put("source_wrap_sha256", item.sourceWrapSha256)
+            put("new_dek_wrap", item.newDekWrap)
+        }
+        db.insertOrThrow("clip_dek_rotation_items", null, values)
+    }
+
+    override fun markDekRotationReady() {
+        inTransaction {
+            val record = readDekRotationRecord()
+                ?: throw IllegalStateException("DEK rotation journal is missing")
+            if (record.state != ClipDekPinRotationCoordinator.PREPARING) {
+                throw IllegalStateException("DEK rotation is not PREPARING")
+            }
+            val candidates = lockedActiveRowsForRotation().map { it.id }.toSet()
+            val items = readDekRotationItems()
+            val itemIds = items.map { it.clipId }.toSet()
+            if (record.expectedCount != candidates.size || items.size != record.expectedCount ||
+                itemIds.size != items.size || itemIds != candidates
+            ) {
+                throw IllegalStateException("DEK rotation items do not match locked ACTIVE clips")
+            }
+            val values = ContentValues().apply { put("state", ClipDekPinRotationCoordinator.READY) }
+            if (db.update(
+                    "clip_dek_rotation",
+                    values,
+                    "id = 1 AND state = ?",
+                    arrayOf(ClipDekPinRotationCoordinator.PREPARING)
+                ) != 1
+            ) {
+                throw IllegalStateException("cannot mark DEK rotation READY")
+            }
+        }
+    }
+
+    override fun abortDekRotation() {
+        inTransaction {
+            db.delete("clip_dek_rotation_items", null, null)
+            db.delete("clip_dek_rotation", "id = 1", null)
+        }
+    }
+
+    override fun commitDekRotationAtomically() {
+        inTransaction {
+            val record = readDekRotationRecord()
+                ?: throw IllegalStateException("DEK rotation journal is missing")
+            if (record.state != ClipDekPinRotationCoordinator.READY) {
+                throw IllegalStateException("DEK rotation journal is not READY")
+            }
+            val candidates = lockedActiveRowsForRotation().map { it.id }.toSet()
+            val items = readDekRotationItems()
+            val itemIds = items.map { it.clipId }.toSet()
+            if (record.expectedCount != candidates.size || items.size != record.expectedCount ||
+                itemIds.size != items.size || itemIds != candidates
+            ) {
+                throw IllegalStateException("DEK rotation journal is incomplete")
+            }
+
+            for (item in items) {
+                val current = readSecure(item.clipId)?.dekWrap
+                    ?: throw IllegalStateException("locked clip DEK wrap disappeared")
+                try {
+                    val currentHash = ClipDekPinRotationCoordinator.sha256Hex(current)
+                    if (currentHash != item.sourceWrapSha256) {
+                        throw IllegalStateException("locked clip DEK wrap changed during rotation")
+                    }
+                    val values = ContentValues().apply { put("dek_wrap", item.newDekWrap) }
+                    val changed = db.update(
+                        "clips",
+                        values,
+                        "id = ? AND storage_state = ? AND locked = 1",
+                        arrayOf(item.clipId.toString(), StorageState.ACTIVE.toString())
+                    )
+                    if (changed != 1) {
+                        throw IllegalStateException("locked clip disappeared during rotation")
+                    }
+                } finally {
+                    current.fill(0)
+                }
+            }
+
+            db.delete("clip_dek_rotation_items", null, null)
+            if (db.delete("clip_dek_rotation", "id = 1 AND state = ?", arrayOf(
+                    ClipDekPinRotationCoordinator.READY
+                )) != 1
+            ) {
+                throw IllegalStateException("cannot delete committed DEK rotation journal")
+            }
+        }
+    }
 
     override fun replaceActiveContent(
         id: Long,

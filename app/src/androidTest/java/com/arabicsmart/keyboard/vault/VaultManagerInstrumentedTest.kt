@@ -11,6 +11,10 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.arabicsmart.keyboard.settings.ProtectionActivity
 import com.arabicsmart.keyboard.settings.ClipEditActivity
+import com.arabicsmart.keyboard.clip.ClipDekEnvelope
+import com.arabicsmart.keyboard.clip.ClipDekPinRotationCoordinator
+import com.arabicsmart.keyboard.clip.ClipDekRotationGate
+import com.arabicsmart.keyboard.clip.SqliteClipStorage
 import com.arabicsmart.keyboard.clip.ClipDraftCoordinator
 import com.arabicsmart.keyboard.clip.ClipDraftRecord
 import com.arabicsmart.keyboard.clip.ClipDraftStore
@@ -60,12 +64,27 @@ class VaultManagerInstrumentedTest {
     private val pepperAlias = "askb_test_mgr_pepper"
     private val attemptsAlias = "askb_test_mgr_attempts"
     private val deviceAlias = "askb_test_mgr_device"
+    private val recoveryAlias = "askb_test_mgr_clip_dek_recovery"
     private val testPin = "135790"
     private var lockScreenSetByTest = false
 
     private fun pepper() = KeystoreHmacKey(pepperAlias, VaultError.PEPPER_MISSING)
     private fun attempts() = KeystoreHmacKey(attemptsAlias, VaultError.KEY_MISSING)
     private fun deviceKey(validity: Int = KeystoreDeviceKey.DEFAULT_VALIDITY_SECONDS) = KeystoreDeviceKey(deviceAlias, validity)
+
+    private fun recoveryKey() = KeystoreClipDekRecoveryKey(recoveryAlias)
+
+    private fun requireLockScreenStrict() {
+        if (!DeviceAuth.isDeviceSecure(context)) {
+            shell("locksettings set-pin $testPin")
+            lockScreenSetByTest = true
+        }
+        assertTrue("a secure lock screen is required for DEK recovery rotation", DeviceAuth.isDeviceSecure(context))
+    }
+
+    private fun authenticateStrict() {
+        shell("locksettings verify --old $testPin")
+    }
 
     /** مفتاح جهاز برمجي لاختبارات لا تحتاج قفل شاشة. */
     private class SoftDeviceProvider : DeviceKeyProvider {
@@ -94,6 +113,7 @@ class VaultManagerInstrumentedTest {
         pepper().delete()
         attempts().delete()
         deviceKey().delete()
+        recoveryKey().delete()
     }
 
     @After
@@ -101,6 +121,7 @@ class VaultManagerInstrumentedTest {
         pepper().delete()
         attempts().delete()
         deviceKey().delete()
+        recoveryKey().delete()
         clearLockScreen()
     }
 
@@ -2183,5 +2204,188 @@ class VaultManagerInstrumentedTest {
         assertEquals(pepperBefore, KeystoreHmacKey.pepper().exists())
 
         instrumentation.runOnMainSync { activity.finish() }
+    }
+
+    // ---------------- تدوير أغلفة DEK مع Android Keystore الفعلي ----------------
+
+    private data class RecoveryRotationFixture(
+        val dir: File,
+        val manager: VaultManager,
+        val device: KeystoreDeviceKey,
+        val recovery: KeystoreClipDekRecoveryKey,
+        val storage: SqliteClipStorage,
+        val gate: ClipDekRotationGate,
+        val coordinator: ClipDekPinRotationCoordinator,
+        val vaultId: ByteArray,
+        val oldPinWrapKey: ByteArray,
+        val clipDeks: Map<Long, ByteArray>,
+        val oldWraps: Map<Long, ByteArray>,
+        val recordBytes: ByteArray
+    )
+
+    private fun recoveryRotationFixture(
+        recoveryRewrap: ((ByteArray, ByteArray, ByteArray, Long) -> ByteArray)? = null
+    ): RecoveryRotationFixture {
+        requireLockScreenStrict()
+        val dir = tempDir()
+        val device = deviceKey()
+        val provider = KeystoreDeviceKeyProvider(device)
+        val manager = manager(dir, provider, secure = { DeviceAuth.isDeviceSecure(context) })
+        assertTrue(call { manager.beginSetup(it) }.ok)
+        authenticateStrict()
+        assertTrue(call { manager.completeSetup("123456".toCharArray(), it) }.ok)
+
+        val recovery = recoveryKey()
+        recovery.create()
+        val recordBytes = File(dir, "vault.bin").readBytes()
+        val pinEnvelope = VaultRecord.decode(recordBytes).pinEnvelope
+        val parsedPin = VaultEnvelope.parse(pinEnvelope)
+        val params = checkNotNull(parsedPin.kdf)
+        val oldPinWrapKey = PinKdf(pepper()).deriveWrapKey("123456".toCharArray(), params)
+        val vaultId = parsedPin.vaultId.copyOf()
+        val storage = SqliteClipStorage(File(dir, "clips.db"))
+        val deks = LinkedHashMap<Long, ByteArray>()
+        val oldWraps = LinkedHashMap<Long, ByteArray>()
+
+        repeat(3) { index ->
+            val dek = ByteArray(ClipDekEnvelope.DEK_BYTES).also(random::nextBytes)
+            val fileId = ByteArray(16).also(random::nextBytes)
+            val id = storage.reserveCreate(
+                System.currentTimeMillis(),
+                fileId,
+                "synthetic-locked-$index.enc",
+                true
+            )
+            val wrap = recovery.createEnvelope(dek, oldPinWrapKey, vaultId, id)
+            assertTrue(storage.activateCreate(id, ByteArray(64) { (index + 1).toByte() }, wrap))
+            deks[id] = dek.copyOf()
+            oldWraps[id] = wrap.copyOf()
+            wrap.fill(0)
+        }
+
+        val gate = ClipDekRotationGate()
+        val coordinator = ClipDekPinRotationCoordinator(
+            storageProvider = { storage },
+            gate = gate,
+            recoveryRewrap = recoveryRewrap ?: { envelope, newKey, expectedVaultId, clipId ->
+                recovery.rewrapPinFromRecovery(envelope, newKey, expectedVaultId, clipId)
+            }
+        )
+        manager.registerPinRotationCoordinator(coordinator)
+
+        return RecoveryRotationFixture(
+            dir, manager, device, recovery, storage, gate, coordinator,
+            vaultId, oldPinWrapKey, deks, oldWraps, recordBytes
+        )
+    }
+
+    private fun assertRotationAborted(fixture: RecoveryRotationFixture) {
+        assertFalse(fixture.gate.isBlocked())
+        assertNull(fixture.storage.readDekRotationRecord())
+        assertTrue(fixture.storage.readDekRotationItems().isEmpty())
+        for ((id, old) in fixture.oldWraps) {
+            assertArrayEquals(old, fixture.storage.readSecureForRotation(id)!!.dekWrap)
+            val opened = ClipDekEnvelope.openForPin(
+                checkNotNull(fixture.storage.readSecureForRotation(id)!!.dekWrap),
+                fixture.oldPinWrapKey,
+                fixture.vaultId,
+                id
+            )
+            try {
+                assertArrayEquals(fixture.clipDeks.getValue(id), opened)
+            } finally {
+                opened.fill(0)
+            }
+        }
+    }
+
+    @Test
+    fun resetPinRewrapsSeveralLockedClipsThroughAuthenticatedKeystoreRecovery() {
+        val fixture = recoveryRotationFixture()
+        authenticateStrict()
+
+        val outcome = call { fixture.manager.resetPin("654321".toCharArray(), it) }
+
+        assertTrue("reset failed: ${outcome.error}", outcome.ok)
+        assertFalse(fixture.gate.isBlocked())
+        assertNull(fixture.storage.readDekRotationRecord())
+        val newPinEnvelope = VaultRecord.decode(File(fixture.dir, "vault.bin").readBytes()).pinEnvelope
+        val targetParams = checkNotNull(VaultEnvelope.parse(newPinEnvelope).kdf)
+        val newPinWrapKey = PinKdf(pepper()).deriveWrapKey("654321".toCharArray(), targetParams)
+        try {
+            for ((id, dek) in fixture.clipDeks) {
+                val wrap = checkNotNull(fixture.storage.readSecureForRotation(id)!!.dekWrap)
+                val opened = ClipDekEnvelope.openForPin(wrap, newPinWrapKey, fixture.vaultId, id)
+                try {
+                    assertArrayEquals(dek, opened)
+                } finally {
+                    opened.fill(0)
+                }
+                try {
+                    ClipDekEnvelope.openForPin(wrap, fixture.oldPinWrapKey, fixture.vaultId, id).fill(0)
+                    fail("a committed clip envelope still accepts the old PIN")
+                } catch (expected: VaultException) {
+                    assertEquals(VaultError.ENVELOPE_CORRUPT, expected.error)
+                }
+            }
+        } finally {
+            newPinWrapKey.fill(0)
+        }
+    }
+
+    @Test
+    fun resetPinAuthenticationExpiryMidGroupKeepsOldVaultRecordAndAllOldClipEnvelopes() {
+        val calls = AtomicInteger()
+        lateinit var recovery: KeystoreClipDekRecoveryKey
+        val fixture = recoveryRotationFixture { envelope, newKey, expectedVaultId, clipId ->
+            if (calls.incrementAndGet() == 2) {
+                Thread.sleep(32_000L)
+            }
+            recovery.rewrapPinFromRecovery(envelope, newKey, expectedVaultId, clipId)
+        }
+        recovery = fixture.recovery
+        authenticateStrict()
+
+        val outcome = call { fixture.manager.resetPin("654321".toCharArray(), it) }
+
+        assertEquals(VaultError.AUTH_REQUIRED, outcome.error)
+        assertArrayEquals(fixture.recordBytes, File(fixture.dir, "vault.bin").readBytes())
+        assertRotationAborted(fixture)
+        assertTrue(fixture.manager.isUnlocked())
+    }
+
+    @Test
+    fun changePinRewrapsSeveralLockedClipsBeforeCommittingTheNewPinEnvelope() {
+        val fixture = recoveryRotationFixture()
+        val outcome = call { fixture.manager.changePin("123456".toCharArray(), "654321".toCharArray(), it) }
+
+        assertTrue("change PIN failed: ${outcome.error}", outcome.ok)
+        assertFalse(fixture.gate.isBlocked())
+        assertNull(fixture.storage.readDekRotationRecord())
+        val newPinEnvelope = VaultRecord.decode(File(fixture.dir, "vault.bin").readBytes()).pinEnvelope
+        val targetParams = checkNotNull(VaultEnvelope.parse(newPinEnvelope).kdf)
+        val newPinWrapKey = PinKdf(pepper()).deriveWrapKey("654321".toCharArray(), targetParams)
+        try {
+            for ((id, dek) in fixture.clipDeks) {
+                val wrap = checkNotNull(fixture.storage.readSecureForRotation(id)!!.dekWrap)
+                val opened = ClipDekEnvelope.openForPin(wrap, newPinWrapKey, fixture.vaultId, id)
+                try {
+                    assertArrayEquals(dek, opened)
+                } finally {
+                    opened.fill(0)
+                }
+                try {
+                    ClipDekEnvelope.openForPin(wrap, fixture.oldPinWrapKey, fixture.vaultId, id).fill(0)
+                    fail("a committed clip envelope still accepts the old PIN")
+                } catch (expected: VaultException) {
+                    assertEquals(VaultError.ENVELOPE_CORRUPT, expected.error)
+                }
+            }
+        } finally {
+            newPinWrapKey.fill(0)
+        }
+
+        val reopened = manager(fixture.dir, KeystoreDeviceKeyProvider(fixture.device))
+        assertTrue(call { reopened.unlock("654321".toCharArray(), it) }.ok)
     }
 }

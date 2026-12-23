@@ -12,7 +12,8 @@ object ClipSchema {
     const val VERSION_1 = 1
     const val VERSION_2 = 2
     const val VERSION_3 = 3
-    const val CURRENT_VERSION = VERSION_3
+    const val VERSION_4 = 4
+    const val CURRENT_VERSION = VERSION_4
 
     /** مخطط R11 الحرفي (الإصدار 1). يُستخدم في اختبارات الترقية لإنشاء قاعدة قديمة. */
     const val CREATE_TABLE_V1 =
@@ -74,7 +75,7 @@ object ClipSchema {
         "CREATE INDEX idx_clips_state ON clips(storage_state)"
     )
 
-    /** إنشاء قاعدة جديدة مباشرة بمخطط الإصدار 3 (النتيجة مكافئة لـV2 + الترقية). */
+    /** أعمدة جدول clips الجديد (صيغة الصف المكافئة للإصدار 3؛ جداول التدوير تضاف منفصلة في v4). */
     val CREATE_TABLE_CURRENT: String =
         CREATE_TABLE_V2.dropLast(1) +
             ", storage_state INTEGER NOT NULL DEFAULT 0" +
@@ -88,4 +89,26 @@ object ClipSchema {
             ", pending_dest TEXT NULL)"
 
     const val CREATE_STATE_INDEX = "CREATE INDEX idx_clips_state ON clips(storage_state)"
+
+    /** سجل مرحلي مستقل لتدوير أغلفة DEK؛ لا تُضاف أعمدة موازية إلى صفوف clips. */
+    const val CREATE_DEK_ROTATION_TABLE =
+        "CREATE TABLE clip_dek_rotation (" +
+            "id INTEGER PRIMARY KEY CHECK(id = 1), " +
+            "state TEXT NOT NULL CHECK(state IN ('PREPARING', 'READY')), " +
+            "source_pin_sha256 TEXT NOT NULL, " +
+            "target_pin_sha256 TEXT NOT NULL, " +
+            "expected_count INTEGER NOT NULL CHECK(expected_count >= 0))"
+
+    const val CREATE_DEK_ROTATION_ITEMS_TABLE =
+        "CREATE TABLE clip_dek_rotation_items (" +
+            "clip_id INTEGER PRIMARY KEY, " +
+            "source_wrap_sha256 TEXT NOT NULL, " +
+            "new_dek_wrap BLOB NOT NULL)"
+
+    val UPGRADE_3_TO_4: List<String> = listOf(
+        CREATE_DEK_ROTATION_TABLE,
+        CREATE_DEK_ROTATION_ITEMS_TABLE
+    )
+
+    val CREATE_ROTATION_TABLES: List<String> = UPGRADE_3_TO_4
 }

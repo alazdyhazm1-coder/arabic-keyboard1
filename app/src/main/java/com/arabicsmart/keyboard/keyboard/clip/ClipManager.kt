@@ -30,6 +30,9 @@ class ClipManager private constructor(context: Context) {
     @Volatile private var ops: ClipOperations? = null
     @Volatile private var authorizedOps: ClipAuthorizedOperations? = null
 
+    /** حاجز ذاكرة مشترك مع منسق تدوير PIN وسلطة المقاطع. */
+    internal val rotationGate = ClipDekRotationGate()
+
     val settings = ClipSettings(File(ClipPaths.root(appContext), "settings.properties"))
 
     // مراقبو تغيّر بيانات الحافظة (تُستدعى على الخيط الرئيسي).
@@ -118,7 +121,8 @@ class ClipManager private constructor(context: Context) {
                 notifyChanged()
                 requestMaintenance()
             },
-            onVaultLocked = ::notifyVaultLocked
+            onVaultLocked = ::notifyVaultLocked,
+            rotationGate = rotationGate
         )
 
         // يحتفظ مدير الحافظة بالموجّه نفسه عبر العقد العام والعقد الداخلي.

@@ -12,6 +12,7 @@ import com.arabicsmart.keyboard.vault.purposeKey
 import java.io.Closeable
 import java.math.BigInteger
 import java.security.SecureRandom
+import java.util.concurrent.atomic.AtomicBoolean
 
 /** رفض وصول مركزي. لا يحمل نصًا ولا مفتاحًا. */
 class ClipAccessDeniedException(val reason: Reason, message: String? = null) : Exception(message ?: reason.name) {
@@ -47,12 +48,16 @@ class ClipKeys internal constructor(
     private val onClose: () -> Unit
 ) : Closeable {
 
-    fun isValid(): Boolean = validity()
+    private val closed = AtomicBoolean(false)
+
+    fun isValid(): Boolean = !closed.get() && validity()
 
     override fun close() {
-        metaKey.fill(0)
-        hashKey.fill(0)
-        onClose()
+        if (closed.compareAndSet(false, true)) {
+            metaKey.fill(0)
+            hashKey.fill(0)
+            onClose()
+        }
     }
 }
 
@@ -93,14 +98,23 @@ class ClipAccessAuthority internal constructor(
     private val clock: () -> Long,
     private val vaultGuard: ClipVaultAccessGuard?,
     private val storage: ClipStorage?,
-    private val metadataLookup: ((Long) -> ClipMeta?)?
+    private val metadataLookup: ((Long) -> ClipMeta?)?,
+    private val rotationGate: ClipDekRotationGate?
 ) {
-    constructor(clock: () -> Long) : this(clock, null, null, null)
-    internal constructor(clock: () -> Long, vaultGuard: ClipVaultAccessGuard?) : this(clock, vaultGuard, null, null)
+    constructor(clock: () -> Long) : this(clock, null, null, null, null)
+    internal constructor(clock: () -> Long, vaultGuard: ClipVaultAccessGuard?) :
+        this(clock, vaultGuard, null, null, null)
     internal constructor(clock: () -> Long, vaultGuard: ClipVaultAccessGuard?, storage: ClipStorage) :
-        this(clock, vaultGuard, storage, storage::get)
+        this(clock, vaultGuard, storage, storage::get, null)
+    /** توافق مع مسار الاختبارات/الاستدعاءات الداخلية الذي يمرر metadataLookup صراحةً. */
+    internal constructor(
+        clock: () -> Long,
+        vaultGuard: ClipVaultAccessGuard?,
+        storage: ClipStorage?,
+        metadataLookup: ((Long) -> ClipMeta?)?
+    ) : this(clock, vaultGuard, storage, metadataLookup, null)
     internal constructor(clock: () -> Long, vaultGuard: ClipVaultAccessGuard?, metadataLookup: (Long) -> ClipMeta?) :
-        this(clock, vaultGuard, null, metadataLookup)
+        this(clock, vaultGuard, null, metadataLookup, null)
 
     /** Grant lifetime is bound to the VaultManager epoch at issuance. */
     private class Grant(
@@ -124,6 +138,8 @@ class ClipAccessAuthority internal constructor(
     private val identity = Any()
     private var nextGrantGeneration = 0L
     private val grants = HashMap<Long, Grant>()
+    /** جميع حزم المفاتيح الصادرة؛ إبطال المنحة يغلق نسخ DEK والمفاتيح المشتقة الموجودة أيضًا. */
+    private val activeKeys = LinkedHashSet<ClipKeys>()
     // Never remove an ID's generation: deletion followed by ID reuse must not revive an old ticket.
     private val clipGenerations = HashMap<Long, BigInteger>()
 
@@ -131,6 +147,28 @@ class ClipAccessAuthority internal constructor(
 
     private fun revokeLocked(clipId: Long) {
         grants.remove(clipId)?.dek?.fill(0)
+        activeKeys.filter { it.clipId == clipId }.forEach { it.close() }
+    }
+
+    /** يغلق المفاتيح قبل تحرير قفل السلطة؛ لا تبقى نسخ DEK الصادرة قابلة للاستعمال. */
+    private fun trackedKeys(
+        clipId: Long,
+        wrapper: KeyWrapper,
+        metaKey: ByteArray,
+        hashKey: ByteArray,
+        validity: () -> Boolean,
+        onClose: () -> Unit = {}
+    ): ClipKeys {
+        lateinit var keys: ClipKeys
+        keys = ClipKeys(clipId, wrapper, metaKey, hashKey, validity) {
+            try {
+                onClose()
+            } finally {
+                synchronized(this) { activeKeys.remove(keys) }
+            }
+        }
+        synchronized(this) { activeKeys.add(keys) }
+        return keys
     }
 
     /**
@@ -141,6 +179,9 @@ class ClipAccessAuthority internal constructor(
     internal fun <T> withStorageMutation(block: (markChanged: (Long) -> Unit) -> T): T {
         val db = storage ?: throw IllegalStateException("ClipAccessAuthority has no ClipStorage")
         return synchronized(this) {
+            if (rotationGate?.isBlocked() == true) {
+                throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NOT_READY, "clip DEK rotation is unresolved")
+            }
             val changed = LinkedHashSet<Long>()
             val result = db.inTransaction { block { id -> changed.add(id) } }
             for (id in changed) {
@@ -154,6 +195,9 @@ class ClipAccessAuthority internal constructor(
     /** يمنح تصريحًا لمقطع واحد (يُنسخ DEK ويُمسح عند السحب/الانتهاء). */
     @Synchronized
     fun grantLocked(clipId: Long, dek: ByteArray, ttlMillis: Long) {
+        if (rotationGate?.isBlocked() == true) {
+            throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NOT_READY, "clip DEK rotation is unresolved")
+        }
         require(dek.size == AesGcm.KEY_BYTES) { "dek must be 32 bytes" }
         require(ttlMillis > 0L) { "ttl must be positive" }
 
@@ -173,11 +217,11 @@ class ClipAccessAuthority internal constructor(
     /** يسحب كل التصاريح (القفل العام). */
     @Synchronized
     fun revokeAll() {
-        for (grant in grants.values) {
-            grant.dek.fill(0)
-        }
-
+        for (grant in grants.values) grant.dek.fill(0)
         grants.clear()
+        val issued = activeKeys.toList()
+        for (keys in issued) keys.close()
+        activeKeys.clear()
     }
 
     private fun sameVaultGeneration(
@@ -210,7 +254,8 @@ class ClipAccessAuthority internal constructor(
     }
 
     @Synchronized
-    fun hasGrant(clipId: Long): Boolean = currentGrant(clipId) != null
+    fun hasGrant(clipId: Long): Boolean =
+        rotationGate?.isBlocked() != true && currentGrant(clipId) != null
 
     /** إصدار تذكرة بعد التفويض الأولي وربطها بجيل الخزنة أو إصدار المنحة. */
     /** Issue from the current row read while holding the same monitor used by mutations/effects. */
@@ -273,6 +318,9 @@ class ClipAccessAuthority internal constructor(
     ): T = synchronized(this) {
         val issued = ticket as? IssuedTicket
             ?: throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NOT_READY)
+        if (issued.locked && rotationGate?.isBlocked() == true) {
+            throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NOT_READY, "clip DEK rotation is unresolved")
+        }
         if (issued.authorityIdentity !== identity ||
             issued.clipId != clipId ||
             issued.operation != operation ||
@@ -323,6 +371,9 @@ class ClipAccessAuthority internal constructor(
      * تصريحًا صالحًا لمعرّفه. LEGACY غير المقفل يبقى متاحًا وفق سياسة التوافق.
      */
     fun requireAccess(meta: ClipMeta, session: VaultSession? = null) {
+        if (meta.locked && rotationGate?.isBlocked() == true) {
+            throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NOT_READY, "clip DEK rotation is unresolved")
+        }
         if (meta.storageState != StorageState.LEGACY_PLAINTEXT &&
             meta.storageState != StorageState.ACTIVE
         ) {
@@ -384,15 +435,21 @@ class ClipAccessAuthority internal constructor(
         }
 
     /** تحقق لا يرمي: هل يُسمح بالعملية على [meta] الآن؟ */
-    fun isAllowed(meta: ClipMeta, session: VaultSession? = null): Boolean = when (meta.storageState) {
-        StorageState.LEGACY_PLAINTEXT -> !meta.locked || hasGrant(meta.id)
-        StorageState.ACTIVE -> if (meta.locked) hasGrant(meta.id) else session?.isOpen == true
-        StorageState.PENDING -> false
-        else -> false
+    fun isAllowed(meta: ClipMeta, session: VaultSession? = null): Boolean {
+        if (meta.locked && rotationGate?.isBlocked() == true) return false
+        return when (meta.storageState) {
+            StorageState.LEGACY_PLAINTEXT -> !meta.locked || hasGrant(meta.id)
+            StorageState.ACTIVE -> if (meta.locked) hasGrant(meta.id) else session?.isOpen == true
+            StorageState.PENDING -> false
+            else -> false
+        }
     }
 
     /** بوابة فتح المفاتيح لمقطع ACTIVE قائم. */
     internal fun openKeys(meta: ClipMeta, session: VaultSession?): ClipKeys {
+        if (meta.locked && rotationGate?.isBlocked() == true) {
+            throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NOT_READY, "clip DEK rotation is unresolved")
+        }
         if (meta.storageState != StorageState.ACTIVE) {
             throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NOT_ENCRYPTED, "clip is not encrypted")
         }
@@ -401,8 +458,15 @@ class ClipAccessAuthority internal constructor(
     }
 
     /** بوابة مفاتيح إنشاء مقطع جديد: غير مقفل (بجلسة) أو مقفل (بـDEK مُسلَّم من مسار مصادقة). */
-    internal fun keysForNew(clipId: Long, session: VaultSession?, lockDek: ByteArray?): ClipKeys =
-        if (lockDek != null) keysFromDek(clipId, lockDek.copyOf(), { true }) else vaultKeys(clipId, session)
+    internal fun keysForNew(clipId: Long, session: VaultSession?, lockDek: ByteArray?): ClipKeys {
+        if (lockDek == null) return vaultKeys(clipId, session)
+        return synchronized(this) {
+            if (rotationGate?.isBlocked() == true) {
+                throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NOT_READY, "clip DEK rotation is unresolved")
+            }
+            keysFromDek(clipId, lockDek.copyOf(), { true })
+        }
+    }
 
     private fun vaultKeys(clipId: Long, session: VaultSession?): ClipKeys {
         if (session == null || !session.isOpen) {
@@ -410,40 +474,50 @@ class ClipAccessAuthority internal constructor(
         }
 
         try {
-            return ClipKeys(
+            return trackedKeys(
                 clipId,
                 session.keyWrapper(),
                 session.purposeKey(KeyPurpose.METADATA),
                 session.purposeKey(KeyPurpose.CONTENT_HASH),
-                { session.isOpen },
-                {}
+                { session.isOpen }
             )
         } catch (e: VaultException) {
             throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NO_SESSION, "vault session closed")
         }
     }
 
-    private fun lockedKeys(clipId: Long): ClipKeys {
-        val dekCopy = synchronized(this) {
-            val grant = currentGrant(clipId)
-                ?: throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.GRANT_EXPIRED, "grant missing or expired")
-            grant.dek.copyOf()
+    private fun lockedKeys(clipId: Long): ClipKeys = synchronized(this) {
+        if (rotationGate?.isBlocked() == true) {
+            throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NOT_READY, "clip DEK rotation is unresolved")
         }
-
-        return keysFromDek(clipId, dekCopy, { hasGrant(clipId) })
+        val grant = currentGrant(clipId)
+            ?: throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.GRANT_EXPIRED, "grant missing or expired")
+        keysFromDek(clipId, grant.dek.copyOf(), { hasGrant(clipId) })
     }
 
     private fun keysFromDek(clipId: Long, dek: ByteArray, validity: () -> Boolean): ClipKeys {
         val wrapper = DekKeyWrapper(dek, validity)
-
-        return ClipKeys(
-            clipId,
-            wrapper,
-            PurposeKeys.derive(dek, KeyPurpose.METADATA),
-            PurposeKeys.derive(dek, KeyPurpose.CONTENT_HASH),
-            validity,
-            { wrapper.wipe() }
-        )
+        return try {
+            val metaKey = PurposeKeys.derive(dek, KeyPurpose.METADATA)
+            val hashKey = try {
+                PurposeKeys.derive(dek, KeyPurpose.CONTENT_HASH)
+            } catch (error: Exception) {
+                metaKey.fill(0)
+                throw error
+            }
+            trackedKeys(
+                clipId,
+                wrapper,
+                metaKey,
+                hashKey,
+                validity,
+                { wrapper.wipe() }
+            )
+        } catch (error: Exception) {
+            wrapper.wipe()
+            dek.fill(0)
+            throw error
+        }
     }
 }
 

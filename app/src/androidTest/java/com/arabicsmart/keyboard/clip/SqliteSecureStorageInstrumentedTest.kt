@@ -28,8 +28,8 @@ import org.junit.Test
 import org.junit.runner.RunWith
 
 /**
- * 8.2-B1 — اختبارات SQLite الفعلية على Android (API 29 وAPI 30 في CI): إنشاء المخطط 3، الترقية 2→3
- * (وسلسلة 1→2→3)، الاحتفاظ بكل الصفوف والقيم، التراجع الذري عند الفشل، الاستئناف، انتقالات PENDING/ACTIVE،
+ * 8.2-B1 — اختبارات SQLite الفعلية على Android (API 29 وAPI 30 في CI): إنشاء المخطط 4، الترقية 3→4 مع حفظ سجلات تدوير DEK
+ * (وسلسلة 1→2→3→4)، الاحتفاظ بكل الصفوف والقيم، التراجع الذري عند الفشل، الاستئناف، انتقالات PENDING/ACTIVE،
  * إخفاء PENDING، وعدم ظهور البيانات الحساسة صراحةً في ملف القاعدة لمقطع مشفر جديد.
  * لا تعتمد على Python ولا على التخزين الوهمي.
  */
@@ -181,18 +181,30 @@ class SqliteSecureStorageInstrumentedTest {
     // ---------------- إنشاء وترقية ----------------
 
     @Test
-    fun aNewDatabaseIsCreatedDirectlyAtVersion3WithAllColumns() {
+    fun aNewDatabaseIsCreatedDirectlyAtVersion4WithAllColumnsAndRotationTables() {
         val file = File(dir(), "clips.db")
 
         SqliteClipStorage(file)
 
-        assertEquals(3, version(file))
+        assertEquals(4, version(file))
         assertTrue(columns(file).containsAll(v3Columns))
         assertTrue(columns(file).containsAll(setOf("content_hash", "preview", "preview_tail", "line_count")))
+        raw(file).use { db ->
+            val names = db.rawQuery(
+                "SELECT name FROM sqlite_master WHERE type = 'table'",
+                null
+            ).use { cursor ->
+                buildSet {
+                    while (cursor.moveToNext()) add(cursor.getString(0))
+                }
+            }
+            assertTrue(names.contains("clip_dek_rotation"))
+            assertTrue(names.contains("clip_dek_rotation_items"))
+        }
     }
 
     @Test
-    fun upgradingVersion2To3KeepsEveryRowAndValue() {
+    fun upgradingVersion2ThroughVersion4KeepsEveryRowAndValue() {
         val file = File(dir(), "clips.db")
 
         createV2(file)
@@ -201,7 +213,7 @@ class SqliteSecureStorageInstrumentedTest {
 
         val storage = SqliteClipStorage(file)
 
-        assertEquals(3, version(file))
+        assertEquals(4, version(file))
         assertTrue(columns(file).containsAll(v3Columns))
         assertV2RowsPreserved(storage)
 
@@ -218,7 +230,7 @@ class SqliteSecureStorageInstrumentedTest {
     }
 
     @Test
-    fun theChainFromVersion1UpgradesThrough2To3WithoutLosingRows() {
+    fun theChainFromVersion1UpgradesThroughVersion4WithoutLosingRows() {
         val file = File(dir(), "clips.db")
         val db = SQLiteDatabase.openOrCreateDatabase(file, null)
 
@@ -247,7 +259,7 @@ class SqliteSecureStorageInstrumentedTest {
         val storage = SqliteClipStorage(file)
         val m = storage.all().single()
 
-        assertEquals(3, version(file))
+        assertEquals(4, version(file))
         assertEquals("قديم جدًا", m.preview)
         assertEquals("c9.txt", m.bodyFile)
         assertEquals(StorageState.LEGACY_PLAINTEXT, m.storageState)
@@ -307,12 +319,12 @@ class SqliteSecureStorageInstrumentedTest {
 
         val storage = SqliteClipStorage(file)
 
-        assertEquals(3, version(file))
+        assertEquals(4, version(file))
         assertV2RowsPreserved(storage)
     }
 
     @Test
-    fun openingAnAlreadyUpgradedDatabaseAgainIsAHarmlessNoOp() {
+    fun openingAnAlreadyUpgradedVersion4DatabaseAgainIsAHarmlessNoOp() {
         val file = File(dir(), "clips.db")
 
         createV2(file)
@@ -320,7 +332,7 @@ class SqliteSecureStorageInstrumentedTest {
 
         val again = SqliteClipStorage(file)
 
-        assertEquals(3, version(file))
+        assertEquals(4, version(file))
         assertV2RowsPreserved(again)
     }
 
@@ -682,5 +694,105 @@ class SqliteSecureStorageInstrumentedTest {
 
         assertEquals("locked real", env.secure().readText(id, env.session))
         assertEquals(1, env.secure().deleteMany(listOf(id)).deleted.size)
+    }
+
+    @Test
+    fun rotationJournalPersistsEncryptedItemsAndAtomicallyPromotesAllActiveLockedRows() {
+        val root = dir()
+        val env = Env(root, session(root), random)
+        val secure = env.secure()
+        val oldWraps = LinkedHashMap<Long, ByteArray>()
+        val newWraps = LinkedHashMap<Long, ByteArray>()
+
+        repeat(3) { index ->
+            val dek = ByteArray(32).also(random::nextBytes)
+            val oldWrap = ByteArray(528) { (index + 1).toByte() }
+            val id = (secure.createClip("locked-$index", env.session, LockMaterial(dek, oldWrap)) as SecureSaveResult.Saved).id
+            oldWraps[id] = oldWrap.copyOf()
+            newWraps[id] = ByteArray(528) { (index + 11).toByte() }
+        }
+
+        val rows = env.storage.lockedActiveRowsForRotation()
+        assertEquals(3, rows.size)
+        val journal = ClipDekRotationRecord(
+            ClipDekPinRotationCoordinator.PREPARING,
+            "a".repeat(64),
+            "b".repeat(64),
+            rows.size
+        )
+        env.storage.beginDekRotation(journal)
+
+        for (row in rows) {
+            val oldWrap = env.storage.readSecureForRotation(row.id)!!.dekWrap!!
+            env.storage.insertDekRotationItem(
+                ClipDekRotationItem(
+                    row.id,
+                    ClipDekPinRotationCoordinator.sha256Hex(oldWrap),
+                    newWraps.getValue(row.id)
+                )
+            )
+            oldWrap.fill(0)
+        }
+
+        env.storage.markDekRotationReady()
+        assertEquals(ClipDekPinRotationCoordinator.READY, env.storage.readDekRotationRecord()!!.state)
+        assertEquals(3, env.storage.readDekRotationItems().size)
+
+        env.storage.commitDekRotationAtomically()
+
+        assertNull(env.storage.readDekRotationRecord())
+        assertTrue(env.storage.readDekRotationItems().isEmpty())
+        for ((id, expected) in newWraps) {
+            assertTrue(expected.contentEquals(env.storage.readSecureForRotation(id)!!.dekWrap))
+        }
+    }
+
+    @Test
+    fun failedAtomicRotationCommitRollsBackEveryClipAndKeepsReadyJournal() {
+        val root = dir()
+        val env = Env(root, session(root), random)
+        val secure = env.secure()
+        val ids = ArrayList<Long>()
+        val oldWraps = LinkedHashMap<Long, ByteArray>()
+
+        repeat(2) { index ->
+            val dek = ByteArray(32).also(random::nextBytes)
+            val oldWrap = ByteArray(528) { (index + 1).toByte() }
+            val id = (secure.createClip("atomic-$index", env.session, LockMaterial(dek, oldWrap)) as SecureSaveResult.Saved).id
+            ids.add(id)
+            oldWraps[id] = oldWrap
+        }
+
+        env.storage.beginDekRotation(
+            ClipDekRotationRecord(
+                ClipDekPinRotationCoordinator.PREPARING,
+                "c".repeat(64),
+                "d".repeat(64),
+                2
+            )
+        )
+        for ((index, id) in ids.withIndex()) {
+            val old = oldWraps.getValue(id)
+            env.storage.insertDekRotationItem(
+                ClipDekRotationItem(
+                    id,
+                    if (index == 0) ClipDekPinRotationCoordinator.sha256Hex(old) else "0".repeat(64),
+                    ByteArray(528) { (index + 20).toByte() }
+                )
+            )
+        }
+        env.storage.markDekRotationReady()
+
+        try {
+            env.storage.commitDekRotationAtomically()
+            fail("source-wrap mismatch must abort the complete SQLite transaction")
+        } catch (_: IllegalStateException) {
+            // Expected: SQLite rolls back the first row update after the second row fails validation.
+        }
+
+        assertEquals(ClipDekPinRotationCoordinator.READY, env.storage.readDekRotationRecord()!!.state)
+        for ((id, old) in oldWraps) {
+            assertTrue(old.contentEquals(env.storage.readSecureForRotation(id)!!.dekWrap))
+        }
     }
 }
