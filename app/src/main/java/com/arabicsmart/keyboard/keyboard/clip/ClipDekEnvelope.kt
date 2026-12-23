@@ -11,7 +11,7 @@ import java.security.GeneralSecurityException
 import java.security.MessageDigest
 import java.security.PrivateKey
 import java.security.PublicKey
-import java.security.interfaces.RSAPrivateKey
+import java.security.interfaces.RSAKey
 import java.security.interfaces.RSAPublicKey
 import java.security.spec.MGF1ParameterSpec
 import javax.crypto.BadPaddingException
@@ -433,8 +433,12 @@ object ClipDekEnvelope {
     }
 
     private fun validateRecoveryPrivateKey(privateKey: PrivateKey) {
-        val rsa = privateKey as? RSAPrivateKey
-            ?: throw VaultException(VaultError.INVALID_PARAMS, "recovery private key must be RSA")
+        if (privateKey.algorithm != "RSA") {
+            throw VaultException(VaultError.INVALID_PARAMS, "recovery private key must be RSA")
+        }
+
+        val rsa = privateKey as? RSAKey
+            ?: throw VaultException(VaultError.INVALID_PARAMS, "recovery private key must expose RSA parameters")
         if (rsa.modulus.bitLength() != RECOVERY_RSA_BITS) {
             throw VaultException(VaultError.INVALID_PARAMS, "recovery RSA key must be 2048 bits")
         }

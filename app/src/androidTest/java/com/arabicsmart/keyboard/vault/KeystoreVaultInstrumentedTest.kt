@@ -33,10 +33,9 @@ import org.junit.runner.RunWith
  * 8.2-A2 — اختبارات Android Keystore الفعلية على المحاكي (API 29 وAPI 30 في CI).
  *
  * ما يتطلب قفل شاشة آمنًا يُهيَّأ عبر أوامر shell من بيئة الاختبار فقط (locksettings) برقم اختباري
- * يُمسح في النهاية، ولا يوجد أي أثر له في كود الإنتاج. وما يتطلب «نجاح مصادقة النظام» يعتمد على أن
- * `locksettings verify` يمنح Keystore رمز مصادقة؛ إن لم يحدث على صورة المحاكي تُتخطى تلك الحالات عبر
- * اختبارات استرداد DEK لا تتخطى عند فشل المصادقة؛ بل تفشل صراحةً. لا اختبار هنا يستخدم واجهة تأكيد بيانات
- * الاعتماد المرئية ولا BiometricPrompt (الدفعة C + اختبار هاتف).
+ * يُمسح في النهاية، ولا يوجد أي أثر له في كود الإنتاج. اختبارات استرداد DEK لا تستخدم Assume عند
+ * فشل المصادقة أو فقد المفتاح؛ أما الاختبارات الأقدم لمفتاح الجهاز فقد تحتفظ بتخطي حالات البيئة الخاصة.
+ * لا اختبار هنا يستخدم واجهة تأكيد بيانات الاعتماد المرئية ولا BiometricPrompt (الدفعة C + اختبار هاتف).
  */
 @RunWith(AndroidJUnit4::class)
 class KeystoreVaultInstrumentedTest {
@@ -474,36 +473,40 @@ class KeystoreVaultInstrumentedTest {
     }
 
     @Test
-    fun clipDekRecoveryEnvelopeCreationRequiresAuthenticatedPairValidationAndPrivateRewrap() {
+    fun clipDekRecoveryEnvelopeCreationNeedsNoAuthenticationButPrivateRewrapDoes() {
         requireRecoveryLockScreen()
         val recovery = recoveryKey()
+
+        // إنشاء زوج المفاتيح وقراءة مقبض الخاص/خصائصه لا ينفذان عملية RSA خاصة.
         recovery.create()
+        val privateKeyHandle = androidKeyStore()
+            .getKey(VaultAliases.CLIP_DEK_RECOVERY, null) as? PrivateKey
+            ?: throw AssertionError("Android Keystore must return a private-key handle without authentication")
+        assertNotNull(privateKeyHandle)
+        val keyInfo = KeyFactory.getInstance(KeyProperties.KEY_ALGORITHM_RSA, "AndroidKeyStore")
+            .getKeySpec(privateKeyHandle, KeyInfo::class.java)
+        assertTrue(keyInfo.isUserAuthenticationRequired)
+        assertEquals(KeyProperties.PURPOSE_DECRYPT, keyInfo.purposes)
 
         val vaultId = ByteArray(16).also { random.nextBytes(it) }
         val dek = ByteArray(32).also { random.nextBytes(it) }
         val oldPinWrapKey = ByteArray(32).also { random.nextBytes(it) }
         val newPinWrapKey = ByteArray(32).also { random.nextBytes(it) }
 
-        // يثبت أن التغليف بالمفتاح العام وحده لا يكفي لمسار التطبيق أو إعادة التغليف.
-        val publicKey = androidKeyStore().getCertificate(VaultAliases.CLIP_DEK_RECOVERY)!!.publicKey
-        val publicOnlyEnvelope = ClipDekEnvelope.create(dek, oldPinWrapKey, publicKey, vaultId, 23L)
+        // createEnvelope يفحص المقبض ثم يستخدم الشهادة العامة؛ يجب أن ينجح دون مصادقة.
+        val envelope = recovery.createEnvelope(dek, oldPinWrapKey, vaultId, 23L)
+        assertTrue("public-key DEK wrapping must succeed without authentication", envelope.isNotEmpty())
+
         assertEquals(
             VaultError.AUTH_REQUIRED,
             errorOf {
-                recovery.rewrapPinFromRecovery(publicOnlyEnvelope, newPinWrapKey, vaultId, 23L)
+                recovery.rewrapPinFromRecovery(envelope, newPinWrapKey, vaultId, 23L)
             }
         )
-        assertEquals(
-            VaultError.AUTH_REQUIRED,
-            errorOf { recovery.createEnvelope(dek, oldPinWrapKey, vaultId, 23L) }
-        )
 
-        val envelope = authenticateRecoveryAndRun {
-            recovery.createEnvelope(dek, oldPinWrapKey, vaultId, 23L)
+        val rewrapped = authenticateRecoveryAndRun {
+            recovery.rewrapPinFromRecovery(envelope, newPinWrapKey, vaultId, 23L)
         }
-        assertTrue("validated recovery envelope must be created", envelope.isNotEmpty())
-
-        val rewrapped = recovery.rewrapPinFromRecovery(envelope, newPinWrapKey, vaultId, 23L)
         val opened = ClipDekEnvelope.openForPin(rewrapped, newPinWrapKey, vaultId, 23L)
         try {
             assertArrayEquals(dek, opened)
@@ -515,7 +518,6 @@ class KeystoreVaultInstrumentedTest {
             VaultError.ENVELOPE_CORRUPT,
             errorOf { ClipDekEnvelope.openForPin(rewrapped, oldPinWrapKey, vaultId, 23L) }
         )
-        publicOnlyEnvelope.fill(0)
         envelope.fill(0)
         rewrapped.fill(0)
         dek.fill(0)
@@ -558,7 +560,7 @@ class KeystoreVaultInstrumentedTest {
     }
 
     @Test
-    fun clipDekRecoveryPairValidationAndPrivateRewrapRequireFreshAuthenticationAfterThirtySeconds() {
+    fun clipDekRecoveryPublicWrappingContinuesAfterThirtySecondsButPrivateRewrapRequiresFreshAuthentication() {
         requireRecoveryLockScreen()
         val recovery = recoveryKey()
         recovery.create()
@@ -567,28 +569,35 @@ class KeystoreVaultInstrumentedTest {
         val oldPinWrapKey = ByteArray(32).also { random.nextBytes(it) }
         val newPinWrapKey = ByteArray(32).also { random.nextBytes(it) }
 
-        val envelope = authenticateRecoveryAndRun {
-            recovery.createEnvelope(dek, oldPinWrapKey, vaultId, 29L)
-        }
+        // التغليف بالمفتاح العام لا يستهلك نافذة المصادقة.
+        val envelope = recovery.createEnvelope(dek, oldPinWrapKey, vaultId, 29L)
         assertTrue(envelope.isNotEmpty())
+
+        val authenticatedRewrap = authenticateRecoveryAndRun {
+            recovery.rewrapPinFromRecovery(envelope, newPinWrapKey, vaultId, 29L)
+        }
+        assertTrue(authenticatedRewrap.isNotEmpty())
+
         Thread.sleep(32_000L)
 
-        assertEquals(
-            VaultError.AUTH_REQUIRED,
-            errorOf { recovery.createEnvelope(dek, oldPinWrapKey, vaultId, 29L) }
-        )
+        val envelopeAfterExpiry = recovery.createEnvelope(dek, oldPinWrapKey, vaultId, 29L)
+        assertTrue("public wrapping must remain available after the auth window expires", envelopeAfterExpiry.isNotEmpty())
+
         assertEquals(
             VaultError.AUTH_REQUIRED,
             errorOf { recovery.rewrapPinFromRecovery(envelope, newPinWrapKey, vaultId, 29L) }
         )
+
         envelope.fill(0)
+        authenticatedRewrap.fill(0)
+        envelopeAfterExpiry.fill(0)
         dek.fill(0)
         oldPinWrapKey.fill(0)
         newPinWrapKey.fill(0)
     }
 
     @Test
-    fun removingTheSecureLockScreenBlocksRecoveryAndNewClipDekEnvelopeCreation() {
+    fun removingTheSecureLockScreenInvalidatesOrRemovesThePrivateKeyAndBlocksNewEnvelopes() {
         assertFalse("this test requires an emulator without a pre-existing secure lock screen", isDeviceSecure())
         requireRecoveryLockScreen()
         val recovery = recoveryKey()
@@ -596,23 +605,45 @@ class KeystoreVaultInstrumentedTest {
         val vaultId = ByteArray(16).also { random.nextBytes(it) }
         val dek = ByteArray(32).also { random.nextBytes(it) }
         val pinWrapKey = ByteArray(32).also { random.nextBytes(it) }
-        val envelope = authenticateRecoveryAndRun {
-            recovery.createEnvelope(dek, pinWrapKey, vaultId, 31L)
-        }
+        val envelope = recovery.createEnvelope(dek, pinWrapKey, vaultId, 31L)
 
+        // إزالة القفل تُزيل أو تُبطل مادة المفتاح الخاص المحمية في Android Keystore.
         shell("locksettings clear --old $testPin")
         lockScreenSetByTest = false
         assertFalse("the secure lock screen must actually be removed", isDeviceSecure())
+
+        val aliasPresentAfterRemoval = recovery.exists()
+        val publicCertificateStillPresent =
+            androidKeyStore().getCertificate(VaultAliases.CLIP_DEK_RECOVERY)?.publicKey != null
+
+        // فحص مباشر لنفس lookup الذي يستخدمه loadPrivateKey؛ أي مقبض غير null بعد الإزالة
+        // يعني أن شرط fail-closed لا يزال غير مثبت على صورة المحاكي.
+        val privateLookupError = try {
+            val privateHandle = androidKeyStore().getKey(VaultAliases.CLIP_DEK_RECOVERY, null)
+            if (privateHandle == null) {
+                VaultError.KEY_MISSING
+            } else {
+                fail("Android Keystore still returned a private-key handle after secure lock-screen removal")
+                throw IllegalStateException("unreachable")
+            }
+        } catch (error: VaultException) {
+            error.error
+        } catch (error: Exception) {
+            mapKeystoreException(error).error
+        }
+        assertTrue(
+            "private key lookup after lock-screen removal must report KEY_INVALIDATED/KEY_MISSING; public certificate remaining=$publicCertificateStillPresent; got=$privateLookupError",
+            privateLookupError == VaultError.KEY_INVALIDATED || privateLookupError == VaultError.KEY_MISSING
+        )
 
         val rewrapError = errorOf {
             recovery.rewrapPinFromRecovery(envelope, pinWrapKey, vaultId, 31L)
         }
         assertTrue(
-            "unexpected recovery-key state after screen-lock removal: $rewrapError",
+            "recovery must fail after private-key invalidation: $rewrapError",
             rewrapError == VaultError.KEY_INVALIDATED || rewrapError == VaultError.KEY_MISSING
         )
 
-        val aliasPresentAfterInvalidation = recovery.exists()
         val createError = errorOf {
             recovery.createEnvelope(dek, pinWrapKey, vaultId, 31L)
         }
@@ -622,7 +653,7 @@ class KeystoreVaultInstrumentedTest {
         )
         assertEquals(
             "failed envelope creation must not silently create or replace a recovery key",
-            aliasPresentAfterInvalidation,
+            aliasPresentAfterRemoval,
             recovery.exists()
         )
         envelope.fill(0)
