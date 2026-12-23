@@ -82,9 +82,7 @@ internal object ClipRouterFactory {
         val legacy = ClipRepository(storage, bodies, hash, clock, authority, enc)
         val secure = SecureClipRepository(storage, storage, bodies, enc, authority, hash, clock)
 
-        return ClipOperationRouter(
-            storage, legacy, secure, bodies, VaultClipGate(vault), AndroidClipDekRecoveryKeyProvider()
-        )
+        return ClipOperationRouter(storage, legacy, secure, bodies, VaultClipGate(vault))
     }
 }
 
