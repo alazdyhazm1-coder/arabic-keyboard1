@@ -120,7 +120,14 @@ class SecureClipRepositoryTest {
         val storage = MemorySecureStorage()
         val legacyBodies = ClipBodyFiles(root)
         val enc = EncryptedBodyFiles(root)
-        val authority = ClipAccessAuthority({ now }, null, storage)
+        val guard = FakeClipVaultAccessGuard().also { it.current = session }
+        val authority = ClipAccessAuthority({ now }, guard, storage)
+
+        fun grantLocked(id: Long, dek: ByteArray) {
+            val context = authority.issueUnlockContext(id, session)
+                ?: throw AssertionError("locked row did not produce an unlock context")
+            authority.grantLocked(context, id, dek)
+        }
         private val hasher = ClipHasher(ByteArray(32) { 3 })
         val legacyRepo = ClipRepository(storage, legacyBodies, { hasher.hash(it) }, { now }, authority, enc)
 
@@ -527,7 +534,7 @@ class SecureClipRepositoryTest {
         val a = saved(f.secure().createClip("locked A", session, lockMaterial(dekA)))
         val b = saved(f.secure().createClip("locked B", session, lockMaterial(dekB)))
 
-        f.authority.grantLocked(a, dekA, 60_000L)
+        f.grantLocked(a, dekA)
 
         assertEquals("locked A", f.secure().readText(a, session))
         assertEquals(ClipAccessDeniedException.Reason.NO_GRANT, denied { f.secure().readText(b, session) })
@@ -538,7 +545,7 @@ class SecureClipRepositoryTest {
         assertEquals(SecureClipView.Status.HIDDEN_LOCKED, statuses[b])
 
         // DEK مقطع آخر لا يفتح هذا المقطع حتى لو مُنح باسمه.
-        f.authority.grantLocked(b, dekA, 60_000L)
+        f.grantLocked(b, dekA)
 
         failsIo { f.secure().readText(b, session) }
     }
@@ -549,19 +556,19 @@ class SecureClipRepositoryTest {
         val dek = key32()
         val id = saved(f.secure().createClip("short lived", session, lockMaterial(dek)))
 
-        f.authority.grantLocked(id, dek, 1_000L)
+        f.grantLocked(id, dek)
         assertEquals("short lived", f.secure().readText(id, session))
 
-        f.now += 1_001L
+        f.now += ClipAccessAuthority.DEFAULT_GRANT_TTL_MILLIS
 
         assertFalse(f.authority.hasGrant(id))
         denied { f.secure().readText(id, session) }
 
-        f.authority.grantLocked(id, dek, 60_000L)
+        f.grantLocked(id, dek)
         f.authority.revoke(id)
         denied { f.secure().readText(id, session) }
 
-        f.authority.grantLocked(id, dek, 60_000L)
+        f.grantLocked(id, dek)
         f.authority.revokeAll()
         denied { f.secure().readText(id, session) }
     }
@@ -572,7 +579,7 @@ class SecureClipRepositoryTest {
         val dek = key32()
         val id = saved(f.secure().createClip("y".repeat(40_000), session, lockMaterial(dek)))
 
-        f.authority.grantLocked(id, dek, 60_000L)
+        f.grantLocked(id, dek)
 
         val source = f.secure().openBody(id, session)!!
 
@@ -600,7 +607,7 @@ class SecureClipRepositoryTest {
         assertNotNull(f.storage.get(locked))
         assertEquals(1, f.encFiles().size)
 
-        f.authority.grantLocked(locked, dek, 60_000L)
+        f.grantLocked(locked, dek)
         repo.delete(locked)
 
         assertNull(f.storage.get(locked))
@@ -635,7 +642,7 @@ class SecureClipRepositoryTest {
         assertNotNull(f.storage.get(locked))
         assertEquals(1, f.encFiles().size)
 
-        f.authority.grantLocked(locked, dek, 60_000L)
+        f.grantLocked(locked, dek)
 
         assertTrue(repo.setPinned(locked, true))
         assertTrue(repo.recordAction(locked, ClipAction.COPY))
@@ -659,7 +666,7 @@ class SecureClipRepositoryTest {
         val normal = saved(f.secure().createClip("normal", session))
         val locked = saved(f.secure().createClip("locked", session, lockMaterial(dek)))
 
-        f.authority.grantLocked(locked, dek, 60_000L)
+        f.grantLocked(locked, dek)
 
         // التصريح لا يفتح مقطعًا غير مقفل، ولا يعوّض غياب الجلسة له.
         assertEquals(ClipAccessDeniedException.Reason.NO_SESSION, denied { f.secure().readText(normal, null) })
@@ -668,22 +675,19 @@ class SecureClipRepositoryTest {
     }
 
     @Test
-    fun grantValidationRejectsBadMaterial() {
-        val a = ClipAccessAuthority { 0L }
-
+    fun grantValidationRejectsBadMaterialAndUsesCentralDefaultLifetime() {
+        val f = Fixture()
+        val dek = key32()
+        val id = saved(f.secure().createClip("grant validation", session, lockMaterial(dek)))
+        val context = f.authority.issueUnlockContext(id, session)!!
         try {
-            a.grantLocked(1L, ByteArray(16), 1000L)
+            f.authority.grantLocked(context, id, ByteArray(16))
             fail("expected IllegalArgumentException")
         } catch (e: IllegalArgumentException) {
-            // المتوقع.
+            // DEK length is rejected before the grant is installed.
         }
-
-        try {
-            a.grantLocked(1L, ByteArray(32), 0L)
-            fail("expected IllegalArgumentException")
-        } catch (e: IllegalArgumentException) {
-            // المتوقع.
-        }
+        assertEquals(300_000L, ClipAccessAuthority.DEFAULT_GRANT_TTL_MILLIS)
+        assertFalse(f.authority.hasGrant(id))
     }
 
     @Test

@@ -101,6 +101,10 @@ class ClipAccessAuthority internal constructor(
     private val metadataLookup: ((Long) -> ClipMeta?)?,
     private val rotationGate: ClipDekRotationGate?
 ) {
+    companion object {
+        internal const val DEFAULT_GRANT_TTL_MILLIS = 300_000L
+    }
+
     constructor(clock: () -> Long) : this(clock, null, null, null, null)
     internal constructor(clock: () -> Long, vaultGuard: ClipVaultAccessGuard?) :
         this(clock, vaultGuard, null, null, null)
@@ -134,6 +138,13 @@ class ClipAccessAuthority internal constructor(
         override val grantExpiresAt: Long?,
         override val clipGeneration: BigInteger
     ) : ClipAccessTicket
+
+    private class UnlockTicket(
+        override val authorityIdentity: Any,
+        override val clipId: Long,
+        override val vaultToken: VaultSessionAccessToken,
+        override val clipGeneration: BigInteger
+    ) : ClipUnlockTicket
 
     private val identity = Any()
     private var nextGrantGeneration = 0L
@@ -210,21 +221,82 @@ class ClipAccessAuthority internal constructor(
         }
     }
 
-    /** يمنح تصريحًا لمقطع واحد (يُنسخ DEK ويُمسح عند السحب/الانتهاء). */
-    @Synchronized
-    fun grantLocked(clipId: Long, dek: ByteArray, ttlMillis: Long) {
-        if (rotationGate?.isBlocked() == true) {
-            throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NOT_READY, "clip DEK rotation is unresolved")
-        }
-        require(dek.size == AesGcm.KEY_BYTES) { "dek must be 32 bytes" }
-        require(ttlMillis > 0L) { "ttl must be positive" }
+    /** إصدار سياق فتح لمقطع مؤهل قبل إثبات PIN، تحت قفل السلطة نفسه. */
+    internal fun issueUnlockContext(clipId: Long, session: VaultSession?): ClipUnlockContext? =
+        synchronized(this) {
+            if (rotationGate?.isBlocked() == true) {
+                throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NOT_READY)
+            }
+            val meta = metadataLookup?.invoke(clipId) ?: return@synchronized null
+            if (meta.storageState != StorageState.ACTIVE ||
+                meta.pendingKind != PendingKind.NONE ||
+                meta.formatVersion != BodyFormat.ENCRYPTED_V1 ||
+                !meta.locked
+            ) return@synchronized null
 
-        val expiresAt = Math.addExact(clock(), ttlMillis)
-        val generation = Math.addExact(nextGrantGeneration, 1L)
-        val vaultToken = vaultGuard?.capture(null)
-        revokeLocked(clipId)
-        nextGrantGeneration = generation
-        grants[clipId] = Grant(dek.copyOf(), expiresAt, generation, vaultToken)
+            val expected = session
+                ?: throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NO_SESSION)
+            if (!expected.isOpen) {
+                throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NO_SESSION)
+            }
+            val token = try {
+                (vaultGuard ?: throw ClipAccessDeniedException(
+                    ClipAccessDeniedException.Reason.NO_SESSION
+                )).capture(expected)
+            } catch (error: ClipAccessDeniedException) {
+                throw error
+            } catch (error: VaultException) {
+                throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NO_SESSION)
+            }
+            ClipUnlockContext(UnlockTicket(identity, meta.id, token, generationOf(meta.id)))
+        }
+
+    /** اعتماد المنحة باستخدام حصري لرمز الجلسة الملتقط قبل PIN. */
+    internal fun grantLocked(context: ClipUnlockContext, clipId: Long, dek: ByteArray) {
+        require(dek.size == AesGcm.KEY_BYTES) { "dek must be 32 bytes" }
+        context.consume { opaque ->
+            val ticket = opaque as? UnlockTicket
+                ?: throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NOT_READY)
+            synchronized(this) {
+                if (ticket.authorityIdentity !== identity || ticket.clipId != clipId ||
+                    ticket.clipGeneration != generationOf(clipId)
+                ) throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NOT_READY)
+
+                if (rotationGate?.isBlocked() == true) {
+                    throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NOT_READY)
+                }
+                val meta = metadataLookup?.invoke(clipId)
+                    ?: throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NOT_READY)
+                if (meta.storageState != StorageState.ACTIVE ||
+                    meta.pendingKind != PendingKind.NONE ||
+                    meta.formatVersion != BodyFormat.ENCRYPTED_V1 ||
+                    !meta.locked
+                ) throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NOT_READY)
+
+                (vaultGuard ?: throw ClipAccessDeniedException(
+                    ClipAccessDeniedException.Reason.NO_SESSION
+                )).withCurrent(ticket.vaultToken, requireOpenSession = true) {
+                    if (ticket.clipGeneration != generationOf(clipId) ||
+                        rotationGate?.isBlocked() == true
+                    ) throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NOT_READY)
+
+                    val current = metadataLookup?.invoke(clipId)
+                        ?: throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NOT_READY)
+                    if (current.storageState != StorageState.ACTIVE ||
+                        current.pendingKind != PendingKind.NONE ||
+                        current.formatVersion != BodyFormat.ENCRYPTED_V1 ||
+                        !current.locked
+                    ) throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NOT_READY)
+
+                    val expiresAt = Math.addExact(clock(), DEFAULT_GRANT_TTL_MILLIS)
+                    val generation = Math.addExact(nextGrantGeneration, 1L)
+                    // إغلاق مفاتيح الجيل السابق يسبق تثبيت نسخة DEK الجديدة.
+                    revokeLocked(clipId)
+                    nextGrantGeneration = generation
+                    grants[clipId] = Grant(dek.copyOf(), expiresAt, generation, ticket.vaultToken)
+                }
+            }
+        }
     }
 
     @Synchronized

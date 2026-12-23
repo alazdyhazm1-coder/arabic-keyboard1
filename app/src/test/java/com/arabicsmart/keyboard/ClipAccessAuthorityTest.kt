@@ -19,6 +19,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
@@ -45,6 +46,8 @@ class ClipAccessAuthorityTest {
         fun setTransitioning(value: Boolean) = synchronized(lock) {
             transitioning = value
         }
+
+        fun currentSession(): VaultSession? = synchronized(lock) { current?.takeIf { it.isOpen } }
 
         override fun capture(session: VaultSession?): VaultSessionAccessToken = synchronized(lock) {
             if (transitioning) {
@@ -117,6 +120,21 @@ class ClipAccessAuthorityTest {
             ?: throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NOT_READY)
     }
 
+
+    private fun grantMapped(rows: MutableMap<Long, ClipMeta>, authority: ClipAccessAuthority, guard: FakeVaultGuard, locked: ClipMeta, dek: ByteArray) {
+        rows[locked.id] = locked
+        val active = guard.currentSession() ?: session().also(guard::install)
+        val context = authority.issueUnlockContext(locked.id, active)
+            ?: throw AssertionError("locked row did not produce an unlock context")
+        authority.grantLocked(context, locked.id, dek)
+    }
+
+    private fun grantStored(authority: ClipAccessAuthority, guard: FakeVaultGuard, locked: ClipMeta, dek: ByteArray) {
+        val active = guard.currentSession() ?: session().also(guard::install)
+        val context = authority.issueUnlockContext(locked.id, active)
+            ?: throw AssertionError("locked row did not produce an unlock context")
+        authority.grantLocked(context, locked.id, dek)
+    }
 
     private fun activeClip(storage: MemorySecureStorage, locked: Boolean): Long {
         val suffix = if (locked) "locked" else "vmk"
@@ -328,17 +346,98 @@ class ClipAccessAuthorityTest {
     }
 
     @Test
+    fun unlockContextOnlyAcceptsActiveLockedEncryptedRowsAndCurrentSession() {
+        val guard = FakeVaultGuard()
+        val rows = HashMap<Long, ClipMeta>()
+        val authority = ClipAccessAuthority({ 1_000L }, guard) { rows[it] }
+        val activeSession = session()
+        guard.install(activeSession)
+        val eligible = meta(id = 101L, locked = true)
+        rows[eligible.id] = eligible
+        assertNotNull(authority.issueUnlockContext(eligible.id, activeSession))
+        val ineligible = listOf(
+            meta(id = 102L, locked = true, state = StorageState.LEGACY_PLAINTEXT),
+            meta(id = 103L, locked = true, state = StorageState.PENDING),
+            meta(id = 104L, locked = false),
+            meta(id = 105L, locked = true).copy(formatVersion = -1)
+        )
+        ineligible.forEach {
+            rows[it.id] = it
+            assertEquals(null, authority.issueUnlockContext(it.id, activeSession))
+        }
+        denied { authority.issueUnlockContext(eligible.id, session()) }
+        activeSession.close()
+    }
+
+    @Test
+    fun emergencyCloseBetweenContextCaptureAndGrantIsRejectedUsingCountDownLatch() {
+        val guard = FakeVaultGuard()
+        val rows = HashMap<Long, ClipMeta>()
+        val locked = meta(locked = true)
+        rows[locked.id] = locked
+        val authority = ClipAccessAuthority({ 1_000L }, guard) { rows[it] }
+        val activeSession = session()
+        guard.install(activeSession)
+        val context = authority.issueUnlockContext(locked.id, activeSession)!!
+        val reachedGuard = CountDownLatch(1)
+        val releaseGrant = CountDownLatch(1)
+        val failure = java.util.concurrent.atomic.AtomicReference<Throwable?>()
+        guard.beforeWithCurrentLock = {
+            reachedGuard.countDown()
+            check(releaseGrant.await(3, TimeUnit.SECONDS))
+        }
+        val worker = Thread {
+            try {
+                authority.grantLocked(context, locked.id, ByteArray(32) { 0x6A })
+            } catch (error: Throwable) {
+                failure.set(error)
+            }
+        }
+        worker.start()
+        assertTrue(reachedGuard.await(3, TimeUnit.SECONDS))
+        guard.install(null)
+        releaseGrant.countDown()
+        worker.join(3_000L)
+        assertFalse(worker.isAlive)
+        assertTrue(failure.get() is ClipAccessDeniedException)
+        assertFalse(authority.hasGrant(locked.id))
+    }
+
+    @Test
+    fun changedClipGenerationOrDeletionInvalidatesUnlockContext() {
+        val storage = MemorySecureStorage()
+        val changedId = activeClip(storage, locked = true)
+        val deletedId = activeClip(storage, locked = true)
+        val guard = FakeVaultGuard()
+        val activeSession = session()
+        guard.install(activeSession)
+        val authority = ClipAccessAuthority({ 1_000L }, guard, storage)
+        val changed = authority.issueUnlockContext(changedId, activeSession)!!
+        val deleted = authority.issueUnlockContext(deletedId, activeSession)!!
+        authority.withStorageMutation { changedIdRefresher -> changedIdRefresher(changedId) }
+        denied { authority.grantLocked(changed, changedId, ByteArray(32) { 1 }) }
+        authority.withStorageMutation {
+            storage.delete(deletedId)
+            it(deletedId)
+        }
+        denied { authority.grantLocked(deleted, deletedId, ByteArray(32) { 2 }) }
+        assertFalse(authority.hasGrant(changedId))
+        assertFalse(authority.hasGrant(deletedId))
+        activeSession.close()
+    }
+
+    @Test
     fun revokedAndReissuedGrantDoesNotReviveTheOldTicket() {
         val guard = FakeVaultGuard()
         val rows = HashMap<Long, ClipMeta>()
         val authority = ClipAccessAuthority({ 1_000L }, guard) { rows[it] }
         val locked = meta(locked = true)
         val dek = ByteArray(32) { 9 }
-        authority.grantLocked(7L, dek, 500L)
+        grantMapped(rows, authority, guard, locked, dek)
         val ticket = issue(rows, authority, locked, ClipAccessOperation.COPY)
 
         authority.revoke(7L)
-        authority.grantLocked(7L, dek, 500L)
+        grantMapped(rows, authority, guard, locked, dek)
         denied { authority.withAuthorizedEffect(ticket, locked.id, ClipAccessOperation.COPY) {} }
     }
 
@@ -350,14 +449,14 @@ class ClipAccessAuthorityTest {
         val locked = meta(locked = true)
         val dek = ByteArray(32) { 5 }
 
-        authority.grantLocked(7L, dek, 500L)
+        grantMapped(rows, authority, guard, locked, dek)
         val oldTicket = issue(rows, authority, locked, ClipAccessOperation.COPY)
 
         guard.install(null) // محاكاة قفل/إغلاق يرفع جيل المدير قبل مستمع revokeAll.
         assertFalse(authority.hasGrant(7L))
         denied { authority.withAuthorizedEffect(oldTicket, locked.id, ClipAccessOperation.COPY) {} }
 
-        authority.grantLocked(7L, dek, 500L)
+        grantMapped(rows, authority, guard, locked, dek)
         val newTicket = issue(rows, authority, locked, ClipAccessOperation.COPY)
         var ran = false
         authority.withAuthorizedEffect(newTicket, locked.id, ClipAccessOperation.COPY) { ran = true }
@@ -370,7 +469,7 @@ class ClipAccessAuthorityTest {
         val rows = HashMap<Long, ClipMeta>()
         val authority = ClipAccessAuthority({ 1_000L }, guard) { rows[it] }
         val locked = meta(locked = true)
-        authority.grantLocked(7L, ByteArray(32) { 6 }, 500L)
+        grantMapped(rows, authority, guard, locked, ByteArray(32) { 6 })
         val ticket = issue(rows, authority, locked, ClipAccessOperation.COPY)
 
         guard.setTransitioning(true)
@@ -388,7 +487,7 @@ class ClipAccessAuthorityTest {
         val rows = HashMap<Long, ClipMeta>()
         val authority = ClipAccessAuthority({ 1_000L }, guard) { rows[it] }
         val locked = meta(locked = true)
-        authority.grantLocked(7L, ByteArray(32) { 1 }, 500L)
+        grantMapped(rows, authority, guard, locked, ByteArray(32) { 1 })
         val ticket = issue(rows, authority, locked, ClipAccessOperation.SHARE)
 
         authority.revokeAll()
@@ -402,18 +501,18 @@ class ClipAccessAuthorityTest {
         val rows = HashMap<Long, ClipMeta>()
         val authority = ClipAccessAuthority(clock::read, guard) { rows[it] }
         val locked = meta(locked = true)
-        authority.grantLocked(7L, ByteArray(32) { 1 }, 10L)
+        grantMapped(rows, authority, guard, locked, ByteArray(32) { 1 })
         val ticket = issue(rows, authority, locked, ClipAccessOperation.COPY)
 
-        clock.now = 1_009L
+        clock.now = 1_000L + ClipAccessAuthority.DEFAULT_GRANT_TTL_MILLIS - 1L
         authority.withAuthorizedEffect(ticket, locked.id, ClipAccessOperation.COPY) {}
 
-        clock.now = 1_010L
+        clock.now = 1_000L + ClipAccessAuthority.DEFAULT_GRANT_TTL_MILLIS
         denied { authority.withAuthorizedEffect(ticket, locked.id, ClipAccessOperation.COPY) {} }
 
-        authority.grantLocked(7L, ByteArray(32) { 1 }, 10L)
+        grantMapped(rows, authority, guard, locked, ByteArray(32) { 1 })
         val afterTicket = issue(rows, authority, locked, ClipAccessOperation.COPY)
-        clock.now = 1_021L
+        clock.now = 1_000L + 2L * ClipAccessAuthority.DEFAULT_GRANT_TTL_MILLIS
         denied { authority.withAuthorizedEffect(afterTicket, locked.id, ClipAccessOperation.COPY) {} }
     }
 
@@ -425,7 +524,7 @@ class ClipAccessAuthorityTest {
         val authority = ClipAccessAuthority(clock::read, guard) { rows[it] }
         val locked = meta(locked = true)
         val suppliedDek = ByteArray(32) { 0x5A }
-        authority.grantLocked(7L, suppliedDek, 10L)
+        grantMapped(rows, authority, guard, locked, suppliedDek)
         val ticket = issue(rows, authority, locked, ClipAccessOperation.COPY)
 
         // Keep a reference to the stored DEK so the wipe can be asserted after expiry.
@@ -477,7 +576,7 @@ class ClipAccessAuthorityTest {
         assertFalse(effectRan.get())
 
         // The effect is now blocked on the same monitor used by withCurrent().
-        clock.now = 1_010L
+        clock.now = 1_000L + ClipAccessAuthority.DEFAULT_GRANT_TTL_MILLIS
         releaseLock.countDown()
         effect.join(3_000L)
         lockHolder.join(3_000L)
@@ -497,7 +596,7 @@ class ClipAccessAuthorityTest {
         val rows = HashMap<Long, ClipMeta>()
         val authority = ClipAccessAuthority({ 1_000L }, guard) { rows[it] }
         val locked = meta(locked = true)
-        authority.grantLocked(7L, ByteArray(32) { 1 }, 500L)
+        grantMapped(rows, authority, guard, locked, ByteArray(32) { 1 })
         val ticket = issue(rows, authority, locked, ClipAccessOperation.COPY)
         val entered = CountDownLatch(1)
         val release = CountDownLatch(1)
@@ -548,7 +647,7 @@ class ClipAccessAuthorityTest {
         val rows = HashMap<Long, ClipMeta>()
         val authority = ClipAccessAuthority({ 1_000L }, guard) { rows[it] }
         val locked = meta(locked = true)
-        authority.grantLocked(7L, ByteArray(32) { 1 }, 500L)
+        grantMapped(rows, authority, guard, locked, ByteArray(32) { 1 })
         val ticket = issue(rows, authority, locked, ClipAccessOperation.COPY)
         authority.revoke(7L)
 
@@ -564,44 +663,46 @@ class ClipAccessAuthorityTest {
     @Test
     fun rotationGateRevokesExistingGrantsAndRejectsNewGrantsWithoutStorageAccess() {
         val gate = ClipDekRotationGate()
-        val authority = ClipAccessAuthority({ 1_000L }, null, null, { null }, gate)
+        val guard = FakeVaultGuard()
         val locked = meta(locked = true)
+        val rows = hashMapOf(locked.id to locked)
+        val activeSession = session()
+        guard.install(activeSession)
+        val authority = ClipAccessAuthority({ 1_000L }, guard, null, { rows[it] }, gate)
 
         assertFalse(authority.isAllowed(locked))
         try {
-            authority.grantLocked(locked.id, ByteArray(32) { 7 }, 10_000L)
-            fail("rotation gate must reject new grants before startup recovery")
+            authority.issueUnlockContext(locked.id, activeSession)
+            fail("rotation gate must reject unlock contexts before startup recovery")
         } catch (error: ClipAccessDeniedException) {
             assertEquals(ClipAccessDeniedException.Reason.NOT_READY, error.reason)
         }
-
         gate.releaseAfterRecovery()
-        authority.grantLocked(locked.id, ByteArray(32) { 8 }, 10_000L)
+        val context = authority.issueUnlockContext(locked.id, activeSession)!!
+        authority.grantLocked(context, locked.id, ByteArray(32) { 8 })
         assertTrue(authority.hasGrant(locked.id))
         assertTrue(authority.isAllowed(locked))
-
-        // كائن ClipKeys سابق يحمل نسخة DEK مستقلة عن سجل المنحة؛ يجب مسحها أيضًا.
-        val issuedKeys = authority.keysForNew(locked.id, null, ByteArray(32) { 6 })
+        val issuedKeys = authority.openKeys(locked, null)
         issuedKeys.wrapper.wrap(ByteArray(32) { 4 }, "probe".toByteArray())
 
         gate.attachRevoker(authority::revokeAll)
         gate.blockAndRevoke()
-
         assertFalse(authority.hasGrant(locked.id))
         assertFalse(issuedKeys.isValid())
         try {
             issuedKeys.wrapper.wrap(ByteArray(32) { 5 }, "probe".toByteArray())
             fail("rotation revoke must wipe already-issued DEK key wrappers")
         } catch (_: Exception) {
-            // Expected: the tracked ClipKeys instance was closed and its DEK wiped.
+            // expected
         }
         assertFalse(authority.isAllowed(locked))
         try {
-            authority.grantLocked(locked.id, ByteArray(32) { 9 }, 10_000L)
-            fail("rotation gate must reject grants during an unresolved rotation")
+            authority.issueUnlockContext(locked.id, activeSession)
+            fail("rotation gate must reject unlock contexts during unresolved rotation")
         } catch (error: ClipAccessDeniedException) {
             assertEquals(ClipAccessDeniedException.Reason.NOT_READY, error.reason)
         }
+        activeSession.close()
     }
 
     @Test
@@ -633,8 +734,9 @@ class ClipAccessAuthorityTest {
     fun revokingALockedClipGrantClosesItsDerivedClipKeys() {
         val locked = meta(locked = true)
         val rows = hashMapOf(locked.id to locked)
-        val authority = ClipAccessAuthority({ 1_000L }, null, null, { rows[it] })
-        authority.grantLocked(locked.id, ByteArray(32) { 0x31 }, 500L)
+        val guard = FakeVaultGuard()
+        val authority = ClipAccessAuthority({ 1_000L }, guard, null, { rows[it] })
+        grantMapped(rows, authority, guard, locked, ByteArray(32) { 0x31 })
         val keys = authority.openKeys(locked, null)
         val derivedDekField = keys.wrapper.javaClass.getDeclaredField("dek").apply { isAccessible = true }
         val derivedDek = derivedDekField.get(keys.wrapper) as ByteArray
@@ -656,8 +758,9 @@ class ClipAccessAuthorityTest {
     fun changingALockedRowInsideStorageMutationClosesItsGrantKeys() {
         val storage = MemorySecureStorage()
         val id = activeClip(storage, locked = true)
-        val authority = ClipAccessAuthority({ 1_000L }, null, storage)
-        authority.grantLocked(id, ByteArray(32) { 0x42 }, 500L)
+        val guard = FakeVaultGuard()
+        val authority = ClipAccessAuthority({ 1_000L }, guard, storage)
+        grantStored(authority, guard, storage.get(id)!!, ByteArray(32) { 0x42 })
         val keys = authority.openKeys(storage.get(id)!!, null)
         val derivedDekField = keys.wrapper.javaClass.getDeclaredField("dek").apply { isAccessible = true }
         val derivedDek = derivedDekField.get(keys.wrapper) as ByteArray
@@ -678,9 +781,10 @@ class ClipAccessAuthorityTest {
         val clock = Clock()
         val locked = meta(locked = true)
         val rows = hashMapOf(locked.id to locked)
-        val authority = ClipAccessAuthority(clock::read, null, null, { rows[it] })
+        val guard = FakeVaultGuard()
+        val authority = ClipAccessAuthority(clock::read, guard, null, { rows[it] })
         val suppliedDek = ByteArray(32) { 0x53 }
-        authority.grantLocked(locked.id, suppliedDek, 10L)
+        grantMapped(rows, authority, guard, locked, suppliedDek)
         val grantsField = ClipAccessAuthority::class.java.getDeclaredField("grants").apply { isAccessible = true }
         @Suppress("UNCHECKED_CAST")
         val grants = grantsField.get(authority) as Map<Long, Any>
@@ -691,7 +795,7 @@ class ClipAccessAuthorityTest {
         val derivedDekField = keys.wrapper.javaClass.getDeclaredField("dek").apply { isAccessible = true }
         val derivedDek = derivedDekField.get(keys.wrapper) as ByteArray
 
-        clock.now = 1_010L
+        clock.now = 1_000L + ClipAccessAuthority.DEFAULT_GRANT_TTL_MILLIS
         assertFalse(keys.isValid())
 
         assertFalse(authority.hasGrant(locked.id))
@@ -709,7 +813,7 @@ class ClipAccessAuthorityTest {
         val locked = meta(locked = true)
         val rows = hashMapOf(locked.id to locked)
         val authority = ClipAccessAuthority({ 1_000L }, guard, null, { rows[it] })
-        authority.grantLocked(locked.id, ByteArray(32) { 0x64 }, 500L)
+        grantMapped(rows, authority, guard, locked, ByteArray(32) { 0x64 })
         val keys = authority.openKeys(locked, null)
         val derivedDekField = keys.wrapper.javaClass.getDeclaredField("dek").apply { isAccessible = true }
         val derivedDek = derivedDekField.get(keys.wrapper) as ByteArray
@@ -727,10 +831,12 @@ class ClipAccessAuthorityTest {
         val storage = MemorySecureStorage()
         val vmkClipId = activeClip(storage, locked = false)
         val dekClipId = activeClip(storage, locked = true)
-        val authority = ClipAccessAuthority({ 1_000L }, null, storage)
+        val guard = FakeVaultGuard()
+        val authority = ClipAccessAuthority({ 1_000L }, guard, storage)
         val ownerSession = session()
+        guard.install(ownerSession)
         val vmkKeys = authority.openKeys(storage.get(vmkClipId)!!, ownerSession)
-        authority.grantLocked(dekClipId, ByteArray(32) { 0x75 }, 500L)
+        grantStored(authority, guard, storage.get(dekClipId)!!, ByteArray(32) { 0x75 })
         val dekKeys = authority.openKeys(storage.get(dekClipId)!!, null)
         val derivedDekField = dekKeys.wrapper.javaClass.getDeclaredField("dek").apply { isAccessible = true }
         val derivedDek = derivedDekField.get(dekKeys.wrapper) as ByteArray

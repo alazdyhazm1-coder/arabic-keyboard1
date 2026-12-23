@@ -244,6 +244,31 @@ internal class ClipOperationRouter(
             is SecureUpdateResult.Failed -> UpdateResult.Failed
         }
 
+    /** فتح مؤقت لمقطع ACTIVE مقفل عبر إثبات PIN، بلا تغيير دائم في الصف. */
+    override fun unlockClip(id: Long, pin: CharArray): Boolean {
+        try {
+            val session = gate.session()
+                ?: throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NO_SESSION)
+            if (!session.isOpen) {
+                throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NO_SESSION)
+            }
+            val expectedVaultId = session.vaultId.copyOf()
+            try {
+                val context = secure.beginUnlockContext(id, session) ?: return false
+                return gate.withVerifiedPinWrapKey(pin) { vaultId, pinWrapKey ->
+                    if (!MessageDigest.isEqual(vaultId, expectedVaultId)) {
+                        throw VaultException(VaultError.ENVELOPE_CORRUPT, "PIN proof belongs to a different vault")
+                    }
+                    secure.unlockClip(id, context, vaultId, pinWrapKey)
+                }
+            } finally {
+                expectedVaultId.fill(0)
+            }
+        } finally {
+            pin.fill('\u0000')
+        }
+    }
+
     /**
      * مسار القفل الإنتاجي: جلسة ثم تذكرة EDIT، وبعدها فقط إثبات PIN عبر G1. لا يُستعمل
      * مسار LEGACY/PENDING ولا تُمنح صلاحية DEK تلقائيًا بعد اعتماد القفل.

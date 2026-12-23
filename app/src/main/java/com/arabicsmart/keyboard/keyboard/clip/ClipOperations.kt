@@ -33,6 +33,9 @@ interface ClipOperations : ClipMigrationOperations {
     fun lockClip(id: Long, pin: CharArray): Boolean =
         throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NOT_READY)
 
+    fun unlockClip(id: Long, pin: CharArray): Boolean =
+        throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NOT_READY)
+
     fun recordAction(id: Long, action: Int): Boolean
 
     fun setPinned(id: Long, pinned: Boolean): Boolean

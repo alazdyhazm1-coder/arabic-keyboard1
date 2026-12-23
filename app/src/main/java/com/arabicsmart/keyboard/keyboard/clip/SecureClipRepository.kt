@@ -148,6 +148,42 @@ class SecureClipRepository(
         block: () -> T
     ): T = context.withAuthorizedEffect(authority, clipId, operation, block)
 
+    internal fun beginUnlockContext(clipId: Long, session: VaultSession?): ClipUnlockContext? =
+        authority.issueUnlockContext(clipId, session)
+
+    /** فك DEK واعتماد المنحة في الذاكرة؛ لا توجد أي كتابة إلى التخزين. */
+    internal fun unlockClip(
+        clipId: Long,
+        context: ClipUnlockContext,
+        vaultId: ByteArray,
+        pinWrapKey: ByteArray
+    ): Boolean {
+        val meta = storage.getIncludingHidden(clipId) ?: return false
+        if (meta.storageState != StorageState.ACTIVE ||
+            meta.pendingKind != PendingKind.NONE ||
+            meta.formatVersion != BodyFormat.ENCRYPTED_V1 ||
+            !meta.locked
+        ) return false
+
+        val secureRow = rows.readSecure(clipId) ?: return false
+        val envelope = secureRow.dekWrap ?: run {
+            secureRow.fileId?.fill(0)
+            secureRow.metaBlob?.fill(0)
+            return false
+        }
+        var dek: ByteArray? = null
+        try {
+            dek = ClipDekEnvelope.openForPin(envelope, pinWrapKey, vaultId, clipId)
+            authority.grantLocked(context, clipId, dek)
+            return true
+        } finally {
+            dek?.fill(0)
+            envelope.fill(0)
+            secureRow.fileId?.fill(0)
+            secureRow.metaBlob?.fill(0)
+        }
+    }
+
     private fun fileIdHex(fileId: ByteArray): String = buildString(fileId.size * 2) {
         for (byte in fileId) append((byte.toInt() and 0xff).toString(16).padStart(2, '0'))
     }

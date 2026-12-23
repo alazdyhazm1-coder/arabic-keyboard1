@@ -109,6 +109,17 @@ class ClipDekEnvelopeTest {
     }
 
     @Test
+    fun openForPinRejectsMalformedEnvelopeWithoutReturningDek() {
+        val pinKey = freshWrapKey()
+        val vault = freshVaultId()
+        expect(VaultError.ENVELOPE_CORRUPT) {
+            ClipDekEnvelope.openForPin(byteArrayOf(1, 2, 3), pinKey, vault, 127L)
+        }
+        pinKey.fill(0)
+        vault.fill(0)
+    }
+
+    @Test
     fun rejectsAnIncorrectPinWrapKey() {
         val dek = freshDek()
         val pinKey = freshWrapKey()

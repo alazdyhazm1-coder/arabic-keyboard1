@@ -37,6 +37,7 @@ import java.io.File
 import java.io.IOException
 import java.security.SecureRandom
 import java.security.KeyPairGenerator
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -83,6 +84,7 @@ class ClipOperationRouterTest {
         var started = false
         val pinWrapKey = ByteArray(32) { (it * 7 + 3).toByte() }
         var pinProofCalls = 0
+        var beforePinProofCallback: (() -> Unit)? = null
 
         var current: VaultSession?
             get() = synchronized(sessionLock) { currentSession }
@@ -114,6 +116,7 @@ class ClipOperationRouterTest {
             val vaultIdCopy = active.vaultId.copyOf()
             val keyCopy = pinWrapKey.copyOf()
             return try {
+                beforePinProofCallback?.invoke()
                 block(vaultIdCopy, keyCopy)
             } finally {
                 vaultIdCopy.fill(0)
@@ -545,6 +548,145 @@ class ClipOperationRouterTest {
             row.metaBlob?.fill(0)
             row.dekWrap?.fill(0)
         }
+    }
+
+    @Test
+    fun unlockSuccessIssuesTemporaryGrantAndPreservesAllStoredFields() {
+        val f = Fixture()
+        f.start()
+        val text = "temporary unlock only"
+        val id = saved(f.router.saveFromEditor(text))
+        assertTrue(f.router.lockClip(id, "123456".toCharArray()))
+        val before = f.storage.get(id)!!
+        val oldSecure = f.storage.readSecure(id)!!
+        val oldFileId = oldSecure.fileId!!.copyOf()
+        val oldMeta = oldSecure.metaBlob!!.copyOf()
+        val oldWrap = oldSecure.dekWrap!!.copyOf()
+        val recoveryCalls = f.recovery.createCalls
+        val pin = "123456".toCharArray()
+        assertTrue(f.router.unlockClip(id, pin))
+        assertEquals(text, f.router.readText(id))
+        assertEquals(before, f.storage.get(id))
+        val currentSecure = f.storage.readSecure(id)!!
+        assertTrue(f.storage.get(id)!!.locked)
+        assertArrayEquals(oldFileId, currentSecure.fileId!!)
+        assertArrayEquals(oldMeta, currentSecure.metaBlob!!)
+        assertArrayEquals(oldWrap, currentSecure.dekWrap!!)
+        assertTrue(pin.all { it == '\u0000' })
+        assertEquals(recoveryCalls, f.recovery.createCalls)
+        oldFileId.fill(0); oldMeta.fill(0); oldWrap.fill(0)
+        oldSecure.fileId?.fill(0); oldSecure.metaBlob?.fill(0); oldSecure.dekWrap?.fill(0)
+        currentSecure.fileId?.fill(0); currentSecure.metaBlob?.fill(0); currentSecure.dekWrap?.fill(0)
+    }
+
+    @Test
+    fun wrongPinDoesNotCreateGrantOrChangeLockedRowAndWipesPin() {
+        val f = Fixture()
+        f.start()
+        val id = saved(f.router.saveFromEditor("wrong PIN unlock"))
+        assertTrue(f.router.lockClip(id, "123456".toCharArray()))
+        val before = f.storage.get(id)!!
+        val oldSecure = f.storage.readSecure(id)!!
+        val oldWrap = oldSecure.dekWrap!!.copyOf()
+        val pin = "000000".toCharArray()
+        try {
+            f.router.unlockClip(id, pin)
+            fail("wrong PIN must be rejected")
+        } catch (error: VaultException) {
+            assertEquals(VaultError.WRONG_PIN, error.error)
+        }
+        assertEquals(before, f.storage.get(id))
+        assertArrayEquals(oldWrap, f.storage.readSecure(id)!!.dekWrap!!)
+        assertFalse(f.authority.hasGrant(id))
+        assertTrue(pin.all { it == '\u0000' })
+        oldSecure.fileId?.fill(0); oldSecure.metaBlob?.fill(0); oldSecure.dekWrap?.fill(0)
+        oldWrap.fill(0)
+    }
+
+    @Test
+    fun unlockRejectsLegacyBeforePinAndMissingWrapWithoutGrant() {
+        val f = Fixture()
+        val legacy = f.legacyClip("legacy remains closed")
+        f.start()
+        val legacyPin = "123456".toCharArray()
+        assertFalse(f.router.unlockClip(legacy, legacyPin))
+        assertEquals(0, f.gate.pinProofCalls)
+        assertTrue(legacyPin.all { it == '\u0000' })
+        val id = saved(f.router.saveFromEditor("missing wrap"))
+        assertTrue(f.router.lockClip(id, "123456".toCharArray()))
+        assertTrue(f.storage.setLockedAndWrap(id, locked = true, dekWrap = null))
+        val missingPin = "123456".toCharArray()
+        assertFalse(f.router.unlockClip(id, missingPin))
+        assertEquals(2, f.gate.pinProofCalls)
+        assertTrue(missingPin.all { it == '\u0000' })
+        assertFalse(f.authority.hasGrant(id))
+    }
+
+    @Test
+    fun emergencySessionCloseBetweenContextAndPinCallbackRejectsGrant() {
+        val f = Fixture()
+        f.start()
+        val id = saved(f.router.saveFromEditor("session race"))
+        assertTrue(f.router.lockClip(id, "123456".toCharArray()))
+        val pin = "123456".toCharArray()
+        f.gate.beforePinProofCallback = { session.close() }
+        assertEquals(
+            ClipAccessDeniedException.Reason.NO_SESSION,
+            denied { f.router.unlockClip(id, pin) }
+        )
+        assertFalse(f.authority.hasGrant(id))
+        assertTrue(pin.all { it == '\u0000' })
+    }
+
+    @Test
+    fun replacedVaultSessionAfterUnlockContextCaptureRejectsGrant() {
+        val f = Fixture()
+        f.start()
+        val id = saved(f.router.saveFromEditor("session replacement"))
+        assertTrue(f.router.lockClip(id, "123456".toCharArray()))
+        val pin = "123456".toCharArray()
+        f.gate.beforePinProofCallback = { f.gate.current = newSession() }
+        assertEquals(
+            ClipAccessDeniedException.Reason.NO_SESSION,
+            denied { f.router.unlockClip(id, pin) }
+        )
+        assertFalse(f.authority.hasGrant(id))
+        assertTrue(pin.all { it == '\u0000' })
+    }
+
+    @Test
+    fun secondUnlockReplacesGrantAndClosesPreviousClipKeys() {
+        val f = Fixture()
+        f.start()
+        val id = saved(f.router.saveFromEditor("replace grant"))
+        assertTrue(f.router.lockClip(id, "123456".toCharArray()))
+        assertTrue(f.router.unlockClip(id, "123456".toCharArray()))
+        val oldKeys = f.authority.openKeys(f.storage.get(id)!!, session)
+        assertTrue(oldKeys.isValid())
+        assertTrue(f.router.unlockClip(id, "123456".toCharArray()))
+        assertFalse(oldKeys.isValid())
+        try {
+            oldKeys.wrapper.wrap(ByteArray(32) { 1 }, "aad".toByteArray())
+            fail("replacement must wipe keys issued by previous grant")
+        } catch (_: Exception) {
+            // expected
+        }
+    }
+
+    @Test
+    fun unlockRequiresCurrentOpenSessionBeforePinProof() {
+        val f = Fixture()
+        f.start()
+        val id = saved(f.router.saveFromEditor("session required"))
+        assertTrue(f.router.lockClip(id, "123456".toCharArray()))
+        f.gate.current = null
+        val pin = "123456".toCharArray()
+        assertEquals(
+            ClipAccessDeniedException.Reason.NO_SESSION,
+            denied { f.router.unlockClip(id, pin) }
+        )
+        assertEquals(1, f.gate.pinProofCalls)
+        assertTrue(pin.all { it == '\u0000' })
     }
 
     @Test

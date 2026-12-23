@@ -132,8 +132,14 @@ object ClipDekEnvelope {
     ): ByteArray {
         validateKeyBytes(pinWrapKey, "PIN wrap key")
         val parsed = parse(envelope)
-        requireIdentity(parsed, expectedVaultId, expectedClipId)
-        return decryptPin(parsed, pinWrapKey)
+        try {
+            requireIdentity(parsed, expectedVaultId, expectedClipId)
+            return decryptPin(parsed, pinWrapKey)
+        } finally {
+            parsed.vaultId.fill(0)
+            parsed.pinWrap.fill(0)
+            parsed.recoveryWrap.fill(0)
+        }
     }
 
     /**
