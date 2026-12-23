@@ -15,6 +15,8 @@ import com.arabicsmart.keyboard.vault.VaultException
 import com.arabicsmart.keyboard.vault.VaultFault
 import com.arabicsmart.keyboard.vault.VaultManager
 import com.arabicsmart.keyboard.vault.PinEnvelopeRotationCoordinator
+import com.arabicsmart.keyboard.vault.PinKdf
+import com.arabicsmart.keyboard.vault.VaultEnvelope
 import com.arabicsmart.keyboard.vault.PinRotationMode
 import com.arabicsmart.keyboard.vault.VaultLockLease
 import com.arabicsmart.keyboard.vault.VaultLockPreparation
@@ -1685,4 +1687,172 @@ class VaultManagerTest {
         assertEquals(VaultError.STORE_FAILURE, reopen.error)
         assertNull(manager.currentSession())
     }
+    @Test
+    fun managerPinProofReturnsTheCurrentEnvelopeKeyWithoutCreatingOrReplacingTheSession() {
+        val env = Env()
+        val manager = env.manager()
+        assertTrue(env.setup(manager).ok)
+        val session = manager.currentSession()!!
+        val token = manager.captureClipAccessToken(session)
+        val record = VaultRecord.decode(env.vaultFile.readBytes())
+        val parsed = VaultEnvelope.parse(record.pinEnvelope)
+        val expectedPinWrapKey = PinKdf(env.pepper).deriveWrapKey(pin(), parsed.kdf!!)
+        val enteredPin = pin()
+        var receivedVaultId: ByteArray? = null
+        var receivedPinWrapKey: ByteArray? = null
+        var authorizedEffectRan = false
+
+        val result = manager.withVerifiedPinWrapKey(enteredPin) { vaultId, pinWrapKey ->
+            receivedVaultId = vaultId
+            receivedPinWrapKey = pinWrapKey
+            assertArrayEquals(parsed.vaultId, vaultId)
+            assertArrayEquals(expectedPinWrapKey, pinWrapKey)
+            assertSame(session, manager.currentSession())
+            assertEquals(true, manager.matchesClipAccessToken(token))
+            manager.withClipAccessToken(token, requireOpenSession = true) {
+                authorizedEffectRan = true
+            }
+            "proof-complete"
+        }
+
+        assertEquals("proof-complete", result)
+        assertTrue(authorizedEffectRan)
+        assertSame(session, manager.currentSession())
+        assertTrue(session.isOpen)
+        assertTrue(enteredPin.all { it == '\u0000' })
+        assertTrue(receivedVaultId!!.all { it == 0.toByte() })
+        assertTrue(receivedPinWrapKey!!.all { it == 0.toByte() })
+        expectedPinWrapKey.fill(0)
+        parsed.vaultId.fill(0)
+        parsed.aad.fill(0)
+        parsed.sealed.fill(0)
+        parsed.kdf!!.salt.fill(0)
+    }
+
+    @Test
+    fun managerPinProofReservationKeepsSessionAccessAndRejectsOverlappingVaultOperations() {
+        val env = Env()
+        val manager = env.manager()
+        assertTrue(env.setup(manager).ok)
+        val session = manager.currentSession()!!
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val finished = CountDownLatch(1)
+        val workerFailure = java.util.concurrent.atomic.AtomicReference<Throwable?>()
+        val proofThread = Thread({
+            try {
+                manager.withVerifiedPinWrapKey(pin()) { _, _ ->
+                    entered.countDown()
+                    check(release.await(10, TimeUnit.SECONDS))
+                    "worker-finished"
+                }
+            } catch (error: Throwable) {
+                workerFailure.set(error)
+            } finally {
+                finished.countDown()
+            }
+        }, "clip-io-pin-proof")
+
+        proofThread.start()
+        assertTrue("PIN proof callback did not start", entered.await(10, TimeUnit.SECONDS))
+        assertSame("proof must not hide the current VMK session", session, manager.currentSession())
+
+        val token = manager.captureClipAccessToken(session)
+        assertEquals(true, manager.matchesClipAccessToken(token))
+        var authorizedEffectRan = false
+        manager.withClipAccessToken(token, requireOpenSession = true) {
+            authorizedEffectRan = true
+        }
+        assertTrue("proof must not block existing clip access tokens", authorizedEffectRan)
+
+        val lockResult = call { manager.lock(it) }
+        assertEquals(VaultError.LOCK_PREPARATION_FAILED, lockResult.error)
+
+        val changeOld = pin()
+        val changeNew = pin("654321")
+        val resetPin = pin("999999")
+        val unlockPin = pin()
+        val completeSetupPin = pin("222222")
+        assertEquals(VaultError.LOCK_PREPARATION_FAILED, call { manager.changePin(changeOld, changeNew, it) }.error)
+        assertEquals(VaultError.LOCK_PREPARATION_FAILED, call { manager.resetPin(resetPin, it) }.error)
+        assertEquals(VaultError.LOCK_PREPARATION_FAILED, call { manager.unlock(unlockPin, it) }.error)
+        assertEquals(VaultError.LOCK_PREPARATION_FAILED, call { manager.beginSetup(it) }.error)
+        assertEquals(VaultError.LOCK_PREPARATION_FAILED, call { manager.completeSetup(completeSetupPin, it) }.error)
+        for (array in listOf(changeOld, changeNew, resetPin, unlockPin, completeSetupPin)) {
+            assertWiped(array)
+        }
+        assertSame(session, manager.currentSession())
+
+        // الطوارئ لا تنتظر callback ولا تُمنع بحجز إثبات PIN.
+        manager.emergencyClose()
+        assertFalse(session.isOpen)
+        assertNull(manager.currentSession())
+
+        release.countDown()
+        assertTrue("proof worker did not finish", finished.await(10, TimeUnit.SECONDS))
+        proofThread.join(3_000L)
+        assertFalse(proofThread.isAlive)
+        assertNull(workerFailure.get())
+        assertNull("proof must not install a new session after emergencyClose", manager.currentSession())
+    }
+
+    @Test
+    fun managerPinProofIsRejectedWhileNaturalLockPreparationIsActive() {
+        val env = Env()
+        val manager = env.manager(registerPreparation = false)
+        assertTrue(env.setup(manager).ok)
+        val session = manager.currentSession()!!
+        var completeLock: ((Boolean) -> Unit)? = null
+        manager.registerLockPreparation(object : VaultLockPreparation {
+            override fun prepareLock(lease: VaultLockLease, completed: (Boolean) -> Unit) {
+                completeLock = completed
+            }
+        })
+
+        manager.lock()
+        assertNull(manager.currentSession())
+        val attempt = pin()
+        try {
+            manager.withVerifiedPinWrapKey(attempt) { _, _ ->
+                fail("PIN proof must not run while lock preparation is active")
+            }
+            fail("expected lock preparation refusal")
+        } catch (error: VaultException) {
+            assertEquals(VaultError.LOCK_PREPARATION_FAILED, error.error)
+        }
+
+        assertWiped(attempt)
+        completeLock!!(false)
+        assertSame(session, manager.currentSession())
+        assertTrue(session.isOpen)
+    }
+
+    @Test
+    fun managerPinProofWipesCallbackBuffersAndReleasesReservationWhenCallbackThrows() {
+        val env = Env()
+        val manager = env.manager()
+        assertTrue(env.setup(manager).ok)
+        val attempt = pin()
+        var receivedVaultId: ByteArray? = null
+        var receivedPinWrapKey: ByteArray? = null
+
+        try {
+            manager.withVerifiedPinWrapKey(attempt) { vaultId, pinWrapKey ->
+                receivedVaultId = vaultId
+                receivedPinWrapKey = pinWrapKey
+                throw IllegalStateException("simulated downstream work failure")
+            }
+            fail("expected callback failure")
+        } catch (_: IllegalStateException) {
+            // Expected: the proof reservation and callback buffers must still be released.
+        }
+
+        assertWiped(attempt)
+        assertTrue(receivedVaultId!!.all { it == 0.toByte() })
+        assertTrue(receivedPinWrapKey!!.all { it == 0.toByte() })
+        assertTrue("natural lock is available after callback returns", call { manager.lock(it) }.ok)
+        assertNull(manager.currentSession())
+    }
+
+
 }

@@ -80,6 +80,9 @@ class VaultManager internal constructor(
     // يبقى currentSession متاحًا أثناء resetPin لأن VMK لا يتغير؛ يمنع فقط بدء قفل طبيعي متداخل.
     private var resetPinInProgress: Boolean = false
     private var pinRotationInProgress: Boolean = false
+    // حجز مستقل لإثبات PIN، وحجز متبادل لعمليات إعداد/فتح/تغيير بيانات اعتماد الخزنة.
+    private var pinProofInProgress: Boolean = false
+    private var pinOperationInProgress: Boolean = false
     @Volatile private var pinRotationCoordinator: PinEnvelopeRotationCoordinator? = null
     @Volatile private var lockPreparation: VaultLockPreparation? = null
 
@@ -185,6 +188,59 @@ class VaultManager internal constructor(
     fun isUnlocked(): Boolean = currentSession() != null
 
     /**
+     * مسار متزامن داخلي لخدمة clip-io. لا ينشئ جلسة ولا يغير الجلسة الحالية؛
+     * يثبت PIN بعد استرداد سجل التدوير ويمرر مادة التغليف المؤقتة إلى callback فقط.
+     */
+    internal fun <T> withVerifiedPinWrapKey(
+        pin: CharArray,
+        block: (vaultId: ByteArray, pinWrapKey: ByteArray) -> T
+    ): T {
+        var reserved = false
+        try {
+            synchronized(sessionLock) {
+                if (operationState != VaultOperationState.IDLE ||
+                    resetPinInProgress ||
+                    pinRotationInProgress ||
+                    pinProofInProgress ||
+                    pinOperationInProgress
+                ) {
+                    throw VaultException(VaultError.LOCK_PREPARATION_FAILED, "vault operation already active")
+                }
+                pinProofInProgress = true
+                reserved = true
+            }
+
+            ensurePinRotationRecovered()
+            return core.withVerifiedPinWrapKey(pin, block)
+        } finally {
+            pin.fill('\u0000')
+            if (reserved) {
+                synchronized(sessionLock) { pinProofInProgress = false }
+            }
+        }
+    }
+
+    /** يحجز عمليات PIN التي قد تنشئ جلسة أو تبدّل غلافها كي لا تتداخل مع إثبات PIN. */
+    private fun <T> withPinOperation(block: () -> T): T {
+        synchronized(sessionLock) {
+            if (operationState != VaultOperationState.IDLE ||
+                resetPinInProgress ||
+                pinRotationInProgress ||
+                pinProofInProgress ||
+                pinOperationInProgress
+            ) {
+                throw VaultException(VaultError.LOCK_PREPARATION_FAILED, "vault operation already active")
+            }
+            pinOperationInProgress = true
+        }
+        try {
+            return block()
+        } finally {
+            synchronized(sessionLock) { pinOperationInProgress = false }
+        }
+    }
+
+    /**
      * يلتقط جيل حالة الخزنة وهوية الجلسة الحالية تحت sessionLock.
      * إذا مرّر المستدعي جلسة، يجب أن تكون هي الجلسة الحالية بالفعل.
      */
@@ -265,7 +321,9 @@ class VaultManager internal constructor(
         val captured: VaultSession
         val epoch: Long
         synchronized(sessionLock) {
-            if (operationState != VaultOperationState.IDLE || resetPinInProgress || pinRotationInProgress) {
+            if (operationState != VaultOperationState.IDLE || resetPinInProgress || pinRotationInProgress ||
+                pinProofInProgress || pinOperationInProgress
+            ) {
                 postLockOutcome(callback, VaultError.LOCK_PREPARATION_FAILED)
                 return
             }
@@ -361,29 +419,7 @@ class VaultManager internal constructor(
      */
     fun beginSetup(callback: (VaultOutcome) -> Unit) {
         submit(callback) {
-            ensurePinRotationRecovered()
-            val state = computeState()
-
-            if (state.phase != VaultPhase.UNINITIALIZED) {
-                throw refusalFor(state, VaultError.ALREADY_INITIALIZED)
-            }
-
-            if (!isDeviceSecure()) {
-                throw VaultException(VaultError.NO_SECURE_LOCK_SCREEN, "secure lock screen required")
-            }
-
-            if (device.exists()) {
-                device.delete()
-            }
-
-            device.create()
-        }
-    }
-
-    /** ينشئ الخزنة (VMK + غلاف الرقم + غلاف الجهاز) ويفتح جلستها. يمسح [pin] في كل المسارات. */
-    fun completeSetup(pin: CharArray, callback: (VaultOutcome) -> Unit) {
-        submit(callback) {
-            try {
+            withPinOperation {
                 ensurePinRotationRecovered()
                 val state = computeState()
 
@@ -391,14 +427,40 @@ class VaultManager internal constructor(
                     throw refusalFor(state, VaultError.ALREADY_INITIALIZED)
                 }
 
-                if (!device.exists()) {
-                    throw VaultException(VaultError.KEY_MISSING, "device key not prepared")
+                if (!isDeviceSecure()) {
+                    throw VaultException(VaultError.NO_SECURE_LOCK_SCREEN, "secure lock screen required")
                 }
 
-                val opened = core.setup(pin, device.cipher())
+                if (device.exists()) {
+                    device.delete()
+                }
 
-                installSession(opened)
-                deviceKeyInvalidated = false
+                device.create()
+            }
+        }
+    }
+
+    /** ينشئ الخزنة (VMK + غلاف الرقم + غلاف الجهاز) ويفتح جلستها. يمسح [pin] في كل المسارات. */
+    fun completeSetup(pin: CharArray, callback: (VaultOutcome) -> Unit) {
+        submit(callback) {
+            try {
+                withPinOperation {
+                    ensurePinRotationRecovered()
+                    val state = computeState()
+
+                    if (state.phase != VaultPhase.UNINITIALIZED) {
+                        throw refusalFor(state, VaultError.ALREADY_INITIALIZED)
+                    }
+
+                    if (!device.exists()) {
+                        throw VaultException(VaultError.KEY_MISSING, "device key not prepared")
+                    }
+
+                    val opened = core.setup(pin, device.cipher())
+
+                    installSession(opened)
+                    deviceKeyInvalidated = false
+                }
             } finally {
                 pin.fill('\u0000')
             }
@@ -409,14 +471,16 @@ class VaultManager internal constructor(
     fun unlock(pin: CharArray, callback: (VaultOutcome) -> Unit) {
         submit(callback) {
             try {
-                ensurePinRotationRecovered()
-                val state = computeState()
+                withPinOperation {
+                    ensurePinRotationRecovered()
+                    val state = computeState()
 
-                when (state.phase) {
-                    VaultPhase.UNINITIALIZED -> throw VaultException(VaultError.NOT_INITIALIZED, "no vault")
-                    VaultPhase.FAULT -> throw refusalFor(state, VaultError.ENVELOPE_CORRUPT)
-                    VaultPhase.UNLOCKED -> Unit
-                    VaultPhase.LOCKED -> installSession(core.unlockWithPin(pin))
+                    when (state.phase) {
+                        VaultPhase.UNINITIALIZED -> throw VaultException(VaultError.NOT_INITIALIZED, "no vault")
+                        VaultPhase.FAULT -> throw refusalFor(state, VaultError.ENVELOPE_CORRUPT)
+                        VaultPhase.UNLOCKED -> Unit
+                        VaultPhase.LOCKED -> installSession(core.unlockWithPin(pin))
+                    }
                 }
             } finally {
                 pin.fill('\u0000')
@@ -428,27 +492,29 @@ class VaultManager internal constructor(
     fun changePin(oldPin: CharArray, newPin: CharArray, callback: (VaultOutcome) -> Unit) {
         submit(callback) {
             try {
-                ensurePinRotationRecovered()
-                synchronized(sessionLock) {
-                    if (operationState != VaultOperationState.IDLE || resetPinInProgress || pinRotationInProgress) {
-                        throw VaultException(VaultError.LOCK_PREPARATION_FAILED, "vault operation already active")
-                    }
-                    pinRotationInProgress = true
-                }
-                try {
-                    val state = computeState()
-                    when (state.phase) {
-                        VaultPhase.UNINITIALIZED -> throw VaultException(VaultError.NOT_INITIALIZED, "no vault")
-                        VaultPhase.FAULT -> throw refusalFor(state, VaultError.ENVELOPE_CORRUPT)
-                        VaultPhase.LOCKED, VaultPhase.UNLOCKED -> try {
-                            core.changePin(oldPin, newPin, pinRotationCoordinator)
-                        } catch (error: Exception) {
-                            if (!recoverRotationAfterFailure()) emergencyClose()
-                            throw error
+                withPinOperation {
+                    ensurePinRotationRecovered()
+                    synchronized(sessionLock) {
+                        if (operationState != VaultOperationState.IDLE || resetPinInProgress || pinRotationInProgress) {
+                            throw VaultException(VaultError.LOCK_PREPARATION_FAILED, "vault operation already active")
                         }
+                        pinRotationInProgress = true
                     }
-                } finally {
-                    synchronized(sessionLock) { pinRotationInProgress = false }
+                    try {
+                        val state = computeState()
+                        when (state.phase) {
+                            VaultPhase.UNINITIALIZED -> throw VaultException(VaultError.NOT_INITIALIZED, "no vault")
+                            VaultPhase.FAULT -> throw refusalFor(state, VaultError.ENVELOPE_CORRUPT)
+                            VaultPhase.LOCKED, VaultPhase.UNLOCKED -> try {
+                                core.changePin(oldPin, newPin, pinRotationCoordinator)
+                            } catch (error: Exception) {
+                                if (!recoverRotationAfterFailure()) emergencyClose()
+                                throw error
+                            }
+                        }
+                    } finally {
+                        synchronized(sessionLock) { pinRotationInProgress = false }
+                    }
                 }
             } finally {
                 oldPin.fill('\u0000')
@@ -465,72 +531,74 @@ class VaultManager internal constructor(
     fun resetPin(newPin: CharArray, callback: (VaultOutcome) -> Unit) {
         submit(callback) {
             try {
-                ensurePinRotationRecovered()
-                val state = computeState()
+                withPinOperation {
+                    ensurePinRotationRecovered()
+                    val state = computeState()
 
-                val allowed = when (state.phase) {
-                    VaultPhase.LOCKED, VaultPhase.UNLOCKED -> true
-                    VaultPhase.FAULT -> state.fault.recoverableByDeviceReset
-                    VaultPhase.UNINITIALIZED -> throw VaultException(VaultError.NOT_INITIALIZED, "no vault")
-                }
+                    val allowed = when (state.phase) {
+                        VaultPhase.LOCKED, VaultPhase.UNLOCKED -> true
+                        VaultPhase.FAULT -> state.fault.recoverableByDeviceReset
+                        VaultPhase.UNINITIALIZED -> throw VaultException(VaultError.NOT_INITIALIZED, "no vault")
+                    }
 
-                if (!allowed) {
-                    throw refusalFor(state, VaultError.ENVELOPE_CORRUPT)
-                }
+                    if (!allowed) {
+                        throw refusalFor(state, VaultError.ENVELOPE_CORRUPT)
+                    }
 
-                val resetSession: VaultSession?
-                val resetEpoch: Long
-                synchronized(sessionLock) {
-                    if (operationState != VaultOperationState.IDLE || resetPinInProgress || pinRotationInProgress) {
-                        throw VaultException(VaultError.LOCK_PREPARATION_FAILED, "vault operation already active")
-                    }
-                    resetPinInProgress = true
-                    pinRotationInProgress = true
-                    resetSession = session
-                    resetEpoch = sessionEpoch
-                }
-                try {
-                    val opened = try {
-                        core.resetPin(device.cipher(), newPin, pinRotationCoordinator)
-                    } catch (error: Exception) {
-                        if (!recoverRotationAfterFailure()) emergencyClose()
-                        throw error
-                    }
-                    val stillCurrent = synchronized(sessionLock) {
-                        sessionEpoch == resetEpoch && session === resetSession &&
-                            operationState == VaultOperationState.IDLE
-                    }
-                    if (!stillCurrent) {
-                        opened.close()
-                        throw VaultException(VaultError.SESSION_CLOSED, "vault changed during device reset")
-                    }
-                    val sameActiveMaterial = try {
-                        resetSession?.takeIf { it.isOpen }?.sameMaterialAs(opened) ?: true
-                    } catch (error: Exception) {
-                        // قد يُبطل emergencyClose الجلسة القديمة أثناء المقارنة.
-                        // لا نترك الجلسة المؤقتة الحاملة لـVMK في الذاكرة عند فشل المقارنة.
-                        opened.close()
-                        throw error
-                    }
-                    if (!sameActiveMaterial) {
-                        opened.close()
-                        val closed = synchronized(sessionLock) {
-                            if (sessionEpoch == resetEpoch && session === resetSession) {
-                                session = null
-                                sessionEpoch++
-                                resetSession?.close()
-                                true
-                            } else false
-                        }
-                        if (closed) notifyLocked()
-                        throw VaultException(VaultError.CRYPTO_FAILURE, "reset returned a different vault key")
-                    }
-                    installSession(opened, expectedEpoch = resetEpoch)
-                    deviceKeyInvalidated = false
-                } finally {
+                    val resetSession: VaultSession?
+                    val resetEpoch: Long
                     synchronized(sessionLock) {
-                        resetPinInProgress = false
-                        pinRotationInProgress = false
+                        if (operationState != VaultOperationState.IDLE || resetPinInProgress || pinRotationInProgress) {
+                            throw VaultException(VaultError.LOCK_PREPARATION_FAILED, "vault operation already active")
+                        }
+                        resetPinInProgress = true
+                        pinRotationInProgress = true
+                        resetSession = session
+                        resetEpoch = sessionEpoch
+                    }
+                    try {
+                        val opened = try {
+                            core.resetPin(device.cipher(), newPin, pinRotationCoordinator)
+                        } catch (error: Exception) {
+                            if (!recoverRotationAfterFailure()) emergencyClose()
+                            throw error
+                        }
+                        val stillCurrent = synchronized(sessionLock) {
+                            sessionEpoch == resetEpoch && session === resetSession &&
+                                operationState == VaultOperationState.IDLE
+                        }
+                        if (!stillCurrent) {
+                            opened.close()
+                            throw VaultException(VaultError.SESSION_CLOSED, "vault changed during device reset")
+                        }
+                        val sameActiveMaterial = try {
+                            resetSession?.takeIf { it.isOpen }?.sameMaterialAs(opened) ?: true
+                        } catch (error: Exception) {
+                            // قد يُبطل emergencyClose الجلسة القديمة أثناء المقارنة.
+                            // لا نترك الجلسة المؤقتة الحاملة لـVMK في الذاكرة عند فشل المقارنة.
+                            opened.close()
+                            throw error
+                        }
+                        if (!sameActiveMaterial) {
+                            opened.close()
+                            val closed = synchronized(sessionLock) {
+                                if (sessionEpoch == resetEpoch && session === resetSession) {
+                                    session = null
+                                    sessionEpoch++
+                                    resetSession?.close()
+                                    true
+                                } else false
+                            }
+                            if (closed) notifyLocked()
+                            throw VaultException(VaultError.CRYPTO_FAILURE, "reset returned a different vault key")
+                        }
+                        installSession(opened, expectedEpoch = resetEpoch)
+                        deviceKeyInvalidated = false
+                    } finally {
+                        synchronized(sessionLock) {
+                            resetPinInProgress = false
+                            pinRotationInProgress = false
+                        }
                     }
                 }
             } finally {

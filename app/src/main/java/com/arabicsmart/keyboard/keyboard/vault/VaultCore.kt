@@ -48,6 +48,17 @@ class VaultCore(
 
     private val kdf = PinKdf(pepper)
 
+
+    private class VerifiedPinMaterial(
+        val vaultId: ByteArray,
+        val pinWrapKey: ByteArray
+    ) {
+        fun wipe() {
+            vaultId.fill(0)
+            pinWrapKey.fill(0)
+        }
+    }
+
     /**
      * حالة الخزنة من السجل ومفتاح Pepper. [open]: هل توجد جلسة مفتوحة. [deviceKeyExists]: إن عُلم
      * (من Keystore) أن مفتاح الجهاز غير موجود يُعاد DEVICE_KEY_MISSING. الإبطال وطلب المصادقة
@@ -144,6 +155,77 @@ class VaultCore(
 
             return VaultSession(vmk, parsed.vaultId)
         } finally {
+            pin.fill('\u0000')
+        }
+    }
+
+    /**
+     * يثبت PIN الحالي ثم يتيح مفتاح التغليف ومعرّف الخزنة مؤقتًا داخل callback فقط.
+     * تُسجّل محاولة PIN ضمن guard؛ ويقع callback بعد نجاح guard كي لا تُعامل أخطاء العمل اللاحق
+     * بوصفها إخفاق مصادقة.
+     */
+    internal fun <T> withVerifiedPinWrapKey(
+        pin: CharArray,
+        block: (vaultId: ByteArray, pinWrapKey: ByteArray) -> T
+    ): T {
+        var callbackMaterial: VerifiedPinMaterial? = null
+        var guardedCandidate: VerifiedPinMaterial? = null
+        var record: VaultRecord? = null
+        var parsed: VaultEnvelope.Parsed? = null
+        try {
+            requireValidPin(pin)
+            record = readRecord()
+            parsed = parsePin(checkNotNull(record))
+
+            if (!pepper.exists()) {
+                throw VaultException(VaultError.PEPPER_MISSING, "pepper key missing")
+            }
+
+            val verified = try {
+                guard.guarded {
+                    val current = checkNotNull(parsed)
+                    val params = current.kdf
+                        ?: throw VaultException(VaultError.ENVELOPE_CORRUPT, "missing kdf params")
+                    val pinWrapKey = kdf.deriveWrapKey(pin, params)
+                    try {
+                        val vmk = try {
+                            VaultEnvelope.openVmk(current, AesGcmEnvelopeCipher(pinWrapKey, random))
+                        } catch (error: VaultException) {
+                            if (error.error == VaultError.ENVELOPE_CORRUPT) {
+                                throw VaultException(VaultError.WRONG_PIN, "wrong pin")
+                            }
+                            throw error
+                        }
+                        try {
+                            VerifiedPinMaterial(current.vaultId.copyOf(), pinWrapKey.copyOf())
+                                .also { guardedCandidate = it }
+                        } finally {
+                            // لا يصل VMK إلى callback؛ تُمسح النسخة فور اكتمال إثبات PIN.
+                            vmk.fill(0)
+                        }
+                    } finally {
+                        pinWrapKey.fill(0)
+                    }
+                }
+            } catch (error: Throwable) {
+                // قد يفشل حفظ حالة guard بعد نجاح فك الغلاف؛ لا نترك مادة الإثبات معلّقة.
+                guardedCandidate?.wipe()
+                guardedCandidate = null
+                throw error
+            }
+
+            callbackMaterial = verified
+            guardedCandidate = null
+            return block(verified.vaultId, verified.pinWrapKey)
+        } finally {
+            callbackMaterial?.wipe()
+            guardedCandidate?.wipe()
+            parsed?.vaultId?.fill(0)
+            parsed?.aad?.fill(0)
+            parsed?.sealed?.fill(0)
+            parsed?.kdf?.salt?.fill(0)
+            record?.pinEnvelope?.fill(0)
+            record?.deviceEnvelope?.fill(0)
             pin.fill('\u0000')
         }
     }

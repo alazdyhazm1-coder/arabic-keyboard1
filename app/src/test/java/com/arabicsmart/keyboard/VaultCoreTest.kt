@@ -818,6 +818,174 @@ class VaultCoreTest {
         assertTrue(newPin.all { it == '\u0000' })
         assertTrue(sameVmk(originalSession, reopened))
     }
+    @Test
+    fun verifiedPinWrapKeyPassesTheCurrentVaultMaterialAndWipesItAfterCallback() {
+        val core = core()
+        setupVault(core)
+        val record = VaultRecord.decode(store.data!!)
+        val parsed = VaultEnvelope.parse(record.pinEnvelope)
+        val expectedPinWrapKey = PinKdf(pepper).deriveWrapKey(pin(), parsed.kdf!!)
+        val enteredPin = pin()
+        var receivedVaultId: ByteArray? = null
+        var receivedPinWrapKey: ByteArray? = null
+
+        core.withVerifiedPinWrapKey(enteredPin) { vaultId, pinWrapKey ->
+            receivedVaultId = vaultId
+            receivedPinWrapKey = pinWrapKey
+            assertArrayEquals(parsed.vaultId, vaultId)
+            assertArrayEquals(expectedPinWrapKey, pinWrapKey)
+            assertEquals("the guarded attempt has succeeded before the callback", 0, guard().snapshot().failures)
+        }
+
+        assertTrue(enteredPin.all { it == '\u0000' })
+        assertTrue(receivedVaultId!!.all { it == 0.toByte() })
+        assertTrue(receivedPinWrapKey!!.all { it == 0.toByte() })
+        assertFalse(expectedPinWrapKey.all { it == 0.toByte() })
+        expectedPinWrapKey.fill(0)
+        parsed.vaultId.fill(0)
+        parsed.aad.fill(0)
+        parsed.sealed.fill(0)
+        parsed.kdf!!.salt.fill(0)
+    }
+
+    @Test
+    fun verifiedPinWrapKeyRejectsWrongPinAndCountsExactlyOneFailure() {
+        val core = core()
+        setupVault(core)
+        val wrongPin = pin("654321")
+        var callbackInvoked = false
+
+        assertEquals(
+            VaultError.WRONG_PIN,
+            errorOf {
+                core.withVerifiedPinWrapKey(wrongPin) { _, _ -> callbackInvoked = true }
+            }
+        )
+
+        assertFalse(callbackInvoked)
+        assertTrue(wrongPin.all { it == '\u0000' })
+        assertEquals(1, guard().snapshot().failures)
+    }
+
+    @Test
+    fun verifiedPinWrapKeyRejectsMalformedPinWithoutCountingAnAttempt() {
+        val core = core()
+        setupVault(core)
+        val before = guard().snapshot().failures
+        val malformed = pin("12")
+        var callbackInvoked = false
+
+        assertEquals(
+            VaultError.INVALID_PIN,
+            errorOf {
+                core.withVerifiedPinWrapKey(malformed) { _, _ -> callbackInvoked = true }
+            }
+        )
+
+        assertFalse(callbackInvoked)
+        assertTrue(malformed.all { it == '\u0000' })
+        assertEquals(before, guard().snapshot().failures)
+    }
+
+    @Test
+    fun verifiedPinWrapKeyHonorsTheExistingPinLockout() {
+        val core = core()
+        setupVault(core)
+        repeat(3) {
+            assertEquals(
+                VaultError.WRONG_PIN,
+                errorOf { core.withVerifiedPinWrapKey(pin("000000")) { _, _ -> fail("wrong PIN reached callback") } }
+            )
+        }
+        var callbackInvoked = false
+        val correctPin = pin()
+
+        assertEquals(
+            VaultError.LOCKED_OUT,
+            errorOf {
+                core.withVerifiedPinWrapKey(correctPin) { _, _ -> callbackInvoked = true }
+            }
+        )
+
+        assertFalse(callbackInvoked)
+        assertTrue(correctPin.all { it == '\u0000' })
+        assertEquals(3, guard().snapshot().failures)
+    }
+
+    @Test
+    fun verifiedPinWrapKeyFailsClosedForMissingPepperAndDoesNotRecreateIt() {
+        val core = core()
+        setupVault(core)
+        pepper.lose()
+        val attempt = pin()
+        var callbackInvoked = false
+
+        assertEquals(
+            VaultError.PEPPER_MISSING,
+            errorOf {
+                core.withVerifiedPinWrapKey(attempt) { _, _ -> callbackInvoked = true }
+            }
+        )
+
+        assertFalse(callbackInvoked)
+        assertFalse(pepper.exists())
+        assertTrue(attempt.all { it == '\u0000' })
+        assertEquals(0, guard().snapshot().failures)
+    }
+
+    @Test
+    fun verifiedPinWrapKeyRejectsATamperedPinEnvelopeWithoutReplacingIt() {
+        val core = core()
+        setupVault(core)
+        val original = VaultRecord.decode(store.data!!)
+        val damagedPinEnvelope = original.pinEnvelope.copyOf()
+        damagedPinEnvelope[damagedPinEnvelope.size - 5] =
+            (damagedPinEnvelope[damagedPinEnvelope.size - 5].toInt() xor 1).toByte()
+        store.data = VaultRecord(damagedPinEnvelope, original.deviceEnvelope).encode()
+        val damagedRecord = store.data!!.copyOf()
+        val attempt = pin()
+        var callbackInvoked = false
+
+        assertEquals(
+            VaultError.WRONG_PIN,
+            errorOf {
+                core.withVerifiedPinWrapKey(attempt) { _, _ -> callbackInvoked = true }
+            }
+        )
+
+        assertFalse(callbackInvoked)
+        assertTrue(pepper.exists())
+        assertTrue(attempt.all { it == '\u0000' })
+        assertArrayEquals(damagedRecord, store.data)
+    }
+
+    @Test
+    fun verifiedPinCallbackRunsAfterGuardAndCallbackFailureDoesNotCountAsWrongPin() {
+        val core = core()
+        setupVault(core)
+        val attempt = pin()
+        var receivedVaultId: ByteArray? = null
+        var receivedPinWrapKey: ByteArray? = null
+
+        try {
+            core.withVerifiedPinWrapKey(attempt) { vaultId, pinWrapKey ->
+                receivedVaultId = vaultId
+                receivedPinWrapKey = pinWrapKey
+                assertEquals("PIN proof is already committed before callback", 0, guard().snapshot().failures)
+                throw IllegalStateException("simulated storage/encryption callback failure")
+            }
+            fail("expected callback failure")
+        } catch (_: IllegalStateException) {
+            // Expected: callback errors are outside PinAttemptGuard.
+        }
+
+        assertTrue(attempt.all { it == '\u0000' })
+        assertTrue(receivedVaultId!!.all { it == 0.toByte() })
+        assertTrue(receivedPinWrapKey!!.all { it == 0.toByte() })
+        assertEquals(0, guard().snapshot().failures)
+    }
+
+
 }
 
 /** أنواع أخطاء المفاتيح المستخدمة في بدائل الاختبار (تطابق ما يستخدمه Keystore الفعلي). */
