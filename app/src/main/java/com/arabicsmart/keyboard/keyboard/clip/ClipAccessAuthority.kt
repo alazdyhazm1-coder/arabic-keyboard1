@@ -138,16 +138,20 @@ class ClipAccessAuthority internal constructor(
     private val identity = Any()
     private var nextGrantGeneration = 0L
     private val grants = HashMap<Long, Grant>()
-    /** جميع حزم المفاتيح الصادرة؛ إبطال المنحة يغلق نسخ DEK والمفاتيح المشتقة الموجودة أيضًا. */
+    /** كل المفاتيح الصادرة؛ يحتفظ activeKeys بمفاتيح VMK وDEK لإبطالها جميعًا عند القفل العام. */
     private val activeKeys = LinkedHashSet<ClipKeys>()
+    /** مفاتيح ClipKeys المشتقة من كل إصدار منحة، كي لا يمس إبطال صف غير مقفل مفاتيح VMK. */
+    private val grantKeys = HashMap<Long, LinkedHashSet<ClipKeys>>()
     // Never remove an ID's generation: deletion followed by ID reuse must not revive an old ticket.
     private val clipGenerations = HashMap<Long, BigInteger>()
 
     private fun generationOf(id: Long): BigInteger = clipGenerations[id] ?: BigInteger.ZERO
 
     private fun revokeLocked(clipId: Long) {
-        grants.remove(clipId)?.dek?.fill(0)
-        activeKeys.filter { it.clipId == clipId }.forEach { it.close() }
+        val grant = grants.remove(clipId) ?: return
+        grant.dek.fill(0)
+        val issued = grantKeys.remove(grant.generation)?.toList() ?: emptyList()
+        issued.forEach { it.close() }
     }
 
     /** يغلق المفاتيح قبل تحرير قفل السلطة؛ لا تبقى نسخ DEK الصادرة قابلة للاستعمال. */
@@ -157,17 +161,31 @@ class ClipAccessAuthority internal constructor(
         metaKey: ByteArray,
         hashKey: ByteArray,
         validity: () -> Boolean,
-        onClose: () -> Unit = {}
+        onClose: () -> Unit = {},
+        grantGeneration: Long? = null
     ): ClipKeys {
         lateinit var keys: ClipKeys
         keys = ClipKeys(clipId, wrapper, metaKey, hashKey, validity) {
             try {
                 onClose()
             } finally {
-                synchronized(this) { activeKeys.remove(keys) }
+                synchronized(this) {
+                    activeKeys.remove(keys)
+                    grantGeneration?.let { generation ->
+                        grantKeys[generation]?.let { issued ->
+                            issued.remove(keys)
+                            if (issued.isEmpty()) grantKeys.remove(generation)
+                        }
+                    }
+                }
             }
         }
-        synchronized(this) { activeKeys.add(keys) }
+        synchronized(this) {
+            activeKeys.add(keys)
+            grantGeneration?.let { generation ->
+                grantKeys.getOrPut(generation) { LinkedHashSet() }.add(keys)
+            }
+        }
         return keys
     }
 
@@ -222,6 +240,7 @@ class ClipAccessAuthority internal constructor(
         val issued = activeKeys.toList()
         for (keys in issued) keys.close()
         activeKeys.clear()
+        grantKeys.clear()
     }
 
     private fun sameVaultGeneration(
@@ -234,8 +253,7 @@ class ClipAccessAuthority internal constructor(
     private fun currentGrant(clipId: Long): Grant? {
         val grant = grants[clipId] ?: return null
         if (clock() >= grant.expiresAt) {
-            grant.dek.fill(0)
-            grants.remove(clipId)
+            revokeLocked(clipId)
             return null
         }
         val token = grant.vaultToken
@@ -243,8 +261,7 @@ class ClipAccessAuthority internal constructor(
             when (vaultGuard?.matches(token)) {
                 true -> Unit
                 false -> {
-                    grant.dek.fill(0)
-                    grants.remove(clipId)
+                    revokeLocked(clipId)
                     return null
                 }
                 null -> return null // PREPARING_LOCK: منع مؤقت دون إتلاف المنحة إذا فشل التحضير.
@@ -492,10 +509,15 @@ class ClipAccessAuthority internal constructor(
         }
         val grant = currentGrant(clipId)
             ?: throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.GRANT_EXPIRED, "grant missing or expired")
-        keysFromDek(clipId, grant.dek.copyOf(), { hasGrant(clipId) })
+        keysFromDek(clipId, grant.dek.copyOf(), { hasGrant(clipId) }, grant.generation)
     }
 
-    private fun keysFromDek(clipId: Long, dek: ByteArray, validity: () -> Boolean): ClipKeys {
+    private fun keysFromDek(
+        clipId: Long,
+        dek: ByteArray,
+        validity: () -> Boolean,
+        grantGeneration: Long? = null
+    ): ClipKeys {
         val wrapper = DekKeyWrapper(dek, validity)
         return try {
             val metaKey = PurposeKeys.derive(dek, KeyPurpose.METADATA)
@@ -511,7 +533,8 @@ class ClipAccessAuthority internal constructor(
                 metaKey,
                 hashKey,
                 validity,
-                { wrapper.wipe() }
+                { wrapper.wipe() },
+                grantGeneration
             )
         } catch (error: Exception) {
             wrapper.wipe()

@@ -116,7 +116,7 @@ class VaultManager internal constructor(
 
     /** الجلسة المفتوحة الآن أو null. لا تُحفظ المرجعية خارج العملية الجارية؛ تُغلق بالقفل. */
     fun currentSession(): VaultSession? = synchronized(sessionLock) {
-        if (operationState != VaultOperationState.IDLE || pinRotationInProgress) null else session?.takeIf { it.isOpen }
+        if (operationState != VaultOperationState.IDLE) null else session?.takeIf { it.isOpen }
     }
 
     fun registerLockPreparation(preparation: VaultLockPreparation) {
@@ -125,7 +125,7 @@ class VaultManager internal constructor(
 
     /**
      * يربط تدوير أغلفة DEK ويبدأ استرداد أي journal قبل السماح بفتح الخزنة أو تنفيذ PIN جديد.
-     * يبدأ الحاجز مغلقًا؛ أي فشل في فحص SQLite يبقي الوصول إلى المقاطع المقفلة مرفوضًا.
+     * يبدأ الحاجز مغلقًا؛ وأي فشل في استرداد سجل التدوير يبقي الوصول إلى المقاطع المقفلة مرفوضًا.
      */
     fun registerPinRotationCoordinator(coordinator: PinEnvelopeRotationCoordinator) {
         pinRotationCoordinator = coordinator
@@ -175,7 +175,7 @@ class VaultManager internal constructor(
 
     internal fun commitDraftIfCurrent(expected: VaultSession, commit: () -> Unit): Boolean =
         synchronized(sessionLock) {
-            if (operationState != VaultOperationState.IDLE || pinRotationInProgress || session !== expected || !expected.isOpen) {
+            if (operationState != VaultOperationState.IDLE || session !== expected || !expected.isOpen) {
                 return@synchronized false
             }
             commit()

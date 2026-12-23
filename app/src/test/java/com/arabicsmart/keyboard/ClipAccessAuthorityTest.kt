@@ -16,6 +16,7 @@ import java.math.BigInteger
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -114,6 +115,25 @@ class ClipAccessAuthorityTest {
         rows[meta.id] = meta
         return authority.issueTicket(meta.id, operation, session)
             ?: throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NOT_READY)
+    }
+
+
+    private fun activeClip(storage: MemorySecureStorage, locked: Boolean): Long {
+        val suffix = if (locked) "locked" else "vmk"
+        val id = storage.reserveCreate(
+            1_000L,
+            ByteArray(16) { (it + 1).toByte() },
+            "$suffix.enc",
+            locked
+        )
+        assertTrue(
+            storage.activateCreate(
+                id,
+                ByteArray(32) { (it + 2).toByte() },
+                if (locked) ByteArray(48) { (it + 3).toByte() } else null
+            )
+        )
+        return id
     }
 
     private fun denied(block: () -> Unit) {
@@ -582,5 +602,149 @@ class ClipAccessAuthorityTest {
         } catch (error: ClipAccessDeniedException) {
             assertEquals(ClipAccessDeniedException.Reason.NOT_READY, error.reason)
         }
+    }
+
+    @Test
+    fun migrationGenerationChangeDoesNotCloseTheOwnersVmkKeys() {
+        val storage = MemorySecureStorage()
+        val id = storage.insert(NewRow(1L, 1L, 1, 1, 1L, "legacy-hash", "legacy", "legacy.txt"))
+        val authority = ClipAccessAuthority({ 1_000L }, null, storage)
+        val ownerSession = session()
+        val keys = authority.keysForNew(id, ownerSession, null)
+        val fileKey = ByteArray(32) { (it + 1).toByte() }
+        val aad = "migration-key".toByteArray()
+        val wrapped = keys.wrapper.wrap(fileKey, aad)
+
+        authority.withStorageMutation { changed ->
+            assertTrue(storage.beginMigration(id, ByteArray(16) { (it + 2).toByte() }, "legacy.txt", "encrypted.enc"))
+            changed(id)
+        }
+
+        assertEquals(StorageState.PENDING, storage.getIncludingHidden(id)!!.storageState)
+        assertTrue("a clip generation change must not close VMK keys owned by the migration", keys.isValid())
+        assertArrayEquals(fileKey, keys.wrapper.unwrap(wrapped, aad))
+
+        keys.close()
+        assertFalse(keys.isValid())
+        ownerSession.close()
+    }
+
+    @Test
+    fun revokingALockedClipGrantClosesItsDerivedClipKeys() {
+        val locked = meta(locked = true)
+        val rows = hashMapOf(locked.id to locked)
+        val authority = ClipAccessAuthority({ 1_000L }, null, null, { rows[it] })
+        authority.grantLocked(locked.id, ByteArray(32) { 0x31 }, 500L)
+        val keys = authority.openKeys(locked, null)
+        val derivedDekField = keys.wrapper.javaClass.getDeclaredField("dek").apply { isAccessible = true }
+        val derivedDek = derivedDekField.get(keys.wrapper) as ByteArray
+
+        authority.revoke(locked.id)
+
+        assertFalse(keys.isValid())
+        assertTrue("revocation must wipe the ClipKeys DEK copy", derivedDek.all { it == 0.toByte() })
+        assertEquals(null, derivedDekField.get(keys.wrapper))
+        try {
+            keys.wrapper.wrap(ByteArray(32) { 1 }, "aad".toByteArray())
+            fail("a DEK wrapper must stop working when its grant is revoked")
+        } catch (_: Exception) {
+            // Expected: revoke closes the derived wrapper.
+        }
+    }
+
+    @Test
+    fun changingALockedRowInsideStorageMutationClosesItsGrantKeys() {
+        val storage = MemorySecureStorage()
+        val id = activeClip(storage, locked = true)
+        val authority = ClipAccessAuthority({ 1_000L }, null, storage)
+        authority.grantLocked(id, ByteArray(32) { 0x42 }, 500L)
+        val keys = authority.openKeys(storage.get(id)!!, null)
+        val derivedDekField = keys.wrapper.javaClass.getDeclaredField("dek").apply { isAccessible = true }
+        val derivedDek = derivedDekField.get(keys.wrapper) as ByteArray
+
+        authority.withStorageMutation { changed ->
+            assertTrue(storage.setLockedAndWrap(id, locked = false, dekWrap = null))
+            changed(id)
+        }
+
+        assertFalse(authority.hasGrant(id))
+        assertFalse(keys.isValid())
+        assertTrue("row mutation must wipe the grant-derived DEK copy", derivedDek.all { it == 0.toByte() })
+        assertEquals(null, derivedDekField.get(keys.wrapper))
+    }
+
+    @Test
+    fun grantExpiryAtTheExactBoundaryWipesStoredAndDerivedDekAndClosesKeys() {
+        val clock = Clock()
+        val locked = meta(locked = true)
+        val rows = hashMapOf(locked.id to locked)
+        val authority = ClipAccessAuthority(clock::read, null, null, { rows[it] })
+        val suppliedDek = ByteArray(32) { 0x53 }
+        authority.grantLocked(locked.id, suppliedDek, 10L)
+        val grantsField = ClipAccessAuthority::class.java.getDeclaredField("grants").apply { isAccessible = true }
+        @Suppress("UNCHECKED_CAST")
+        val grants = grantsField.get(authority) as Map<Long, Any>
+        val storedGrant = grants.getValue(locked.id)
+        val storedDekField = storedGrant.javaClass.getDeclaredField("dek").apply { isAccessible = true }
+        val storedDek = storedDekField.get(storedGrant) as ByteArray
+        val keys = authority.openKeys(locked, null)
+        val derivedDekField = keys.wrapper.javaClass.getDeclaredField("dek").apply { isAccessible = true }
+        val derivedDek = derivedDekField.get(keys.wrapper) as ByteArray
+
+        clock.now = 1_010L
+        assertFalse(keys.isValid())
+
+        assertFalse(authority.hasGrant(locked.id))
+        assertTrue("expiry must wipe the stored grant DEK", storedDek.all { it == 0.toByte() })
+        assertTrue("expiry must wipe the DekKeyWrapper copy", derivedDek.all { it == 0.toByte() })
+        assertEquals(null, derivedDekField.get(keys.wrapper))
+        assertTrue("caller-owned DEK must remain unchanged", suppliedDek.all { it != 0.toByte() })
+    }
+
+    @Test
+    fun staleVaultGenerationRevokesTheGrantAndWipesDerivedDek() {
+        val guard = FakeVaultGuard()
+        val firstSession = session()
+        guard.install(firstSession)
+        val locked = meta(locked = true)
+        val rows = hashMapOf(locked.id to locked)
+        val authority = ClipAccessAuthority({ 1_000L }, guard, null, { rows[it] })
+        authority.grantLocked(locked.id, ByteArray(32) { 0x64 }, 500L)
+        val keys = authority.openKeys(locked, null)
+        val derivedDekField = keys.wrapper.javaClass.getDeclaredField("dek").apply { isAccessible = true }
+        val derivedDek = derivedDekField.get(keys.wrapper) as ByteArray
+
+        guard.install(session())
+
+        assertFalse(authority.hasGrant(locked.id))
+        assertFalse(keys.isValid())
+        assertTrue("stale vault generations must wipe derived DEK copies", derivedDek.all { it == 0.toByte() })
+        assertEquals(null, derivedDekField.get(keys.wrapper))
+    }
+
+    @Test
+    fun revokeAllClosesBothVmkAndGrantDerivedClipKeys() {
+        val storage = MemorySecureStorage()
+        val vmkClipId = activeClip(storage, locked = false)
+        val dekClipId = activeClip(storage, locked = true)
+        val authority = ClipAccessAuthority({ 1_000L }, null, storage)
+        val ownerSession = session()
+        val vmkKeys = authority.openKeys(storage.get(vmkClipId)!!, ownerSession)
+        authority.grantLocked(dekClipId, ByteArray(32) { 0x75 }, 500L)
+        val dekKeys = authority.openKeys(storage.get(dekClipId)!!, null)
+        val derivedDekField = dekKeys.wrapper.javaClass.getDeclaredField("dek").apply { isAccessible = true }
+        val derivedDek = derivedDekField.get(dekKeys.wrapper) as ByteArray
+
+        authority.revokeAll()
+
+        assertFalse(vmkKeys.isValid())
+        assertFalse(dekKeys.isValid())
+        assertTrue(vmkKeys.metaKey.all { it == 0.toByte() })
+        assertTrue(vmkKeys.hashKey.all { it == 0.toByte() })
+        assertTrue(dekKeys.metaKey.all { it == 0.toByte() })
+        assertTrue(dekKeys.hashKey.all { it == 0.toByte() })
+        assertTrue(derivedDek.all { it == 0.toByte() })
+        assertEquals(null, derivedDekField.get(dekKeys.wrapper))
+        ownerSession.close()
     }
 }
