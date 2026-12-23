@@ -16,6 +16,9 @@ import com.arabicsmart.keyboard.vault.VaultError
 import com.arabicsmart.keyboard.vault.VaultSession
 import java.io.File
 import java.security.SecureRandom
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -136,6 +139,64 @@ class SqliteSecureStorageInstrumentedTest {
             db.version = ClipSchema.VERSION_2
         } finally {
             db.close()
+        }
+    }
+
+    /** يبني قاعدة ممثلة للإصدار 3 مع الاحتفاظ بسجلات الإصدار 2 القديمة. */
+    private fun createV3(file: File) {
+        createV2(file)
+        val db = SQLiteDatabase.openOrCreateDatabase(file, null)
+        db.beginTransaction()
+        try {
+            for (statement in ClipSchema.UPGRADE_2_TO_3) {
+                db.execSQL(statement)
+            }
+            db.version = ClipSchema.VERSION_3
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+            db.close()
+        }
+    }
+
+    /** يفتح الاتصالين بعد حاجز واحد؛ أي استثناء من أي خيط يعاد رميه في خيط الاختبار. */
+    private fun openTwoConcurrently(file: File): List<SqliteClipStorage> {
+        val ready = CountDownLatch(2)
+        val start = CountDownLatch(1)
+        val done = CountDownLatch(2)
+        val opened = arrayOfNulls<SqliteClipStorage>(2)
+        val failure = AtomicReference<Throwable?>(null)
+
+        repeat(2) { index ->
+            Thread({
+                ready.countDown()
+                try {
+                    if (!start.await(10, TimeUnit.SECONDS)) {
+                        throw AssertionError("timed out waiting for concurrent SQLite open")
+                    }
+                    opened[index] = SqliteClipStorage(file)
+                } catch (error: Throwable) {
+                    failure.compareAndSet(null, error)
+                } finally {
+                    done.countDown()
+                }
+            }, "sqlite-open-$index").start()
+        }
+
+        val bothReady = ready.await(10, TimeUnit.SECONDS)
+        start.countDown()
+        val bothFinished = done.await(60, TimeUnit.SECONDS)
+        assertTrue("both SQLite openers must reach the start barrier", bothReady)
+        assertTrue("both SQLite openers must finish", bothFinished)
+        failure.get()?.let { throw AssertionError("concurrent SQLite open failed", it) }
+        return listOf(checkNotNull(opened[0]), checkNotNull(opened[1]))
+    }
+
+    private fun tableNames(file: File): Set<String> = raw(file).use { db ->
+        db.rawQuery("SELECT name FROM sqlite_master WHERE type = 'table'", null).use { cursor ->
+            buildSet {
+                while (cursor.moveToNext()) add(cursor.getString(0))
+            }
         }
     }
 
@@ -334,6 +395,40 @@ class SqliteSecureStorageInstrumentedTest {
 
         assertEquals(4, version(file))
         assertV2RowsPreserved(again)
+    }
+
+    @Test
+    fun twoConcurrentConnectionsUpgradeVersion3ExactlyOnceAndPreserveLegacyRows() {
+        val file = File(dir(), "clips.db")
+        createV3(file)
+        assertEquals(ClipSchema.VERSION_3, version(file))
+
+        val opened = openTwoConcurrently(file)
+
+        assertEquals(ClipSchema.VERSION_4, version(file))
+        assertTrue(tableNames(file).containsAll(setOf(
+            "clip_dek_rotation",
+            "clip_dek_rotation_items"
+        )))
+        assertV2RowsPreserved(opened[0])
+        assertV2RowsPreserved(opened[1])
+    }
+
+    @Test
+    fun twoConcurrentConnectionsCreateVersionZeroDatabaseExactlyOnce() {
+        val file = File(dir(), "clips.db")
+        assertFalse(file.exists())
+
+        val opened = openTwoConcurrently(file)
+
+        assertEquals(ClipSchema.CURRENT_VERSION, version(file))
+        assertTrue(columns(file).containsAll(v3Columns))
+        assertTrue(tableNames(file).containsAll(setOf(
+            "clip_dek_rotation",
+            "clip_dek_rotation_items"
+        )))
+        assertTrue(opened[0].all().isEmpty())
+        assertTrue(opened[1].all().isEmpty())
     }
 
     // ---------------- الحالات والانتقالات على SQLite الفعلي ----------------

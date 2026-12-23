@@ -20,66 +20,73 @@ class SqliteClipStorage(dbFile: File) : ClipStorage, SecureRowStorage, ClipMigra
         file.parentFile?.mkdirs()
 
         val database = SQLiteDatabase.openOrCreateDatabase(file, null)
+        try {
+            // كل خطوة تحصل على write transaction أولًا، ثم تعيد قراءة user_version
+            // على الاتصال الذي امتلك القفل. قد تكون جهة أخرى قد أكملت DDL أثناء الانتظار.
+            applyVersionStep(
+                database,
+                expectedVersion = 0,
+                targetVersion = ClipSchema.CURRENT_VERSION,
+                statements = listOf(
+                    ClipSchema.CREATE_TABLE_CURRENT,
+                    ClipSchema.CREATE_ORDER_INDEX,
+                    ClipSchema.CREATE_HASH_INDEX,
+                    ClipSchema.CREATE_STATE_INDEX
+                ) + ClipSchema.CREATE_ROTATION_TABLES
+            )
+            applyVersionStep(
+                database,
+                expectedVersion = ClipSchema.VERSION_1,
+                targetVersion = ClipSchema.VERSION_2,
+                statements = ClipSchema.UPGRADE_1_TO_2
+            )
+            applyVersionStep(
+                database,
+                expectedVersion = ClipSchema.VERSION_2,
+                targetVersion = ClipSchema.VERSION_3,
+                statements = ClipSchema.UPGRADE_2_TO_3
+            )
+            applyVersionStep(
+                database,
+                expectedVersion = ClipSchema.VERSION_3,
+                targetVersion = ClipSchema.VERSION_4,
+                statements = ClipSchema.UPGRADE_3_TO_4
+            )
 
-        if (database.version == 0) {
-            database.beginTransaction()
-            try {
-                database.execSQL(ClipSchema.CREATE_TABLE_CURRENT)
-                database.execSQL(ClipSchema.CREATE_ORDER_INDEX)
-                database.execSQL(ClipSchema.CREATE_HASH_INDEX)
-                database.execSQL(ClipSchema.CREATE_STATE_INDEX)
-                for (statement in ClipSchema.CREATE_ROTATION_TABLES) database.execSQL(statement)
-                database.version = ClipSchema.CURRENT_VERSION
-                database.setTransactionSuccessful()
-            } finally {
-                database.endTransaction()
+            val finalVersion = database.version
+            check(finalVersion == ClipSchema.CURRENT_VERSION) {
+                "unsupported clips database version: $finalVersion"
             }
-        } else {
-            if (database.version == ClipSchema.VERSION_1) {
-                // ترقية R11 → 8.1: معاملة واحدة؛ عند الفشل تبقى قاعدة الإصدار 1 سليمة وتُعاد المحاولة لاحقًا.
-                database.beginTransaction()
-                try {
-                    for (statement in ClipSchema.UPGRADE_1_TO_2) {
-                        database.execSQL(statement)
-                    }
-                    database.version = ClipSchema.VERSION_2
-                    database.setTransactionSuccessful()
-                } finally {
-                    database.endTransaction()
-                }
-            }
-
-            if (database.version == ClipSchema.VERSION_2) {
-                // ترقية 8.1 → 8.2-B1: معاملة واحدة؛ عند الفشل يبقى الإصدار 2 سليمًا (DDL في SQLite
-                // معاملاتي) وتُستأنف الترقية كاملة عند الفتح التالي. لا حذف لأي عمود أو بيانات.
-                database.beginTransaction()
-                try {
-                    for (statement in ClipSchema.UPGRADE_2_TO_3) {
-                        database.execSQL(statement)
-                    }
-                    database.version = ClipSchema.VERSION_3
-                    database.setTransactionSuccessful()
-                } finally {
-                    database.endTransaction()
-                }
-            }
-
-            if (database.version == ClipSchema.VERSION_3) {
-                // إضافة سجل تدوير DEK منفصل دون تعديل صفوف المقاطع أو عمود dek_wrap.
-                database.beginTransaction()
-                try {
-                    for (statement in ClipSchema.UPGRADE_3_TO_4) {
-                        database.execSQL(statement)
-                    }
-                    database.version = ClipSchema.VERSION_4
-                    database.setTransactionSuccessful()
-                } finally {
-                    database.endTransaction()
-                }
-            }
+            return database
+        } catch (error: Throwable) {
+            database.close()
+            throw error
         }
+    }
 
-        return database
+    /**
+     * ينفذ مرحلة واحدة فقط إذا ظل user_version عند القيمة المتوقعة بعد امتلاك
+     * معاملة الكتابة. اتصال آخر قد يكون أكمل المرحلة أثناء انتظار beginTransaction().
+     */
+    private fun applyVersionStep(
+        database: SQLiteDatabase,
+        expectedVersion: Int,
+        targetVersion: Int,
+        statements: List<String>
+    ) {
+        database.beginTransaction()
+        try {
+            if (database.version == expectedVersion) {
+                for (statement in statements) {
+                    database.execSQL(statement)
+                }
+                database.version = targetVersion
+            }
+            // المعاملة التي اكتشفت إصدارًا أحدث تُعتمد بلا DDL ولا تغيّر user_version.
+            database.setTransactionSuccessful()
+        } finally {
+            database.endTransaction()
+        }
     }
 
     private fun toMeta(c: Cursor): ClipMeta = ClipMeta(

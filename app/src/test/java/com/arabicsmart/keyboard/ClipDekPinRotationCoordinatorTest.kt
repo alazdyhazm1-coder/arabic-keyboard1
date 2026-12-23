@@ -28,6 +28,13 @@ import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
 
+private fun sha256(bytes: ByteArray): String {
+    val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
+    return buildString(digest.size * 2) {
+        digest.forEach { append((it.toInt() and 0xff).toString(16).padStart(2, '0')) }
+    }
+}
+
 class ClipDekPinRotationCoordinatorTest {
 
     private class MemoryStorage : ClipDekRotationStorage {
@@ -492,13 +499,6 @@ class ClipDekPinRotationCoordinatorTest {
             if (match) return true
         }
         return false
-    }
-
-    private fun sha256(bytes: ByteArray): String {
-        val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
-        return buildString(digest.size * 2) {
-            digest.forEach { append((it.toInt() and 0xff).toString(16).padStart(2, '0')) }
-        }
     }
 
     @Test
