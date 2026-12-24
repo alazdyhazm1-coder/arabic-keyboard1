@@ -620,7 +620,7 @@ class ClipOperationRouterTest {
             secureAfter.metaBlob?.fill(0)
             secureAfter.dekWrap?.fill(0)
         } finally {
-            pin.fill(0)
+            pin.fill('\u0000')
             oldFileId.fill(0)
             oldMetaBlob.fill(0)
             oldDekWrap.fill(0)
