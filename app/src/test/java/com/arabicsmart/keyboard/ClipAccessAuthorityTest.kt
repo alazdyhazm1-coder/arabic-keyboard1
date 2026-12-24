@@ -1,6 +1,7 @@
 package com.arabicsmart.keyboard
 
 import com.arabicsmart.keyboard.clip.ClipAccessAuthority
+import com.arabicsmart.keyboard.clip.BodyFormat
 import com.arabicsmart.keyboard.clip.ClipAccessDeniedException
 import com.arabicsmart.keyboard.clip.ClipAccessOperation
 import com.arabicsmart.keyboard.clip.ClipDekRotationGate
@@ -99,10 +100,13 @@ class ClipAccessAuthorityTest {
     private fun meta(
         id: Long = 7L,
         locked: Boolean = false,
-        state: Int = StorageState.ACTIVE
+        state: Int = StorageState.ACTIVE,
+        formatVersion: Int = BodyFormat.ENCRYPTED_V1
     ) = ClipMeta(
         id, 1L, 1L, false, 0, 1, 1, 1L, "", "body",
         storageState = state,
+        pendingKind = PendingKind.NONE,
+        formatVersion = formatVersion,
         locked = locked
     )
 
