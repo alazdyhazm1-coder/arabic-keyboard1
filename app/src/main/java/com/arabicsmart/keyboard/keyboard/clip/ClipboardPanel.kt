@@ -668,7 +668,11 @@ class ClipboardPanel(
             column.isLongClickable = true
 
             column.setOnLongClickListener {
-                openCard(meta.id)
+                if (meta.locked && supportsIndividualLock(meta)) {
+                    callbacks.onUnlock(meta.id)
+                } else {
+                    openCard(meta.id)
+                }
                 true
             }
 
@@ -877,7 +881,13 @@ class ClipboardPanel(
         for (action in actions) {
             val button = ImageView(context)
 
-            button.setImageResource(action.icon)
+            button.setImageResource(
+                if (action == BarAction.LOCK_UNLOCK && meta.locked) {
+                    R.drawable.ic_clip_unlock
+                } else {
+                    action.icon
+                }
+            )
             button.setColorFilter(Color.WHITE)
             button.contentDescription = if (action == BarAction.LOCK_UNLOCK) {
                 if (meta.locked) "فتح قفل المقطع" else "قفل المقطع"

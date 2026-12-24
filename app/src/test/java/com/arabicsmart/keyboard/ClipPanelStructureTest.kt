@@ -290,15 +290,59 @@ class ClipPanelStructureTest {
     }
 
     @Test
-    fun lockDrawableIsNotAddedToTheKeyboardViewOrTheFourButtonBottomBar() {
+    fun lockAndUnlockDrawablesStayOutOfTheKeyboardViewAndFourButtonBottomBar() {
         val keyboard = File(root + "KeyboardView.kt").readText(Charsets.UTF_8)
         val bar = section(panel, "private fun buildBottomBar()", "private fun barIcon(")
+        val unlock = File("src/main/res/drawable/ic_clip_unlock.xml").readText(Charsets.UTF_8)
 
         assertFalse(keyboard.contains("ic_clip_lock"))
+        assertFalse(keyboard.contains("ic_clip_unlock"))
+        assertFalse(bar.contains("ic_clip_lock"))
+        assertFalse(bar.contains("ic_clip_unlock"))
         assertEquals(
             listOf("ic_clip_back", "ic_clip_new", "ic_clip_manage", "ic_clip_info"),
             Regex("R\\.drawable\\.(ic_clip_[a-z]+)").findAll(bar).map { it.groupValues[1] }.toList()
         )
+        assertTrue(unlock.contains("android:width") && unlock.contains("24dp"))
+        assertTrue(unlock.contains("android:height") && unlock.contains("24dp"))
+        assertTrue(unlock.contains("android:fillColor") && unlock.contains("#FFFFFFFF"))
+        assertTrue(unlock.contains("android:viewportWidth") && unlock.contains("24"))
+        assertTrue(unlock.contains("android:viewportHeight") && unlock.contains("24"))
+    }
+
+    @Test
+    fun lockBarActionIconAndDescriptionReflectTheCurrentLockState() {
+        val open = section(panel, "private fun openBar(", "private fun closeBar(")
+        val eligibility = section(panel, "private fun supportsIndividualLock(", "private fun barActionsFor(")
+        val actions = section(panel, "private fun barActionsFor(", "private fun openBar(")
+        val dispatch = section(panel, "private fun onBarAction(", "private fun deleteFromBar(")
+
+        assertTrue(open.contains("action == BarAction.LOCK_UNLOCK && meta.locked"))
+        assertTrue(open.contains("R.drawable.ic_clip_unlock"))
+        assertTrue(open.contains("action.icon"))
+        assertTrue(open.contains("فتح قفل المقطع"))
+        assertTrue(open.contains("قفل المقطع"))
+        assertTrue(eligibility.contains("meta.storageState == StorageState.ACTIVE"))
+        assertTrue(eligibility.contains("meta.pendingKind == PendingKind.NONE"))
+        assertTrue(eligibility.contains("meta.formatVersion == BodyFormat.ENCRYPTED_V1"))
+        assertTrue(actions.contains("BarAction.LOCK_UNLOCK"))
+        assertTrue(dispatch.contains("val id = barClipId"))
+        assertTrue(dispatch.contains("if (current.locked) callbacks.onUnlock(id) else callbacks.onLock(id)"))
+    }
+
+    @Test
+    fun longPressUnlocksOnlyEligibleLockedClipsAndKeepsOrdinaryPaste() {
+        val row = section(panel, "private fun rowView(", "/** معاينة الصف")
+        val longPress = section(row, "column.setOnLongClickListener {", "column.setOnClickListener {")
+        val tap = section(row, "column.setOnClickListener {", "card.addView(column")
+
+        assertTrue(longPress.contains("if (meta.locked && supportsIndividualLock(meta))"))
+        assertTrue(longPress.contains("callbacks.onUnlock(meta.id)"))
+        assertTrue(longPress.contains("} else {"))
+        assertTrue(longPress.contains("openCard(meta.id)"))
+        assertTrue(longPress.indexOf("callbacks.onUnlock(meta.id)") < longPress.indexOf("openCard(meta.id)"))
+        assertTrue(tap.contains("callbacks.onPaste(meta.id)"))
+        assertFalse(longPress.contains("callbacks.onPaste(meta.id)"))
     }
 
     @Test
