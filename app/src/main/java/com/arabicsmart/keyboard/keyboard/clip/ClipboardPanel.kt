@@ -93,11 +93,13 @@ class ClipboardPanel(
     // يُسجَّل عند ارتباط اللوحة بالنافذة ويُلغى عند فصلها (تحديث القائمة بعد تعديل خارجي).
     private val changeListener: () -> Unit = {
         closeBar()
-        reload()
-
         if (cardLayer != null) {
-            loadCardText()
+            // أبطل القراءة السابقة وأفرغ العرض فور ورود تغيير قبل اكتمال إعادة التحميل.
+            cardTextRequest++
+            cardBody?.text = ""
+            cardHint?.text = ""
         }
+        reload()
     }
 
     /** لا تبقى بطاقة/معاينة/تحديد قديم ظاهرًا بعد القفل، حتى قبل اكتمال إعادة تحميل القائمة. */
@@ -145,6 +147,14 @@ class ClipboardPanel(
         (value * context.resources.displayMetrics.density).toInt()
 
     private fun color(slot: ThemeSlot): Int = theme.color(slot)
+
+    private fun showLockedClipMessage() {
+        Toast.makeText(
+            context,
+            "المقطع محمي، ألغ قفله ثم حاول مجددًا",
+            Toast.LENGTH_SHORT
+        ).show()
+    }
 
     private fun rounded(fill: Int, radiusDp: Int = 6): GradientDrawable {
         val shape = GradientDrawable()
@@ -525,8 +535,8 @@ class ClipboardPanel(
                     (first == null || first.top >= listView.paddingTop)
 
                 items = snapshot.items
-                // لا نحتفظ بتحديد لمعرّفات لم تعد مرئية (خصوصًا ACTIVE بعد قفل الخزنة).
-                selected.retainAll(items.map { it.id }.toSet())
+                // لا نحتفظ بتحديد لمعرّفات اختفت أو أصبحت مقفولة بعد إعادة التحميل.
+                selected.retainAll(items.filterNot { it.locked }.map { it.id }.toSet())
                 applySnapshot(snapshot)
                 refreshChrome()
                 adapter.notifyDataSetChanged()
@@ -577,18 +587,14 @@ class ClipboardPanel(
     }
 
     private fun metaLine(meta: ClipMeta): String {
+        if (meta.locked) {
+            return "محتوى محمي"
+        }
+
         val parts = ArrayList<String>()
 
         if (meta.pinned) {
             parts.add("★ مثبت")
-        }
-
-        val protectedWithoutPreview = meta.locked &&
-            meta.preview.isEmpty() && meta.previewTail.isNullOrEmpty()
-
-        if (protectedWithoutPreview) {
-            // لا تُعرض أعداد أو أوقات أو آخر إجراء قبل وجود معاينة مفكوكة.
-            return "محتوى محمي"
         }
 
         parts.add(meta.lineCount.toString() + " سطر")
@@ -624,16 +630,23 @@ class ClipboardPanel(
         val fill = ViewGroup.LayoutParams.MATCH_PARENT
 
         if (manageMode) {
+            val selectable = !meta.locked
             val check = CheckBox(context)
-            check.isChecked = meta.id in selected
-            // مربع الاختيار مرئي فقط؛ اللمس يصعد إلى البطاقة القابلة للنقر في وضع الإدارة.
+            check.isChecked = selectable && meta.id in selected
+            // مربع الاختيار مرئي فقط؛ الصف المقفول باهت وغير قابل للتحديد.
             check.isClickable = false
             check.isFocusable = false
+            check.isEnabled = selectable
+            check.alpha = if (selectable) 1f else LOCKED_ACTION_ALPHA
             check.setPadding(dp(8), 0, dp(8), 0)
             card.addView(check, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, fill))
-            card.isClickable = true
-            card.isFocusable = true
-            card.setOnClickListener { toggleSelection(meta.id) }
+            card.isEnabled = selectable
+            card.isClickable = selectable
+            card.isFocusable = selectable
+            card.alpha = if (selectable) 1f else 0.68f
+            if (selectable) {
+                card.setOnClickListener { toggleSelection(meta.id) }
+            }
         } else {
             // RTL: أقصى اليمين خانة آخر إجراء (محجوزة دائمًا كي يبدأ النص بمحاذاة واحدة)، ثم النص.
             card.addView(actionSlot(meta), LinearLayout.LayoutParams(dp(ACTION_SLOT_DP), fill))
@@ -658,8 +671,7 @@ class ClipboardPanel(
             column.addView(metaText)
         }
 
-        // الوضع العادي: النص وحده يلصق/يفتح البطاقة. وضع الإدارة: النقر على البطاقة كلها
-        // (بما فيها مربع الاختيار) يبدّل التحديد، ولا يمر عبر مسار اللصق.
+        // الوضع العادي: النص وحده يلصق/يفتح البطاقة. المقاطع المقفولة لا تدخل أي مسار محتوى.
         if (manageMode) {
             column.isClickable = false
             column.isLongClickable = false
@@ -668,16 +680,28 @@ class ClipboardPanel(
             column.isLongClickable = true
 
             column.setOnLongClickListener {
-                if (meta.locked && supportsIndividualLock(meta)) {
-                    callbacks.onUnlock(meta.id)
-                } else {
-                    openCard(meta.id)
+                val current = items.firstOrNull { it.id == meta.id }
+                if (current != null) {
+                    if (current.locked) {
+                        if (supportsIndividualLock(current)) {
+                            callbacks.onUnlock(current.id)
+                        } else {
+                            showLockedClipMessage()
+                        }
+                    } else {
+                        openCard(meta.id)
+                    }
                 }
                 true
             }
 
             column.setOnClickListener {
-                callbacks.onPaste(meta.id)
+                val current = items.firstOrNull { it.id == meta.id }
+                if (current?.locked == true) {
+                    showLockedClipMessage()
+                } else if (current != null) {
+                    callbacks.onPaste(meta.id)
+                }
             }
         }
 
@@ -709,7 +733,8 @@ class ClipboardPanel(
     }
 
     private fun toggleSelection(id: Long) {
-        if (!manageMode || items.none { it.id == id }) {
+        val current = items.firstOrNull { it.id == id }
+        if (!manageMode || current == null || current.locked) {
             return
         }
 
@@ -722,7 +747,7 @@ class ClipboardPanel(
 
     /** معاينة الصف 27+3+27 بقياس العرض الفعلي دون تصغير الخط (8.1 §5). */
     private fun applyPreview(target: TextView, meta: ClipMeta) {
-        if (meta.locked && meta.preview.isEmpty() && meta.previewTail.isNullOrEmpty()) {
+        if (meta.locked) {
             target.text = "مقطع محمي"
             target.isSingleLine = true
             target.maxLines = 1
@@ -751,7 +776,7 @@ class ClipboardPanel(
      * التعديل/المشاركة في سطر الحداثة، وإلا خانة فارغة بالعرض نفسه (لا انزياح للنص بين الصفوف).
      */
     private fun actionSlot(meta: ClipMeta): View {
-        if (meta.locked && meta.preview.isEmpty() && meta.previewTail.isNullOrEmpty()) {
+        if (meta.locked) {
             return View(context)
         }
 
@@ -787,7 +812,11 @@ class ClipboardPanel(
         b.scaleType = ImageView.ScaleType.CENTER_INSIDE
         b.setPadding(dp(6), dp(8), dp(6), dp(8))
 
-        if (meta.pinned) {
+        if (meta.locked) {
+            b.setColorFilter(theme.toolStyle(ToolIds.CLIPBOARD).icon)
+            b.alpha = LOCKED_ACTION_ALPHA
+            b.contentDescription = "المقطع محمي"
+        } else if (meta.pinned) {
             b.setColorFilter(color(ThemeSlot.POPUP_HIGHLIGHT))
             b.alpha = 1f
             b.contentDescription = "إلغاء التثبيت"
@@ -797,12 +826,21 @@ class ClipboardPanel(
             b.contentDescription = "تثبيت"
         }
 
-        b.isClickable = true
+        b.isEnabled = !meta.locked
+        b.isClickable = !meta.locked
         b.setOnClickListener {
-            manager.run({ it.setPinned(meta.id, !meta.pinned) }) { reload() }
+            val current = items.firstOrNull { it.id == meta.id } ?: return@setOnClickListener
+            if (current.locked) {
+                return@setOnClickListener
+            }
+            togglePinned(current)
         }
 
         return b
+    }
+
+    private fun togglePinned(meta: ClipMeta) {
+        manager.run({ it.setPinned(meta.id, !meta.pinned) }) { reload() }
     }
 
     /** زر النقاط الثلاث: يملأ الجزء الطرفي من الصف بكامل ارتفاعه (منطقة لمس مستقلة عن النص). */
@@ -845,7 +883,7 @@ class ClipboardPanel(
             meta.formatVersion == BodyFormat.ENCRYPTED_V1
 
     private fun barActionsFor(meta: ClipMeta): List<BarAction> =
-        if (supportsIndividualLock(meta)) {
+        if (meta.locked || supportsIndividualLock(meta)) {
             listOf(BarAction.OPEN, BarAction.LOCK_UNLOCK, BarAction.EDIT, BarAction.SHARE, BarAction.DELETE)
         } else {
             BAR_ACTIONS
@@ -857,6 +895,7 @@ class ClipboardPanel(
 
         barClipId = id
         val actions = barActionsFor(meta)
+        val canUnlock = supportsIndividualLock(meta)
 
         // طبقة شفافة تغطي اللوحة: أي لمسة خارج الشريط تغلقه فقط وتُستهلك، فلا تصل إلى القائمة
         // (لا لصق عرضي ولا فتح شريط ثانٍ). شريط واحد فقط في أي وقت.
@@ -894,6 +933,10 @@ class ClipboardPanel(
             } else {
                 action.description
             }
+            val actionEnabled = !meta.locked || (action == BarAction.LOCK_UNLOCK && canUnlock)
+            button.isEnabled = actionEnabled
+            button.isClickable = actionEnabled
+            button.alpha = if (actionEnabled) 1f else LOCKED_ACTION_ALPHA
             button.scaleType = ImageView.ScaleType.CENTER_INSIDE
             button.setPadding(dp(10), dp(10), dp(10), dp(10))
             button.setOnClickListener { onBarAction(action) }
@@ -963,6 +1006,15 @@ class ClipboardPanel(
             return
         }
 
+        val current = items.firstOrNull { it.id == id }
+        if (current == null ||
+            (current.locked && action != BarAction.LOCK_UNLOCK) ||
+            (action == BarAction.LOCK_UNLOCK && !supportsIndividualLock(current))
+        ) {
+            closeBar()
+            return
+        }
+
         when (action) {
             BarAction.OPEN -> {
                 closeBar()
@@ -980,11 +1032,6 @@ class ClipboardPanel(
             }
 
             BarAction.LOCK_UNLOCK -> {
-                val current = items.firstOrNull { it.id == id }
-                if (current == null || !supportsIndividualLock(current)) {
-                    closeBar()
-                    return
-                }
                 closeBar()
                 if (current.locked) callbacks.onUnlock(id) else callbacks.onLock(id)
             }
@@ -1018,7 +1065,8 @@ class ClipboardPanel(
 
     /** يُغلق الشريط إن اختفى مقطعه (حُذف من مكان آخر) بعد تحديث القائمة. */
     private fun refreshBarState() {
-        if (barLayer != null && items.none { it.id == barClipId }) {
+        val current = items.firstOrNull { it.id == barClipId }
+        if (barLayer != null && (current == null || current.locked)) {
             closeBar()
         }
     }
@@ -1124,8 +1172,14 @@ class ClipboardPanel(
     }
 
     private fun openCard(id: Long) {
-        closeCard()
+        val current = items.firstOrNull { it.id == id } ?: return
+        if (current.locked) {
+            closeCard()
+            showLockedClipMessage()
+            return
+        }
 
+        closeCard()
         cardClipId = id
 
         val layer = FrameLayout(context)
@@ -1219,7 +1273,6 @@ class ClipboardPanel(
         cardHint = hint
 
         refreshCardState()
-        loadCardText()
     }
 
     private fun closeCard() {
@@ -1318,19 +1371,26 @@ class ClipboardPanel(
             return
         }
 
-        val pinned = items.firstOrNull { it.id == cardClipId }?.pinned == true
+        val current = items.firstOrNull { it.id == cardClipId }
+        if (current == null || current.locked) {
+            closeCard()
+            return
+        }
 
         cardPinButton?.background = rounded(
-            if (pinned) color(ThemeSlot.POPUP_HIGHLIGHT) else theme.toolStyle(ToolIds.CLIPBOARD).background
+            if (current.pinned) color(ThemeSlot.POPUP_HIGHLIGHT) else theme.toolStyle(ToolIds.CLIPBOARD).background
         )
 
-        cardPinButton?.contentDescription = if (pinned) "إلغاء التثبيت" else "تثبيت"
+        cardPinButton?.contentDescription = if (current.pinned) "إلغاء التثبيت" else "تثبيت"
+        loadCardText()
     }
 
     private fun onCardAction(action: CardAction) {
         val id = cardClipId
+        val current = items.firstOrNull { it.id == id }
 
-        if (id == NONE) {
+        if (id == NONE || current == null || current.locked) {
+            closeCard()
             return
         }
 
@@ -1348,8 +1408,7 @@ class ClipboardPanel(
             }
 
             CardAction.PIN -> {
-                val pinned = items.firstOrNull { it.id == id }?.pinned == true
-                manager.run({ it.setPinned(id, !pinned) }) { reload() }
+                manager.run({ it.setPinned(id, !current.pinned) }) { reload() }
             }
 
             CardAction.SEND -> {
@@ -1403,6 +1462,7 @@ class ClipboardPanel(
         private const val ROW_MIN_DP = 44
         private const val MORE_WIDTH_DP = 48
         private const val UNPINNED_ALPHA = 0.45f
+        private const val LOCKED_ACTION_ALPHA = 0.32f
 
         /** ترتيب أزرار البطاقة (الأول عند أقصى اليمين في الاتجاه RTL). */
         private val CARD_ACTIONS = listOf(

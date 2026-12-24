@@ -146,14 +146,23 @@ class ClipPanelStructureTest {
     }
 
     @Test
-    fun manageModeMakesTheWholeRowIncludingTheCheckboxSelectable() {
+    fun manageModeSelectsOnlyUnlockedRowsAndPrunesLockedSelectionOnReload() {
         val row = section(panel, "private fun rowView(", "/** معاينة الصف")
+        val toggle = section(panel, "private fun toggleSelection(", "/** معاينة الصف")
+        val reload = section(panel, "fun reload()", "private fun applySnapshot(")
 
-        assertTrue(row.contains("card.setOnClickListener { toggleSelection(meta.id) }"))
+        assertTrue(row.contains("val selectable = !meta.locked"))
         assertTrue(row.contains("check.isClickable = false"))
+        assertTrue(row.contains("check.isEnabled = selectable"))
+        assertTrue(row.contains("card.isEnabled = selectable"))
+        assertTrue(row.contains("card.isClickable = selectable"))
+        assertTrue(row.contains("card.alpha = if (selectable) 1f else 0.68f"))
+        assertTrue(row.contains("if (selectable) {"))
+        assertTrue(row.contains("card.setOnClickListener { toggleSelection(meta.id) }"))
         assertTrue(row.contains("column.isClickable = false"))
-        assertTrue(panel.contains("private fun toggleSelection(id: Long)"))
-        assertTrue(panel.contains("selected.retainAll(items.map { it.id }.toSet())"))
+        assertTrue(toggle.contains("current == null || current.locked"))
+        assertTrue(toggle.contains("if (!manageMode || current == null || current.locked)"))
+        assertTrue(reload.contains("selected.retainAll(items.filterNot { it.locked }.map { it.id }.toSet())"))
     }
 
     @Test
@@ -232,33 +241,30 @@ class ClipPanelStructureTest {
     }
 
     @Test
-    fun lockedRowsShowProtectedCopyAndNeutralMetadataUntilAnActualPreviewExists() {
+    fun lockedRowsAlwaysShowProtectedPreviewNeutralMetadataAndAnEmptyActionSlot() {
         val metaLine = section(panel, "private fun metaLine(", "    /**")
         val preview = section(panel, "private fun applyPreview(", "    private fun actionSlot(")
+        val actionSlot = section(panel, "private fun actionSlot(", "private fun pinButton(")
 
-        assertTrue(metaLine.contains("meta.locked &&"))
-        assertTrue(metaLine.contains("return \"محتوى محمي\""))
-        val protectedBranch = metaLine.substring(
-            metaLine.indexOf("if (protectedWithoutPreview)"),
-            metaLine.indexOf("parts.add(meta.lineCount")
-        )
-        assertFalse(protectedBranch.contains("lastAction"))
-        assertFalse(protectedBranch.contains("updatedAt"))
-        assertTrue(preview.contains("meta.locked && meta.preview.isEmpty()"))
+        val metaGuard = metaLine.indexOf("if (meta.locked)")
+        val protectedLabel = metaLine.indexOf("return \"محتوى محمي\"")
+        val perClipCounts = metaLine.indexOf("parts.add(meta.lineCount")
+        assertTrue(metaGuard >= 0)
+        assertTrue(protectedLabel > metaGuard)
+        assertTrue(perClipCounts > protectedLabel)
+
+        assertTrue(preview.contains("if (meta.locked)"))
         assertTrue(preview.contains("target.text = \"مقطع محمي\""))
+        val lockedPreviewBranch = preview.substring(0, preview.indexOf("val rowWidth"))
+        assertFalse(lockedPreviewBranch.contains("CompactPreview.build"))
         assertTrue(preview.contains("CompactPreview.build(meta.preview, meta.previewTail, meta.charCount)"))
 
-        val actionSlot = section(panel, "private fun actionSlot(", "private fun pinButton(")
-        val lockGuard = "if (meta.locked && meta.preview.isEmpty() && meta.previewTail.isNullOrEmpty())"
-        val emptySlotReturn = "return View(context)"
-        val actionLookup = "ClipRowIcons.actionKindFor(meta, recentId)"
-        val lockGuardIndex = actionSlot.indexOf(lockGuard)
-        val emptySlotReturnIndex = actionSlot.indexOf(emptySlotReturn)
-        val actionLookupIndex = actionSlot.indexOf(actionLookup)
-
-        assertTrue(lockGuardIndex >= 0)
-        assertTrue(emptySlotReturnIndex > lockGuardIndex)
-        assertTrue(actionLookupIndex > emptySlotReturnIndex)
+        val lockGuard = actionSlot.indexOf("if (meta.locked)")
+        val emptySlotReturn = actionSlot.indexOf("return View(context)")
+        val actionLookup = actionSlot.indexOf("ClipRowIcons.actionKindFor(meta, recentId)")
+        assertTrue(lockGuard >= 0)
+        assertTrue(emptySlotReturn > lockGuard)
+        assertTrue(actionLookup > emptySlotReturn)
     }
 
     @Test
@@ -331,18 +337,137 @@ class ClipPanelStructureTest {
     }
 
     @Test
-    fun longPressUnlocksOnlyEligibleLockedClipsAndKeepsOrdinaryPaste() {
+    fun longPressUnlocksEligibleLockedClipsAndNeverOpensALockedCard() {
         val row = section(panel, "private fun rowView(", "/** معاينة الصف")
         val longPress = section(row, "column.setOnLongClickListener {", "column.setOnClickListener {")
-        val tap = section(row, "column.setOnClickListener {", "card.addView(column")
+        val lockedStart = longPress.indexOf("if (current.locked)")
+        val unlockedBranch = longPress.lastIndexOf("} else {")
+        val lockedBranch = longPress.substring(lockedStart, unlockedBranch)
 
-        assertTrue(longPress.contains("if (meta.locked && supportsIndividualLock(meta))"))
-        assertTrue(longPress.contains("callbacks.onUnlock(meta.id)"))
-        assertTrue(longPress.contains("} else {"))
-        assertTrue(longPress.contains("openCard(meta.id)"))
-        assertTrue(longPress.indexOf("callbacks.onUnlock(meta.id)") < longPress.indexOf("openCard(meta.id)"))
+        assertTrue(longPress.contains("items.firstOrNull { it.id == meta.id }"))
+        assertTrue(lockedStart >= 0)
+        assertTrue(unlockedBranch > lockedStart)
+        assertTrue(longPress.contains("supportsIndividualLock(current)"))
+        assertTrue(longPress.contains("callbacks.onUnlock(current.id)"))
+        assertTrue(lockedBranch.contains("showLockedClipMessage()"))
+        assertFalse(lockedBranch.contains("openCard("))
+        assertTrue(longPress.indexOf("openCard(meta.id)") > unlockedBranch)
+    }
+
+    @Test
+    fun lockedRowTapShowsProtectionMessageWithoutPastingOrClosingThePanel() {
+        val row = section(panel, "private fun rowView(", "/** معاينة الصف")
+        val tap = section(row, "column.setOnClickListener {", "card.addView(column")
+        val message = section(panel, "private fun showLockedClipMessage()", "private fun rounded(")
+
+        assertTrue(tap.contains("val current = items.firstOrNull { it.id == meta.id }"))
+        assertTrue(tap.contains("if (current?.locked == true)"))
+        assertTrue(tap.contains("showLockedClipMessage()"))
+        assertTrue(tap.contains("else if (current != null)"))
         assertTrue(tap.contains("callbacks.onPaste(meta.id)"))
-        assertFalse(longPress.contains("callbacks.onPaste(meta.id)"))
+        assertTrue(tap.indexOf("callbacks.onPaste(meta.id)") > tap.indexOf("else if (current != null)"))
+        assertFalse(tap.contains("closeBar()"))
+        assertFalse(tap.contains("closeCard()"))
+        assertTrue(message.contains("المقطع محمي، ألغ قفله ثم حاول مجددًا"))
+        assertTrue(message.contains("Toast.LENGTH_SHORT"))
+    }
+
+    @Test
+    fun lockedDotsMenuKeepsActionsVisibleButDisablesThemExceptEligibleUnlock() {
+        val actions = section(panel, "private fun barActionsFor(", "private fun openBar(")
+        val open = section(panel, "private fun openBar(", "private fun closeBar(")
+
+        assertTrue(actions.contains("meta.locked || supportsIndividualLock(meta)"))
+        assertTrue(actions.contains("BarAction.OPEN"))
+        assertTrue(actions.contains("BarAction.LOCK_UNLOCK"))
+        assertTrue(actions.contains("BarAction.EDIT"))
+        assertTrue(actions.contains("BarAction.SHARE"))
+        assertTrue(actions.contains("BarAction.DELETE"))
+        assertTrue(open.contains("val canUnlock = supportsIndividualLock(meta)"))
+        assertTrue(open.contains("val actionEnabled = !meta.locked || (action == BarAction.LOCK_UNLOCK && canUnlock)"))
+        assertTrue(open.contains("button.isEnabled = actionEnabled"))
+        assertTrue(open.contains("button.isClickable = actionEnabled"))
+        assertTrue(open.contains("button.alpha = if (actionEnabled) 1f else LOCKED_ACTION_ALPHA"))
+        assertTrue(open.contains("R.drawable.ic_clip_unlock"))
+        assertTrue(open.contains("فتح قفل المقطع"))
+    }
+
+    @Test
+    fun staleBarActionRechecksCurrentClipAndRejectsLockedOrIneligibleActions() {
+        val dispatch = section(panel, "private fun onBarAction(", "private fun deleteFromBar(")
+        val currentLookup = dispatch.indexOf("val current = items.firstOrNull { it.id == id }")
+        val lockedGuard = dispatch.indexOf("current.locked && action != BarAction.LOCK_UNLOCK")
+        val eligibilityGuard = dispatch.indexOf("action == BarAction.LOCK_UNLOCK && !supportsIndividualLock(current)")
+        val dispatchSwitch = dispatch.indexOf("when (action)")
+
+        assertTrue(currentLookup >= 0)
+        assertTrue(lockedGuard > currentLookup)
+        assertTrue(eligibilityGuard > currentLookup)
+        assertTrue(dispatchSwitch > lockedGuard)
+        assertTrue(dispatchSwitch > eligibilityGuard)
+        assertTrue(dispatch.contains("closeBar()"))
+        assertTrue(dispatch.contains("if (current.locked) callbacks.onUnlock(id) else callbacks.onLock(id)"))
+    }
+
+    @Test
+    fun externalPinButtonIsDisabledForLockedClipsAndRechecksBeforeChangingPinned() {
+        val pin = section(panel, "private fun pinButton(", "/** زر النقاط الثلاث")
+        val click = pin.substring(pin.indexOf("b.setOnClickListener"))
+
+        assertTrue(pin.contains("if (meta.locked)"))
+        assertTrue(pin.contains("b.alpha = LOCKED_ACTION_ALPHA"))
+        assertTrue(pin.contains("b.isEnabled = !meta.locked"))
+        assertTrue(pin.contains("b.isClickable = !meta.locked"))
+        assertTrue(click.contains("items.firstOrNull { it.id == meta.id }"))
+        assertTrue(click.contains("if (current.locked)"))
+        assertTrue(click.contains("togglePinned(current)"))
+        val pinUpdate = section(panel, "private fun togglePinned(", "/** زر النقاط الثلاث")
+        assertTrue(pinUpdate.contains("it.setPinned(meta.id, !meta.pinned)"))
+    }
+
+    @Test
+    fun lockingAnOpenCardClearsAndInvalidatesItsTextBeforeReloadThenClosesIt() {
+        val listener = section(panel, "private val changeListener", "private val vaultLockListener")
+        val refresh = section(panel, "private fun refreshCardState()", "private fun onCardAction(")
+        val close = section(panel, "private fun closeCard()", "/** إصدار PUBLISH_TEXT")
+        val reload = section(panel, "fun reload()", "private fun applySnapshot(")
+
+        assertTrue(listener.contains("cardTextRequest++"))
+        assertTrue(listener.contains("cardBody?.text = \"\""))
+        assertTrue(listener.contains("cardHint?.text = \"\""))
+        assertTrue(listener.indexOf("cardTextRequest++") < listener.indexOf("reload()"))
+        assertTrue(reload.contains("selected.retainAll(items.filterNot { it.locked }.map { it.id }.toSet())"))
+        assertTrue(refresh.contains("val current = items.firstOrNull { it.id == cardClipId }"))
+        assertTrue(refresh.contains("if (current == null || current.locked)"))
+        assertTrue(refresh.contains("closeCard()"))
+        assertTrue(close.contains("cardTextRequest++"))
+        assertTrue(close.contains("cardBody?.text = \"\""))
+        assertTrue(close.contains("cardHint?.text = \"\""))
+        assertTrue(refresh.contains("loadCardText()"))
+    }
+
+    @Test
+    fun staleCardActionCannotRunAfterItsCurrentClipBecomesLocked() {
+        val dispatch = section(panel, "private fun onCardAction(", "private fun deleteFromCard(")
+        val lookup = dispatch.indexOf("val current = items.firstOrNull { it.id == id }")
+        val guard = dispatch.indexOf("if (id == NONE || current == null || current.locked)")
+        val actionSwitch = dispatch.indexOf("when (action)")
+
+        assertTrue(lookup >= 0)
+        assertTrue(guard > lookup)
+        assertTrue(actionSwitch > guard)
+        assertTrue(dispatch.contains("closeCard()"))
+        assertTrue(dispatch.contains("current.locked"))
+    }
+
+    @Test
+    fun cardTextStillUsesPublishAuthorizationAndAuthorizedEffectBeforeDisplaying() {
+        val load = section(panel, "private fun loadCardText()", "private fun flashScrollBarWhenMeasured()")
+
+        assertTrue(load.contains("manager.issueClipOperation(id, ClipAccessOperation.PUBLISH_TEXT)"))
+        assertTrue(load.contains("manager.withAuthorizedEffect(context, id, ClipAccessOperation.PUBLISH_TEXT)"))
+        assertTrue(load.contains("request != cardTextRequest"))
+        assertTrue(load.contains("cardClipId != id"))
     }
 
     @Test
