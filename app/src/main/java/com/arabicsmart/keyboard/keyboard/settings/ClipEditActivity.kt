@@ -12,6 +12,7 @@ import android.text.Editable
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
+import android.view.WindowManager
 import android.view.ViewGroup
 import android.view.WindowInsets
 import android.view.inputmethod.EditorInfo
@@ -121,6 +122,7 @@ class ClipEditActivity : Activity(), EditRequestTarget, ClipDraftCoordinator.Edi
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
 
         manager = ClipManager.get(this)
         manager.addVaultLockListener(vaultLockListener)

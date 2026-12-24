@@ -11,6 +11,7 @@ import android.os.Looper
 import android.os.SystemClock
 import android.text.InputType
 import android.view.View
+import android.view.WindowManager
 import android.view.inputmethod.EditorInfo
 import com.arabicsmart.keyboard.display.CompatibilityProfile
 import com.arabicsmart.keyboard.display.Strategy
@@ -124,7 +125,7 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
         pendingClipPinAction = null
         deviceAuthInProgress = false
         VaultImeBridge.cancelPendingReset()
-        keyboardView?.closeExclusive()
+        closeExclusiveAndSync()
     }
     private var inputToken = 0
     private val session = TextProcessingSession()
@@ -205,8 +206,32 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
 
         render()
         refreshToolbar()
+        syncClipboardWindowSecurity()
 
         return view
+    }
+
+    /**
+     * يحمي نافذة حوار InputMethodService فقط عند وجود سطح حافظة حساس.
+     * مصدر الحقيقة هو حالة KeyboardView الحية؛ لا توجد نسخة حالة موازية قابلة للانحراف.
+     */
+    private fun syncClipboardWindowSecurity() {
+        val imeWindow = getWindow().window ?: return
+        val keyboard = keyboardView
+        val sensitiveSurfaceOpen = keyboard?.let {
+            it.isPanelOpen() || it.isOverlayOpen() || it.isExclusiveOpen()
+        } == true
+
+        if (sensitiveSurfaceOpen) {
+            imeWindow.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        } else {
+            imeWindow.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        }
+    }
+
+    private fun closeExclusiveAndSync() {
+        keyboardView?.closeExclusive()
+        syncClipboardWindowSecurity()
     }
 
     override fun onStartInput(attribute: EditorInfo?, restarting: Boolean) {
@@ -266,7 +291,7 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
             if (!deviceAuthInProgress) {
                 vaultPinPanel?.dispose()
                 vaultPinPanel = null
-                keyboardView?.closeExclusive()
+                closeExclusiveAndSync()
             }
         }
 
@@ -291,7 +316,7 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
         if (returnState != null && keyboardView?.isExclusiveOpen() == true && shareFlow.returned()) {
             // الواجهة السابقة (قائمة بموضعها أو عارض بحالته) سليمة خلف شاشة التأكيد الحاجبة:
             // يكفي إغلاق الحاجب لتعود تلقائيًا كما كانت، دون بطاقة استئناف.
-            keyboardView?.closeExclusive()
+            closeExclusiveAndSync()
         } else {
             closeClipPanels()
 
@@ -314,6 +339,7 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
                 val currentView = keyboardView
                 if (vaultPinPanel === activePinPanel && currentView != null && !currentView.isExclusiveOpen()) {
                     currentView.showExclusive(activePinPanel.view)
+                    syncClipboardWindowSecurity()
                 }
             }
         }
@@ -790,8 +816,15 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
             vaultPinPanel = null
             pendingVaultAction = null
             VaultImeBridge.cancelPendingReset()
-            keyboardView?.closeExclusive()
+            closeExclusiveAndSync()
         }
+        // لا يُمسح العلم لمجرد إخفاء نافذة IME: تُفحص الأسطح الباقية فعليًا.
+        syncClipboardWindowSecurity()
+    }
+
+    override fun onWindowShown() {
+        super.onWindowShown()
+        syncClipboardWindowSecurity()
     }
 
     override fun onDestroy() {
@@ -891,7 +924,7 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
                     pendingClipPinAction = null
                     panel.dispose()
                     if (vaultPinPanel === panel) vaultPinPanel = null
-                    keyboardView?.closeExclusive()
+                    closeExclusiveAndSync()
                 }
                 ClipPinResult.NotApplicable ->
                     panel.showMessage("تعذر تنفيذ العملية على هذا المقطع. لم تتغير بياناته.", true)
@@ -973,7 +1006,7 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
                             if (outcome.ok) {
                                 panel.dispose()
                                 vaultPinPanel = null
-                                keyboardView?.closeExclusive()
+                                closeExclusiveAndSync()
                                 resumePendingVaultAction()
                             } else {
                                 panel.showOutcome(outcome)
@@ -998,7 +1031,7 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
                     panel.dispose()
                     vaultPinPanel = null
                     pendingVaultAction = null
-                    keyboardView?.closeExclusive()
+                    closeExclusiveAndSync()
                 }
 
                 override fun onRetryWindowEnded() {
@@ -1012,6 +1045,7 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
         vaultPinPanel = panel
         keyboard.showExclusive(panel.view)
         panel.showState(initial.state)
+        syncClipboardWindowSecurity()
     }
 
     /** تُطلب مصادقة Android الرسمية عبر مضيف واجهة الإدارة الحالي؛ لا يمر PIN عبر Intent أو Bundle. */
@@ -1039,7 +1073,7 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
             } else if (outcome.ok) {
                 panel.dispose()
                 if (vaultPinPanel === panel) vaultPinPanel = null
-                keyboardView?.closeExclusive()
+                closeExclusiveAndSync()
                 // لا يُنفَّذ القفل/الفتح الفردي بعد إعادة تعيين PIN؛ يلزم اختيار وإدخال جديدان.
                 resumePendingVaultAction()
             } else {
@@ -1105,6 +1139,7 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
         )
 
         view.showPanel(panel.view)
+        syncClipboardWindowSecurity()
     }
 
     /** يُغلق أي لوحة حافظة (قائمة أو عارض) ويُلغي عمليات العارض الجارية. */
@@ -1112,10 +1147,11 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
         pendingClipPinAction = null
         shareEngine.cancel()
         shareFlow.reset()
-        keyboardView?.closeExclusive()
+        closeExclusiveAndSync()
         disposeViewer()
         keyboardView?.closeOverlay()
         keyboardView?.closePanel()
+        syncClipboardWindowSecurity()
     }
 
     /**
@@ -1194,13 +1230,14 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
 
                 override fun onCancel() {
                     if (shareFlow.cancel()) {
-                        view.closeExclusive()
+                        closeExclusiveAndSync()
                     }
                 }
             }
         )
 
         view.showExclusive(panel.view)
+        syncClipboardWindowSecurity()
     }
 
     private fun startShare(id: Long, state: ViewerState) {
@@ -1267,7 +1304,7 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
     /** فشل التجهيز أو الإطلاق: تُزال الشاشة الحاجبة فتعود الواجهة السابقة كما كانت مع رسالة الفشل. */
     private fun abortShare(ticket: Int, message: String) {
         if (shareFlow.failed(ticket)) {
-            keyboardView?.closeExclusive()
+            closeExclusiveAndSync()
             setStatus(message, true)
         }
     }
@@ -1307,6 +1344,7 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
 
         viewerPanel = panel
         view.showOverlay(panel.view)
+        syncClipboardWindowSecurity()
     }
 
     private fun pasteClip(id: Long, tokenAtClick: Int) {
