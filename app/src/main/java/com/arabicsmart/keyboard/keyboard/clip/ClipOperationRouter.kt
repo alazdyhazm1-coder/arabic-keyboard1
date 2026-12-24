@@ -61,12 +61,25 @@ internal class ClipOperationRouter(
         for (view in secure.list(session)) {
             val meta = view.meta
 
-            if (meta.storageState == StorageState.PENDING || view.status != SecureClipView.Status.VISIBLE) {
-                // PENDING مخفي؛ والمحجوب (بلا جلسة/مقفل/غير مقروء) لا تُعرض له معاينة ولا أي بديل نصي.
+            if (meta.storageState == StorageState.PENDING) {
                 continue
             }
 
-            shown.add(withPlain(meta, view.content))
+            when (view.status) {
+                SecureClipView.Status.VISIBLE -> shown.add(withPlain(meta, view.content))
+                SecureClipView.Status.HIDDEN_LOCKED -> shown.add(
+                    meta.copy(
+                        locked = true,
+                        preview = "",
+                        previewTail = "",
+                        lineCount = 0,
+                        charCount = 0,
+                        byteCount = 0L
+                    )
+                )
+                SecureClipView.Status.HIDDEN_NO_SESSION,
+                SecureClipView.Status.UNREADABLE -> Unit
+            }
         }
 
         return ClipSnapshot(

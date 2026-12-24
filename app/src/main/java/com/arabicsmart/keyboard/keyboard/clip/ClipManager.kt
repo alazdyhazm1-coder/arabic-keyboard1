@@ -10,6 +10,16 @@ import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
+enum class ClipPinAction { LOCK, UNLOCK }
+
+sealed class ClipPinResult {
+    object Success : ClipPinResult()
+    object NotApplicable : ClipPinResult()
+    data class AccessDenied(val reason: ClipAccessDeniedException.Reason) : ClipPinResult()
+    data class VaultFailure(val error: VaultError, val retryAfterMillis: Long) : ClipPinResult()
+    object Failed : ClipPinResult()
+}
+
 /**
  * نقطة الدخول إلى الحافظة: خيط خلفي واحد لكل عمليات القاعدة والملفات،
  * ونتائجها تعود إلى الخيط الرئيسي. نسخة واحدة لكل العملية (تشاركها الخدمة وشاشة الإعدادات).
@@ -365,6 +375,52 @@ class ClipManager private constructor(context: Context) {
 
                 done(result)
             }
+        }
+    }
+
+    /**
+     * تنفيذ القفل/الفتح الفردي على منفذ clip-io نفسه. لا تُخفى أخطاء PIN أو الرفض،
+     * ويُمسح PIN حتى إن فشل إنشاء ClipOperations قبل دخول الموجّه.
+     */
+    fun runPinOperation(
+        clipId: Long,
+        action: ClipPinAction,
+        pin: CharArray,
+        done: (ClipPinResult) -> Unit
+    ) {
+        try {
+            executor.execute {
+                val result = try {
+                    val current = operations()
+                    val succeeded = when (action) {
+                        ClipPinAction.LOCK -> current.lockClip(clipId, pin)
+                        ClipPinAction.UNLOCK -> current.unlockClip(clipId, pin)
+                    }
+                    if (succeeded) ClipPinResult.Success else ClipPinResult.NotApplicable
+                } catch (error: ClipAccessDeniedException) {
+                    ClipPinResult.AccessDenied(error.reason)
+                } catch (error: VaultException) {
+                    if (error.error == VaultError.SESSION_CLOSED) {
+                        ClipPinResult.AccessDenied(ClipAccessDeniedException.Reason.NO_SESSION)
+                    } else {
+                        ClipPinResult.VaultFailure(error.error, error.retryAfterMillis)
+                    }
+                } catch (_: Exception) {
+                    ClipPinResult.Failed
+                } finally {
+                    pin.fill('\u0000')
+                }
+
+                main.post {
+                    if (result === ClipPinResult.Success) {
+                        notifyChanged()
+                    }
+                    done(result)
+                }
+            }
+        } catch (_: Exception) {
+            pin.fill('\u0000')
+            main.post { done(ClipPinResult.Failed) }
         }
     }
 

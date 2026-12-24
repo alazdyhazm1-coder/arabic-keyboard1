@@ -52,6 +52,8 @@ class ClipboardPanel(
 
         /** المشاركة من بطاقة العنصر: تأكيد مستقل ثم مسار المشاركة المشترك (تعود الواجهة تلقائيًا). */
         fun onShare(id: Long)
+        fun onLock(id: Long)
+        fun onUnlock(id: Long)
     }
 
     /** جذر اللوحة: يحمل المحتوى وطبقة البطاقة المنبثقة فوقه (داخل نافذة لوحة المفاتيح نفسها). */
@@ -90,6 +92,7 @@ class ClipboardPanel(
 
     // يُسجَّل عند ارتباط اللوحة بالنافذة ويُلغى عند فصلها (تحديث القائمة بعد تعديل خارجي).
     private val changeListener: () -> Unit = {
+        closeBar()
         reload()
 
         if (cardLayer != null) {
@@ -580,6 +583,14 @@ class ClipboardPanel(
             parts.add("★ مثبت")
         }
 
+        val protectedWithoutPreview = meta.locked &&
+            meta.preview.isEmpty() && meta.previewTail.isNullOrEmpty()
+
+        if (protectedWithoutPreview) {
+            // لا تُعرض أعداد أو أوقات أو آخر إجراء قبل وجود معاينة مفكوكة.
+            return "محتوى محمي"
+        }
+
         parts.add(meta.lineCount.toString() + " سطر")
         parts.add(ClipMessages.sizeText(meta.byteCount))
         // آخر إجراء ووقته (إن وُجد) منفصلان عن تاريخ تحديث المحتوى.
@@ -707,6 +718,14 @@ class ClipboardPanel(
 
     /** معاينة الصف 27+3+27 بقياس العرض الفعلي دون تصغير الخط (8.1 §5). */
     private fun applyPreview(target: TextView, meta: ClipMeta) {
+        if (meta.locked && meta.preview.isEmpty() && meta.previewTail.isNullOrEmpty()) {
+            target.text = "مقطع محمي"
+            target.isSingleLine = true
+            target.maxLines = 1
+            target.ellipsize = null
+            return
+        }
+
         val rowWidth = if (listView.width > 0) listView.width else context.resources.displayMetrics.widthPixels
         val reserved = if (manageMode) dp(48) else dp(ACTION_SLOT_DP + PIN_WIDTH_DP + MORE_WIDTH_DP)
         val available = (rowWidth - reserved - dp(24)).coerceAtLeast(dp(60)).toFloat()
@@ -806,15 +825,30 @@ class ClipboardPanel(
 
     private enum class BarAction(val icon: Int, val description: String) {
         OPEN(R.drawable.ic_clip_open, "فتح المقطع"),
+        LOCK_UNLOCK(R.drawable.ic_clip_lock, "تغيير حماية المقطع"),
         EDIT(R.drawable.ic_clip_edit, "تعديل"),
         SHARE(R.drawable.ic_clip_share, "مشاركة"),
         DELETE(R.drawable.ic_clip_delete, "حذف")
     }
 
+    private fun supportsIndividualLock(meta: ClipMeta): Boolean =
+        meta.storageState == StorageState.ACTIVE &&
+            meta.pendingKind == PendingKind.NONE &&
+            meta.formatVersion == BodyFormat.ENCRYPTED_V1
+
+    private fun barActionsFor(meta: ClipMeta): List<BarAction> =
+        if (supportsIndividualLock(meta)) {
+            listOf(BarAction.OPEN, BarAction.LOCK_UNLOCK, BarAction.EDIT, BarAction.SHARE, BarAction.DELETE)
+        } else {
+            BAR_ACTIONS
+        }
+
     private fun openBar(id: Long, anchor: View) {
+        val meta = items.firstOrNull { it.id == id } ?: return
         closeBar()
 
         barClipId = id
+        val actions = barActionsFor(meta)
 
         // طبقة شفافة تغطي اللوحة: أي لمسة خارج الشريط تغلقه فقط وتُستهلك، فلا تصل إلى القائمة
         // (لا لصق عرضي ولا فتح شريط ثانٍ). شريط واحد فقط في أي وقت.
@@ -836,12 +870,16 @@ class ClipboardPanel(
         bar.setPadding(dp(4), dp(4), dp(4), dp(4))
         bar.isClickable = true // يستهلك اللمس داخل الشريط.
 
-        for (action in BAR_ACTIONS) {
+        for (action in actions) {
             val button = ImageView(context)
 
             button.setImageResource(action.icon)
             button.setColorFilter(Color.WHITE)
-            button.contentDescription = action.description
+            button.contentDescription = if (action == BarAction.LOCK_UNLOCK) {
+                if (meta.locked) "فتح قفل المقطع" else "قفل المقطع"
+            } else {
+                action.description
+            }
             button.scaleType = ImageView.ScaleType.CENTER_INSIDE
             button.setPadding(dp(10), dp(10), dp(10), dp(10))
             button.setOnClickListener { onBarAction(action) }
@@ -859,7 +897,7 @@ class ClipboardPanel(
         view.getLocationOnScreen(panelLoc)
         anchor.getLocationOnScreen(anchorLoc)
 
-        val barWidth = dp(BAR_BUTTON_DP) * BAR_ACTIONS.size + dp(8)
+        val barWidth = dp(BAR_BUTTON_DP) * actions.size + dp(8)
         val barHeight = dp(BAR_BUTTON_DP) + dp(8)
 
         val maxLeft = maxOf(dp(4), view.width - barWidth - dp(4))
@@ -925,6 +963,16 @@ class ClipboardPanel(
             BarAction.SHARE -> {
                 closeBar()
                 callbacks.onShare(id)
+            }
+
+            BarAction.LOCK_UNLOCK -> {
+                val current = items.firstOrNull { it.id == id }
+                if (current == null || !supportsIndividualLock(current)) {
+                    closeBar()
+                    return
+                }
+                closeBar()
+                if (current.locked) callbacks.onUnlock(id) else callbacks.onLock(id)
             }
 
             BarAction.DELETE -> deleteFromBar(id)

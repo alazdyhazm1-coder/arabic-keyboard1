@@ -579,6 +579,57 @@ class ClipOperationRouterTest {
         currentSecure.fileId?.fill(0); currentSecure.metaBlob?.fill(0); currentSecure.dekWrap?.fill(0)
     }
 
+
+    @Test
+    fun lockedActiveClipRemainsSanitizedInSnapshotAndShowsPreviewOnlyAfterTemporaryUnlock() {
+        val f = Fixture()
+        f.start()
+        val text = "protected snapshot preview"
+        val id = saved(f.router.saveFromEditor(text))
+
+        assertTrue(f.router.lockClip(id, "123456".toCharArray()))
+        val lockedRow = f.storage.get(id)!!
+        assertEquals(StorageState.ACTIVE, lockedRow.storageState)
+        assertTrue(lockedRow.locked)
+
+        val hidden = f.router.snapshot().items.firstOrNull { it.id == id }
+        assertNotNull(hidden)
+        assertTrue(hidden!!.locked)
+        assertEquals("", hidden.preview)
+        assertEquals("", hidden.previewTail)
+        assertEquals(0, hidden.lineCount)
+        assertEquals(0, hidden.charCount)
+        assertEquals(0L, hidden.byteCount)
+
+        val secureBefore = f.storage.readSecure(id)!!
+        val oldFileId = secureBefore.fileId!!.copyOf()
+        val oldMetaBlob = secureBefore.metaBlob!!.copyOf()
+        val oldDekWrap = secureBefore.dekWrap!!.copyOf()
+        val pin = "123456".toCharArray()
+        try {
+            assertTrue(f.router.unlockClip(id, pin))
+            val visible = f.router.snapshot().items.first { it.id == id }
+            assertTrue(visible.locked)
+            assertEquals(text, visible.preview)
+            assertEquals(lockedRow, f.storage.get(id))
+            val secureAfter = f.storage.readSecure(id)!!
+            assertArrayEquals(oldFileId, secureAfter.fileId!!)
+            assertArrayEquals(oldMetaBlob, secureAfter.metaBlob!!)
+            assertArrayEquals(oldDekWrap, secureAfter.dekWrap!!)
+            secureAfter.fileId?.fill(0)
+            secureAfter.metaBlob?.fill(0)
+            secureAfter.dekWrap?.fill(0)
+        } finally {
+            pin.fill(0)
+            oldFileId.fill(0)
+            oldMetaBlob.fill(0)
+            oldDekWrap.fill(0)
+            secureBefore.fileId?.fill(0)
+            secureBefore.metaBlob?.fill(0)
+            secureBefore.dekWrap?.fill(0)
+        }
+    }
+
     @Test
     fun wrongPinDoesNotCreateGrantOrChangeLockedRowAndWipesPin() {
         val f = Fixture()

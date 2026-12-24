@@ -210,6 +210,80 @@ class ClipPanelStructureTest {
         assertFalse(p.contains("movePinned"))
     }
 
+
+    @Test
+    fun individualLockActionIsLimitedToEligibleRowsInTheDotsBarAndUsesTheBoundClipId() {
+        val eligibility = section(panel, "private fun supportsIndividualLock(", "private fun barActionsFor(")
+        val actions = section(panel, "private fun barActionsFor(", "private fun openBar(")
+        val open = section(panel, "private fun openBar(", "private fun closeBar(")
+        val dispatch = section(panel, "private fun onBarAction(", "private fun deleteFromBar(")
+
+        assertTrue(eligibility.contains("meta.storageState == StorageState.ACTIVE"))
+        assertTrue(eligibility.contains("meta.pendingKind == PendingKind.NONE"))
+        assertTrue(eligibility.contains("meta.formatVersion == BodyFormat.ENCRYPTED_V1"))
+        assertTrue(actions.contains("BarAction.LOCK_UNLOCK"))
+        assertTrue(open.contains("val actions = barActionsFor(meta)"))
+        assertTrue(open.contains("for (action in actions)"))
+        assertTrue(open.contains("meta.locked"))
+        assertTrue(open.contains("actions.size"))
+        assertTrue(dispatch.contains("val id = barClipId"))
+        assertTrue(dispatch.contains("if (current.locked) callbacks.onUnlock(id) else callbacks.onLock(id)"))
+        assertFalse(dispatch.contains("selected.first"))
+    }
+
+    @Test
+    fun lockedRowsShowProtectedCopyAndNeutralMetadataUntilAnActualPreviewExists() {
+        val metaLine = section(panel, "private fun metaLine(", "    /**")
+        val preview = section(panel, "private fun applyPreview(", "    private fun actionSlot(")
+
+        assertTrue(metaLine.contains("meta.locked &&"))
+        assertTrue(metaLine.contains("return \"محتوى محمي\""))
+        val protectedBranch = metaLine.substring(
+            metaLine.indexOf("if (protectedWithoutPreview)"),
+            metaLine.indexOf("parts.add(meta.lineCount")
+        )
+        assertFalse(protectedBranch.contains("lastAction"))
+        assertFalse(protectedBranch.contains("updatedAt"))
+        assertTrue(preview.contains("meta.locked && meta.preview.isEmpty()"))
+        assertTrue(preview.contains("target.text = \"مقطع محمي\""))
+        assertTrue(preview.contains("CompactPreview.build(meta.preview, meta.previewTail, meta.charCount)"))
+    }
+
+    @Test
+    fun perClipPinCallbacksUseTheSpecializedManagerPathAndNeverUnlockTheWholeVault() {
+        val unlockCallback = section(service, "override fun onUnlock(pin: CharArray)", "override fun onReset(pin: CharArray)")
+        val submit = section(service, "private fun submitPendingClipPin(", "private fun beginDeviceVerifiedReset(")
+
+        assertTrue(unlockCallback.contains("individualPinPanel"))
+        assertTrue(unlockCallback.contains("if (individualPinPanel)"))
+        assertTrue(unlockCallback.contains("pendingClipPinAction"))
+        assertTrue(unlockCallback.indexOf("submitPendingClipPin") < unlockCallback.indexOf("VaultImeBridge.unlock"))
+        assertTrue(unlockCallback.contains("انتهى طلب هذا المقطع"))
+        assertTrue(unlockCallback.contains("return"))
+        assertTrue(submit.contains("clipManager.runPinOperation"))
+        assertFalse(submit.contains("VaultImeBridge.unlock"))
+        assertTrue(service.contains("VaultManager.get(this).currentSession()?.isOpen == true"))
+        assertTrue(service.contains("pendingClipPinAction = null"))
+        val closePanels = section(service, "private fun closeClipPanels()", "    /**")
+        assertTrue(closePanels.contains("pendingClipPinAction = null"))
+        val requestCheck = section(service, "private fun requestClipPinAction(", "private fun isCurrentClipPinRequest(")
+        assertTrue(requestCheck.contains("VaultImeBridge.refresh(this)"))
+        assertTrue(requestCheck.contains("!keyboard.isPanelOpen()"))
+        assertTrue(requestCheck.contains("pendingClipPinAction = null"))
+    }
+
+    @Test
+    fun lockDrawableIsNotAddedToTheKeyboardViewOrTheFourButtonBottomBar() {
+        val keyboard = File(root + "KeyboardView.kt").readText(Charsets.UTF_8)
+        val bar = section(panel, "private fun buildBottomBar()", "private fun barIcon(")
+
+        assertFalse(keyboard.contains("ic_clip_lock"))
+        assertEquals(
+            listOf("ic_clip_back", "ic_clip_new", "ic_clip_manage", "ic_clip_info"),
+            Regex("R\\.drawable\\.(ic_clip_[a-z]+)").findAll(bar).map { it.groupValues[1] }.toList()
+        )
+    }
+
     @Test
     fun cardFlashesTheNativeScrollBarForOneSecondOnlyWhenMeasuredScrollable() {
         val flash = section(panel, "private fun flashScrollBarWhenMeasured()", "private fun refreshCardState()")
