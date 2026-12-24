@@ -844,8 +844,8 @@ class ClipboardPanel(
         }
 
     private fun openBar(id: Long, anchor: View) {
-        val meta = items.firstOrNull { it.id == id } ?: return
         closeBar()
+        val meta = items.firstOrNull { it.id == id } ?: return
 
         barClipId = id
         val actions = barActionsFor(meta)

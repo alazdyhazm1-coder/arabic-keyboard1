@@ -252,7 +252,7 @@ class ClipPanelStructureTest {
     @Test
     fun perClipPinCallbacksUseTheSpecializedManagerPathAndNeverUnlockTheWholeVault() {
         val unlockCallback = section(service, "override fun onUnlock(pin: CharArray)", "override fun onReset(pin: CharArray)")
-        val submit = section(service, "private fun submitPendingClipPin(", "private fun beginDeviceVerifiedReset(")
+        val submit = section(service, "private fun submitPendingClipPin(", "private fun requestClipboardAccess(")
 
         assertTrue(unlockCallback.contains("individualPinPanel"))
         assertTrue(unlockCallback.contains("if (individualPinPanel)"))
@@ -262,12 +262,17 @@ class ClipPanelStructureTest {
         assertTrue(unlockCallback.contains("return"))
         assertTrue(submit.contains("clipManager.runPinOperation"))
         assertFalse(submit.contains("VaultImeBridge.unlock"))
-        assertTrue(service.contains("VaultManager.get(this).currentSession()?.isOpen == true"))
+        assertFalse(service.contains("VaultManager"))
         assertTrue(service.contains("pendingClipPinAction = null"))
         val closePanels = section(service, "private fun closeClipPanels()", "    /**")
         assertTrue(closePanels.contains("pendingClipPinAction = null"))
         val requestCheck = section(service, "private fun requestClipPinAction(", "private fun isCurrentClipPinRequest(")
         assertTrue(requestCheck.contains("VaultImeBridge.refresh(this)"))
+        assertTrue(requestCheck.contains("if (outcome.state.phase != VaultPhase.UNLOCKED)"))
+        assertTrue(
+            requestCheck.indexOf("VaultImeBridge.refresh(this)") <
+                requestCheck.indexOf("if (outcome.state.phase != VaultPhase.UNLOCKED)")
+        )
         assertTrue(requestCheck.contains("!keyboard.isPanelOpen()"))
         assertTrue(requestCheck.contains("pendingClipPinAction = null"))
     }

@@ -43,7 +43,6 @@ import com.arabicsmart.keyboard.settings.ClipEditActivity
 import com.arabicsmart.keyboard.keyboard.KeyboardTheme
 import com.arabicsmart.keyboard.vault.VaultError
 import com.arabicsmart.keyboard.vault.VaultImeBridge
-import com.arabicsmart.keyboard.vault.VaultManager
 import com.arabicsmart.keyboard.vault.VaultOutcome
 import com.arabicsmart.keyboard.vault.VaultPhase
 import com.arabicsmart.keyboard.vault.VaultState
@@ -850,8 +849,7 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
                 return@refresh
             }
 
-            val sessionOpen = VaultManager.get(this).currentSession()?.isOpen == true
-            if (outcome.state.phase != VaultPhase.UNLOCKED || !sessionOpen) {
+            if (outcome.state.phase != VaultPhase.UNLOCKED) {
                 pendingClipPinAction = null
                 setStatus("افتح الخزنة أولًا ثم أعد محاولة قفل المقطع أو فتحه.", true)
                 return@refresh
