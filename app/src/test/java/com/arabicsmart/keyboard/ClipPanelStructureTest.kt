@@ -247,6 +247,18 @@ class ClipPanelStructureTest {
         assertTrue(preview.contains("meta.locked && meta.preview.isEmpty()"))
         assertTrue(preview.contains("target.text = \"مقطع محمي\""))
         assertTrue(preview.contains("CompactPreview.build(meta.preview, meta.previewTail, meta.charCount)"))
+
+        val actionSlot = section(panel, "private fun actionSlot(", "private fun pinButton(")
+        val lockGuard = "if (meta.locked && meta.preview.isEmpty() && meta.previewTail.isNullOrEmpty())"
+        val emptySlotReturn = "return View(context)"
+        val actionLookup = "ClipRowIcons.actionKindFor(meta, recentId)"
+        val lockGuardIndex = actionSlot.indexOf(lockGuard)
+        val emptySlotReturnIndex = actionSlot.indexOf(emptySlotReturn)
+        val actionLookupIndex = actionSlot.indexOf(actionLookup)
+
+        assertTrue(lockGuardIndex >= 0)
+        assertTrue(emptySlotReturnIndex > lockGuardIndex)
+        assertTrue(actionLookupIndex > emptySlotReturnIndex)
     }
 
     @Test

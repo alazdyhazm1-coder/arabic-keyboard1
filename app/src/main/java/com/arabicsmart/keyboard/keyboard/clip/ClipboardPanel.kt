@@ -747,6 +747,10 @@ class ClipboardPanel(
      * التعديل/المشاركة في سطر الحداثة، وإلا خانة فارغة بالعرض نفسه (لا انزياح للنص بين الصفوف).
      */
     private fun actionSlot(meta: ClipMeta): View {
+        if (meta.locked && meta.preview.isEmpty() && meta.previewTail.isNullOrEmpty()) {
+            return View(context)
+        }
+
         val kind = ClipRowIcons.actionKindFor(meta, recentId) ?: return View(context)
         val b = ImageView(context)
 
