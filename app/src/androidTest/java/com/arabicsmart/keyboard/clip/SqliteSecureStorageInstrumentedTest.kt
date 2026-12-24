@@ -14,6 +14,7 @@ import com.arabicsmart.keyboard.vault.PinAttemptGuard
 import com.arabicsmart.keyboard.vault.VaultCore
 import com.arabicsmart.keyboard.vault.VaultError
 import com.arabicsmart.keyboard.vault.VaultSession
+import com.arabicsmart.keyboard.vault.VaultSessionAccessToken
 import java.io.File
 import java.security.SecureRandom
 import java.util.concurrent.CountDownLatch
@@ -825,7 +826,37 @@ class SqliteSecureStorageInstrumentedTest {
         val storage = SqliteClipStorage(dbFile)
         val legacyBodies = ClipBodyFiles(root)
         val enc = EncryptedBodyFiles(root)
-        val authority = ClipAccessAuthority({ now }, null, storage)
+        private val vaultGuard = object : ClipVaultAccessGuard {
+            private val guardLock = Any()
+            private val epoch = 1L
+
+            override fun capture(session: VaultSession?): VaultSessionAccessToken = synchronized(guardLock) {
+                val expected = session
+                    ?: throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NO_SESSION)
+                if (expected !== this@Env.session || !expected.isOpen) {
+                    throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NO_SESSION)
+                }
+                VaultSessionAccessToken(epoch, expected.accessIdentity)
+            }
+
+            override fun matches(token: VaultSessionAccessToken): Boolean? = synchronized(guardLock) {
+                epoch == token.epoch &&
+                    this@Env.session.isOpen &&
+                    token.sessionIdentity === this@Env.session.accessIdentity
+            }
+
+            override fun <T> withCurrent(
+                token: VaultSessionAccessToken,
+                requireOpenSession: Boolean,
+                block: () -> T
+            ): T = synchronized(guardLock) {
+                if (matches(token) != true) {
+                    throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NO_SESSION)
+                }
+                if (requireOpenSession) this@Env.session.withOpen(block) else block()
+            }
+        }
+        val authority = ClipAccessAuthority({ now }, vaultGuard, storage)
         val hasher = ClipHasher(ByteArray(32) { 3 })
         val legacyRepo = ClipRepository(storage, legacyBodies, { hasher.hash(it) }, { now }, authority, enc)
 
@@ -965,7 +996,9 @@ class SqliteSecureStorageInstrumentedTest {
         assertNull(env.legacyRepo.readText(id))
         assertFalse(env.legacyRepo.setPinned(id, true))
 
-        env.authority.grantLocked(id, dek, 60_000L)
+        val unlockContext = env.authority.issueUnlockContext(id, env.session)
+            ?: throw AssertionError("eligible SQLite row did not produce an unlock context")
+        env.authority.grantLocked(unlockContext, id, dek)
 
         assertEquals("locked real", env.secure().readText(id, env.session))
         assertEquals(1, env.secure().deleteMany(listOf(id)).deleted.size)

@@ -1,7 +1,15 @@
 package com.arabicsmart.keyboard
 
+import com.arabicsmart.keyboard.clip.BodyFormat
 import com.arabicsmart.keyboard.clip.ClipAccessAuthority
+import com.arabicsmart.keyboard.clip.ClipAccessDeniedException
+import com.arabicsmart.keyboard.clip.ClipMeta
+import com.arabicsmart.keyboard.clip.ClipVaultAccessGuard
 import com.arabicsmart.keyboard.clip.ClipVaultLifecycleBinding
+import com.arabicsmart.keyboard.clip.PendingKind
+import com.arabicsmart.keyboard.clip.StorageState
+import com.arabicsmart.keyboard.vault.VaultSession
+import com.arabicsmart.keyboard.vault.VaultSessionAccessToken
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -9,11 +17,56 @@ import org.junit.Test
 
 class ClipVaultLifecycleBindingTest {
 
+    private class TestVaultGuard(
+        private val currentSession: VaultSession
+    ) : ClipVaultAccessGuard {
+        private val lock = Any()
+        private val epoch = 1L
+
+        override fun capture(session: VaultSession?): VaultSessionAccessToken = synchronized(lock) {
+            val expected = session
+                ?: throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NO_SESSION)
+            if (expected !== currentSession || !expected.isOpen) {
+                throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NO_SESSION)
+            }
+            VaultSessionAccessToken(epoch, currentSession.accessIdentity)
+        }
+
+        override fun matches(token: VaultSessionAccessToken): Boolean? = synchronized(lock) {
+            epoch == token.epoch &&
+                currentSession.isOpen &&
+                token.sessionIdentity === currentSession.accessIdentity
+        }
+
+        override fun <T> withCurrent(
+            token: VaultSessionAccessToken,
+            requireOpenSession: Boolean,
+            block: () -> T
+        ): T = synchronized(lock) {
+            if (matches(token) != true) {
+                throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NO_SESSION)
+            }
+            if (requireOpenSession) currentSession.withOpen(block) else block()
+        }
+    }
+
     @Test
     fun lockingRevokesEveryClipGrantAndUsesOnlyTheStateCallbackForRefresh() {
-        val authority = ClipAccessAuthority { 1_000L }
+        val session = VaultSession(ByteArray(32) { 3 }, ByteArray(16) { 4 })
+        val guard = TestVaultGuard(session)
+        val meta = ClipMeta(
+            41L, 1L, 1L, false, 0, 1, 1, 1L, "", "body",
+            storageState = StorageState.ACTIVE,
+            pendingKind = PendingKind.NONE,
+            formatVersion = BodyFormat.ENCRYPTED_V1,
+            locked = true
+        )
+        val authority = ClipAccessAuthority({ 1_000L }, guard) { id ->
+            meta.takeIf { it.id == id }
+        }
         val dek = ByteArray(32) { it.toByte() }
-        authority.grantLocked(41L, dek, 60_000L)
+        val context = authority.issueUnlockContext(meta.id, session)!!
+        authority.grantLocked(context, meta.id, dek)
 
         var lockListener: (() -> Unit)? = null
         var stateListener: (() -> Unit)? = null

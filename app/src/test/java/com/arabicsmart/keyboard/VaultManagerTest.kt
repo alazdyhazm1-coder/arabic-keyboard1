@@ -3,7 +3,9 @@ package com.arabicsmart.keyboard
 import com.arabicsmart.keyboard.clip.ClipAccessAuthority
 import com.arabicsmart.keyboard.clip.ClipAccessDeniedException
 import com.arabicsmart.keyboard.clip.ClipAccessOperation
+import com.arabicsmart.keyboard.clip.BodyFormat
 import com.arabicsmart.keyboard.clip.ClipMeta
+import com.arabicsmart.keyboard.clip.PendingKind
 import com.arabicsmart.keyboard.clip.StorageState
 import com.arabicsmart.keyboard.clip.VaultManagerClipAccessGuard
 import com.arabicsmart.keyboard.vault.DeviceKeyProvider
@@ -584,11 +586,14 @@ class VaultManagerTest {
         val meta = ClipMeta(
             71L, 1L, 1L, false, 0, 1, 1, 1L, "", "body",
             storageState = StorageState.ACTIVE,
+            pendingKind = PendingKind.NONE,
+            formatVersion = BodyFormat.ENCRYPTED_V1,
             locked = true
         )
         val rows = mapOf(meta.id to meta)
         val authority = ClipAccessAuthority({ 1_000L }, VaultManagerClipAccessGuard(manager)) { rows[it] }
-        authority.grantLocked(71L, ByteArray(32) { 8 }, 60_000L)
+        val context = authority.issueUnlockContext(meta.id, session)!!
+        authority.grantLocked(context, meta.id, ByteArray(32) { 8 })
         val ticket = authority.issueTicket(meta.id, ClipAccessOperation.COPY)!!
         val entered = CountDownLatch(1)
         val release = CountDownLatch(1)
