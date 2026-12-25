@@ -5,6 +5,7 @@ import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.text.TextUtils
 import android.text.format.DateUtils
 import android.view.Gravity
@@ -89,21 +90,20 @@ class ClipboardPanel(
     private var barDeleteButton: ImageView? = null
     private var barDeleteArmed = false
     private val reloadGate = RequestGate()
+    private var grantExpiryRunnable: Runnable? = null
+    private var disposed = false
 
     // يُسجَّل عند ارتباط اللوحة بالنافذة ويُلغى عند فصلها (تحديث القائمة بعد تعديل خارجي).
     private val changeListener: () -> Unit = {
-        closeBar()
-        if (cardLayer != null) {
-            // أبطل القراءة السابقة وأفرغ العرض فور ورود تغيير قبل اكتمال إعادة التحميل.
-            cardTextRequest++
-            cardBody?.text = ""
-            cardHint?.text = ""
+        if (!disposed) {
+            concealTemporaryAccessProjection()
+            reload()
         }
-        reload()
     }
 
     /** لا تبقى بطاقة/معاينة/تحديد قديم ظاهرًا بعد القفل، حتى قبل اكتمال إعادة تحميل القائمة. */
     private val vaultLockListener: () -> Unit = {
+        cancelGrantExpiryTimer()
         reloadGate.next()
         closeBar()
         closeCard()
@@ -147,6 +147,136 @@ class ClipboardPanel(
         (value * context.resources.displayMetrics.density).toInt()
 
     private fun color(slot: ThemeSlot): Int = theme.color(slot)
+
+    private fun hasTemporaryAccess(meta: ClipMeta): Boolean =
+        meta.hasTemporaryAccessAt(SystemClock.elapsedRealtime())
+
+    private fun isAccessProtected(meta: ClipMeta): Boolean =
+        meta.isAccessProtectedAt(SystemClock.elapsedRealtime())
+
+    private fun sanitizeExpiredMeta(meta: ClipMeta, now: Long): ClipMeta {
+        val deadline = meta.temporaryAccessExpiresAtElapsedRealtime
+        if (!meta.locked || deadline == null || now < deadline) return meta
+        return meta.copy(
+            preview = "",
+            previewTail = "",
+            lineCount = 0,
+            charCount = 0,
+            byteCount = 0L,
+            temporaryAccessExpiresAtElapsedRealtime = null
+        )
+    }
+
+    private fun cancelGrantExpiryTimer() {
+        grantExpiryRunnable?.let(main::removeCallbacks)
+        grantExpiryRunnable = null
+    }
+
+    /**
+     * يخفي أي إسقاط مؤقت قبل إعادة سؤال السلطة (تغيير/عودة من الخلفية).
+     * يعيد snapshot الحي المعاينة فقط إن بقيت المنحة صالحة للمعرّف نفسه.
+     */
+    private fun concealTemporaryAccessProjection() {
+        val temporaryIds = items.filter {
+            it.locked && it.temporaryAccessExpiresAtElapsedRealtime != null
+        }.map { it.id }.toSet()
+        if (temporaryIds.isEmpty()) return
+
+        if (cardClipId in temporaryIds) {
+            cardTextRequest++
+            cardBody?.text = ""
+            cardHint?.text = ""
+        }
+        if (barClipId in temporaryIds) closeBar()
+        items = items.map { meta ->
+            if (meta.id in temporaryIds) {
+                meta.copy(
+                    preview = "",
+                    previewTail = "",
+                    lineCount = 0,
+                    charCount = 0,
+                    byteCount = 0L,
+                    temporaryAccessExpiresAtElapsedRealtime = null
+                )
+            } else {
+                meta
+            }
+        }
+        for (index in 0 until listView.childCount) clearRenderedText(listView.getChildAt(index))
+        adapter.notifyDataSetChanged()
+    }
+
+    private fun expireTemporaryRows(now: Long) {
+        val expiredIds = items.filter { meta ->
+            meta.locked && meta.temporaryAccessExpiresAtElapsedRealtime?.let { now >= it } == true
+        }.map { it.id }.toSet()
+        if (expiredIds.isEmpty()) return
+
+        if (cardClipId in expiredIds) closeCard()
+        if (barClipId in expiredIds) closeBar()
+        selected.removeAll(expiredIds)
+        items = items.map { sanitizeExpiredMeta(it, now) }
+        for (index in 0 until listView.childCount) clearRenderedText(listView.getChildAt(index))
+        adapter.notifyDataSetChanged()
+        refreshChrome()
+    }
+
+    private fun scheduleGrantExpiryTimer() {
+        cancelGrantExpiryTimer()
+        if (disposed) return
+
+        val now = SystemClock.elapsedRealtime()
+        val deadline = items.asSequence()
+            .filter { it.locked }
+            .mapNotNull { it.temporaryAccessExpiresAtElapsedRealtime }
+            .minOrNull() ?: return
+
+        // قد تنتهي المهلة بين إنشاء snapshot وجدولة المؤقت؛ لا تُسقط الموعد المنقضي بصمت.
+        if (now >= deadline) {
+            expireTemporaryRows(now)
+            reload()
+            return
+        }
+
+        val task = Runnable {
+            grantExpiryRunnable = null
+            if (disposed) return@Runnable
+            val current = SystemClock.elapsedRealtime()
+            if (current < deadline) {
+                scheduleGrantExpiryTimer()
+            } else {
+                expireTemporaryRows(current)
+                reload()
+            }
+        }
+        grantExpiryRunnable = task
+        main.postDelayed(task, (deadline - now).coerceAtLeast(0L))
+    }
+
+    /** إعادة التحقق من مواعيد المنح والسلطة عند عودة لوحة الحافظة إلى الواجهة. */
+    fun revalidateAccessOnResume() {
+        if (disposed) return
+        expireTemporaryRows(SystemClock.elapsedRealtime())
+        concealTemporaryAccessProjection()
+        reload()
+    }
+
+    /** ينظف مؤقتات الواجهة والطبقات عند انتقال الخدمة من القائمة إلى شاشة أخرى. */
+    fun dispose() {
+        if (disposed) return
+        disposed = true
+        cancelGrantExpiryTimer()
+        reloadGate.next()
+        manager.removeChangeListener(changeListener)
+        manager.removeVaultLockListener(vaultLockListener)
+        closeBar()
+        closeCard()
+        closeConfirm()
+        selected.clear()
+        items = emptyList()
+        for (index in 0 until listView.childCount) clearRenderedText(listView.getChildAt(index))
+        adapter.notifyDataSetChanged()
+    }
 
     private fun showLockedClipMessage() {
         Toast.makeText(
@@ -305,9 +435,11 @@ class ClipboardPanel(
 
         view.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
             override fun onViewAttachedToWindow(v: View) {
+                if (disposed) return
                 manager.addChangeListener(changeListener)
                 manager.addVaultLockListener(vaultLockListener)
-                // إعادة التحقق عند عودة اللوحة من الخلفية تمنع عرض لقطة قديمة بعد قفل حدث أثناء انفصالها.
+                // أخفِ أي معاينة قديمة قبل طلب لقطة جديدة من السلطة عند إعادة الإرفاق.
+                concealTemporaryAccessProjection()
                 closeBar()
                 closeCard()
                 selected.clear()
@@ -315,6 +447,7 @@ class ClipboardPanel(
             }
 
             override fun onViewDetachedFromWindow(v: View) {
+                cancelGrantExpiryTimer()
                 reloadGate.next()
                 manager.removeChangeListener(changeListener)
                 manager.removeVaultLockListener(vaultLockListener)
@@ -525,18 +658,20 @@ class ClipboardPanel(
     }
 
     fun reload() {
+        if (disposed) return
         val token = reloadGate.next()
         manager.run({ it.snapshot() }) { snapshot ->
-            if (reloadGate.isCurrent(token) && snapshot != null) {
+            if (!disposed && reloadGate.isCurrent(token) && snapshot != null) {
                 // القائمة عند أعلاها: يبقى أعلاها ظاهرًا فيظهر العنصر الجديد (يُدرج في المقدمة)؛ وإلا
                 // يحتفظ ListView بالعنصر الظاهر نفسه (بمعرّفه) فلا تقفز القائمة.
                 val first = listView.getChildAt(0)
                 val atTop = listView.firstVisiblePosition == 0 &&
                     (first == null || first.top >= listView.paddingTop)
 
-                items = snapshot.items
-                // لا نحتفظ بتحديد لمعرّفات اختفت أو أصبحت مقفولة بعد إعادة التحميل.
-                selected.retainAll(items.filterNot { it.locked }.map { it.id }.toSet())
+                val now = SystemClock.elapsedRealtime()
+                items = snapshot.items.map { sanitizeExpiredMeta(it, now) }
+                // يُحتفظ بالتحديد فقط للمقاطع التي لا تزال محمية وفق موعد المنحة الحالي.
+                selected.retainAll(items.filterNot { isAccessProtected(it) }.map { it.id }.toSet())
                 applySnapshot(snapshot)
                 refreshChrome()
                 adapter.notifyDataSetChanged()
@@ -547,6 +682,7 @@ class ClipboardPanel(
 
                 refreshCardState()
                 refreshBarState()
+                scheduleGrantExpiryTimer()
             }
         }
     }
@@ -588,7 +724,11 @@ class ClipboardPanel(
 
     private fun metaLine(meta: ClipMeta): String {
         if (meta.locked) {
-            return "محتوى محمي"
+            return if (hasTemporaryAccess(meta)) {
+                "محتوى محمي · الوصول المؤقت متاح"
+            } else {
+                "محتوى محمي"
+            }
         }
 
         val parts = ArrayList<String>()
@@ -630,7 +770,7 @@ class ClipboardPanel(
         val fill = ViewGroup.LayoutParams.MATCH_PARENT
 
         if (manageMode) {
-            val selectable = !meta.locked
+            val selectable = !isAccessProtected(meta)
             val check = CheckBox(context)
             check.isChecked = selectable && meta.id in selected
             // مربع الاختيار مرئي فقط؛ الصف المقفول باهت وغير قابل للتحديد.
@@ -682,7 +822,7 @@ class ClipboardPanel(
             column.setOnLongClickListener {
                 val current = items.firstOrNull { it.id == meta.id }
                 if (current != null) {
-                    if (current.locked) {
+                    if (isAccessProtected(current)) {
                         if (supportsIndividualLock(current)) {
                             callbacks.onUnlock(current.id)
                         } else {
@@ -697,7 +837,7 @@ class ClipboardPanel(
 
             column.setOnClickListener {
                 val current = items.firstOrNull { it.id == meta.id }
-                if (current?.locked == true) {
+                if (current != null && isAccessProtected(current)) {
                     showLockedClipMessage()
                 } else if (current != null) {
                     callbacks.onPaste(meta.id)
@@ -734,7 +874,7 @@ class ClipboardPanel(
 
     private fun toggleSelection(id: Long) {
         val current = items.firstOrNull { it.id == id }
-        if (!manageMode || current == null || current.locked) {
+        if (!manageMode || current == null || isAccessProtected(current)) {
             return
         }
 
@@ -747,7 +887,7 @@ class ClipboardPanel(
 
     /** معاينة الصف 27+3+27 بقياس العرض الفعلي دون تصغير الخط (8.1 §5). */
     private fun applyPreview(target: TextView, meta: ClipMeta) {
-        if (meta.locked) {
+        if (isAccessProtected(meta)) {
             target.text = "مقطع محمي"
             target.isSingleLine = true
             target.maxLines = 1
@@ -776,7 +916,7 @@ class ClipboardPanel(
      * التعديل/المشاركة في سطر الحداثة، وإلا خانة فارغة بالعرض نفسه (لا انزياح للنص بين الصفوف).
      */
     private fun actionSlot(meta: ClipMeta): View {
-        if (meta.locked) {
+        if (isAccessProtected(meta)) {
             return View(context)
         }
 
@@ -813,9 +953,16 @@ class ClipboardPanel(
         b.setPadding(dp(6), dp(8), dp(6), dp(8))
 
         if (meta.locked) {
-            b.setColorFilter(theme.toolStyle(ToolIds.CLIPBOARD).icon)
-            b.alpha = LOCKED_ACTION_ALPHA
-            b.contentDescription = "المقطع محمي"
+            b.setColorFilter(
+                if (hasTemporaryAccess(meta)) color(ThemeSlot.POPUP_HIGHLIGHT)
+                else theme.toolStyle(ToolIds.CLIPBOARD).icon
+            )
+            b.alpha = if (hasTemporaryAccess(meta)) 1f else LOCKED_ACTION_ALPHA
+            b.contentDescription = if (hasTemporaryAccess(meta)) {
+                "محتوى المقطع محمي، والوصول المؤقت متاح"
+            } else {
+                "المقطع محمي"
+            }
         } else if (meta.pinned) {
             b.setColorFilter(color(ThemeSlot.POPUP_HIGHLIGHT))
             b.alpha = 1f
@@ -826,11 +973,11 @@ class ClipboardPanel(
             b.contentDescription = "تثبيت"
         }
 
-        b.isEnabled = !meta.locked
-        b.isClickable = !meta.locked
+        b.isEnabled = !isAccessProtected(meta)
+        b.isClickable = !isAccessProtected(meta)
         b.setOnClickListener {
             val current = items.firstOrNull { it.id == meta.id } ?: return@setOnClickListener
-            if (current.locked) {
+            if (isAccessProtected(current)) {
                 return@setOnClickListener
             }
             togglePinned(current)
@@ -895,7 +1042,8 @@ class ClipboardPanel(
 
         barClipId = id
         val actions = barActionsFor(meta)
-        val canUnlock = supportsIndividualLock(meta)
+        val protected = isAccessProtected(meta)
+        val canUnlock = supportsIndividualLock(meta) && protected
 
         // طبقة شفافة تغطي اللوحة: أي لمسة خارج الشريط تغلقه فقط وتُستهلك، فلا تصل إلى القائمة
         // (لا لصق عرضي ولا فتح شريط ثانٍ). شريط واحد فقط في أي وقت.
@@ -929,11 +1077,19 @@ class ClipboardPanel(
             )
             button.setColorFilter(Color.WHITE)
             button.contentDescription = if (action == BarAction.LOCK_UNLOCK) {
-                if (meta.locked) "فتح قفل المقطع" else "قفل المقطع"
+                when {
+                    protected -> "فتح قفل المقطع"
+                    meta.locked -> "المقطع محمي؛ الوصول المؤقت متاح"
+                    else -> "قفل المقطع"
+                }
             } else {
                 action.description
             }
-            val actionEnabled = !meta.locked || (action == BarAction.LOCK_UNLOCK && canUnlock)
+            val actionEnabled = if (action == BarAction.LOCK_UNLOCK) {
+                !meta.locked || canUnlock
+            } else {
+                !protected
+            }
             button.isEnabled = actionEnabled
             button.isClickable = actionEnabled
             button.alpha = if (actionEnabled) 1f else LOCKED_ACTION_ALPHA
@@ -1007,9 +1163,11 @@ class ClipboardPanel(
         }
 
         val current = items.firstOrNull { it.id == id }
+        val protected = current?.let(::isAccessProtected) ?: true
         if (current == null ||
-            (current.locked && action != BarAction.LOCK_UNLOCK) ||
-            (action == BarAction.LOCK_UNLOCK && !supportsIndividualLock(current))
+            (protected && action != BarAction.LOCK_UNLOCK) ||
+            (action == BarAction.LOCK_UNLOCK &&
+                (!supportsIndividualLock(current) || (current.locked && !protected)))
         ) {
             closeBar()
             return
@@ -1066,7 +1224,7 @@ class ClipboardPanel(
     /** يُغلق الشريط إن اختفى مقطعه (حُذف من مكان آخر) بعد تحديث القائمة. */
     private fun refreshBarState() {
         val current = items.firstOrNull { it.id == barClipId }
-        if (barLayer != null && (current == null || current.locked)) {
+        if (barLayer != null && (current == null || isAccessProtected(current))) {
             closeBar()
         }
     }
@@ -1173,7 +1331,7 @@ class ClipboardPanel(
 
     private fun openCard(id: Long) {
         val current = items.firstOrNull { it.id == id } ?: return
-        if (current.locked) {
+        if (isAccessProtected(current)) {
             closeCard()
             showLockedClipMessage()
             return
@@ -1372,7 +1530,7 @@ class ClipboardPanel(
         }
 
         val current = items.firstOrNull { it.id == cardClipId }
-        if (current == null || current.locked) {
+        if (current == null || isAccessProtected(current)) {
             closeCard()
             return
         }
@@ -1389,7 +1547,7 @@ class ClipboardPanel(
         val id = cardClipId
         val current = items.firstOrNull { it.id == id }
 
-        if (id == NONE || current == null || current.locked) {
+        if (id == NONE || current == null || isAccessProtected(current)) {
             closeCard()
             return
         }

@@ -480,7 +480,22 @@ class SecureClipRepository(
                         SecureClipView(meta, null, SecureClipView.Status.UNREADABLE)
                     } else {
                         try {
-                            SecureClipView(meta, ClipMetaCodec.open(blob, k.metaKey, meta.id, fileId), VISIBLE)
+                            // تحقّق من المنحة وموعدها قبل فك معاينة المقطع المقفل.
+                            val grantExpiry = if (meta.locked) {
+                                authority.temporaryGrantExpiresAt(meta.id)
+                            } else {
+                                null
+                            }
+                            if (meta.locked && grantExpiry == null) {
+                                SecureClipView(meta, null, SecureClipView.Status.HIDDEN_LOCKED)
+                            } else {
+                                val plain = ClipMetaCodec.open(blob, k.metaKey, meta.id, fileId)
+                                SecureClipView(
+                                    meta.copy(temporaryAccessExpiresAtElapsedRealtime = grantExpiry),
+                                    plain,
+                                    VISIBLE
+                                )
+                            }
                         } catch (e: CryptoException) {
                             SecureClipView(meta, null, SecureClipView.Status.UNREADABLE)
                         }

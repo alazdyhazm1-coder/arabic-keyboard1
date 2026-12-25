@@ -151,7 +151,7 @@ class ClipPanelStructureTest {
         val toggle = section(panel, "private fun toggleSelection(", "/** معاينة الصف")
         val reload = section(panel, "fun reload()", "private fun applySnapshot(")
 
-        assertTrue(row.contains("val selectable = !meta.locked"))
+        assertTrue(row.contains("val selectable = !isAccessProtected(meta)"))
         assertTrue(row.contains("check.isClickable = false"))
         assertTrue(row.contains("check.isEnabled = selectable"))
         assertTrue(row.contains("card.isEnabled = selectable"))
@@ -160,9 +160,9 @@ class ClipPanelStructureTest {
         assertTrue(row.contains("if (selectable) {"))
         assertTrue(row.contains("card.setOnClickListener { toggleSelection(meta.id) }"))
         assertTrue(row.contains("column.isClickable = false"))
-        assertTrue(toggle.contains("current == null || current.locked"))
-        assertTrue(toggle.contains("if (!manageMode || current == null || current.locked)"))
-        assertTrue(reload.contains("selected.retainAll(items.filterNot { it.locked }.map { it.id }.toSet())"))
+        assertTrue(toggle.contains("current == null || isAccessProtected(current)"))
+        assertTrue(toggle.contains("if (!manageMode || current == null || isAccessProtected(current))"))
+        assertTrue(reload.contains("selected.retainAll(items.filterNot { isAccessProtected(it) }.map { it.id }.toSet())"))
     }
 
     @Test
@@ -174,6 +174,10 @@ class ClipPanelStructureTest {
         assertTrue(panel.contains("items = emptyList()"))
         assertTrue(panel.contains("reloadGate.next()"))
         assertTrue(panel.contains("reloadGate.isCurrent(token)"))
+        assertTrue(panel.contains("cancelGrantExpiryTimer()"))
+        assertTrue(panel.contains("items = emptyList()"))
+        assertTrue(service.contains("clipboardPanel?.revalidateAccessOnResume()"))
+        assertTrue(service.contains("viewerPanel?.revalidateAccessOnResume()"))
 
         val viewer = File(root + "clip/ClipViewerPanel.kt").readText(Charsets.UTF_8)
         assertTrue(viewer.contains("manager.addVaultLockListener(vaultLockListener)"))
@@ -237,33 +241,33 @@ class ClipPanelStructureTest {
         assertTrue(open.contains("actions.size"))
         assertTrue(dispatch.contains("val id = barClipId"))
         assertTrue(dispatch.contains("if (current.locked) callbacks.onUnlock(id) else callbacks.onLock(id)"))
+        assertTrue(open.contains("val protected = isAccessProtected(meta)"))
+        assertTrue(open.contains("val canUnlock = supportsIndividualLock(meta) && protected"))
         assertFalse(dispatch.contains("selected.first"))
     }
 
     @Test
-    fun lockedRowsAlwaysShowProtectedPreviewNeutralMetadataAndAnEmptyActionSlot() {
+    fun lockedRowsKeepProtectionIndicatorButExposePreviewOnlyWhileTemporaryGrantIsLive() {
         val metaLine = section(panel, "private fun metaLine(", "    /**")
         val preview = section(panel, "private fun applyPreview(", "    private fun actionSlot(")
         val actionSlot = section(panel, "private fun actionSlot(", "private fun pinButton(")
 
-        val metaGuard = metaLine.indexOf("if (meta.locked)")
-        val protectedLabel = metaLine.indexOf("return \"محتوى محمي\"")
-        val perClipCounts = metaLine.indexOf("parts.add(meta.lineCount")
-        assertTrue(metaGuard >= 0)
-        assertTrue(protectedLabel > metaGuard)
-        assertTrue(perClipCounts > protectedLabel)
+        assertTrue(metaLine.contains("if (meta.locked)"))
+        assertTrue(metaLine.contains("hasTemporaryAccess(meta)"))
+        assertTrue(metaLine.contains("محتوى محمي · الوصول المؤقت متاح"))
+        assertTrue(metaLine.contains("return \"محتوى محمي\""))
 
-        assertTrue(preview.contains("if (meta.locked)"))
+        assertTrue(preview.contains("if (isAccessProtected(meta))"))
         assertTrue(preview.contains("target.text = \"مقطع محمي\""))
-        val lockedPreviewBranch = preview.substring(0, preview.indexOf("val rowWidth"))
-        assertFalse(lockedPreviewBranch.contains("CompactPreview.build"))
+        val protectedPreviewBranch = preview.substring(0, preview.indexOf("val rowWidth"))
+        assertFalse(protectedPreviewBranch.contains("CompactPreview.build"))
         assertTrue(preview.contains("CompactPreview.build(meta.preview, meta.previewTail, meta.charCount)"))
 
-        val lockGuard = actionSlot.indexOf("if (meta.locked)")
+        val protectionGuard = actionSlot.indexOf("if (isAccessProtected(meta))")
         val emptySlotReturn = actionSlot.indexOf("return View(context)")
         val actionLookup = actionSlot.indexOf("ClipRowIcons.actionKindFor(meta, recentId)")
-        assertTrue(lockGuard >= 0)
-        assertTrue(emptySlotReturn > lockGuard)
+        assertTrue(protectionGuard >= 0)
+        assertTrue(emptySlotReturn > protectionGuard)
         assertTrue(actionLookup > emptySlotReturn)
     }
 
@@ -279,6 +283,9 @@ class ClipPanelStructureTest {
         assertTrue(unlockCallback.contains("انتهى طلب هذا المقطع"))
         assertTrue(unlockCallback.contains("return"))
         assertTrue(submit.contains("clipManager.runPinOperation"))
+        val success = section(submit, "ClipPinResult.Success -> {", "ClipPinResult.NotApplicable ->")
+        assertTrue(success.contains("request.action == ClipPinAction.UNLOCK"))
+        assertTrue(success.indexOf("closeExclusiveAndSync()") < success.indexOf("openViewer(request.clipId, null)"))
         assertFalse(submit.contains("VaultImeBridge.unlock"))
         assertFalse(service.contains("VaultManager"))
         assertTrue(service.contains("pendingClipPinAction = null"))
@@ -340,7 +347,7 @@ class ClipPanelStructureTest {
     fun longPressUnlocksEligibleLockedClipsAndNeverOpensALockedCard() {
         val row = section(panel, "private fun rowView(", "/** معاينة الصف")
         val longPress = section(row, "column.setOnLongClickListener {", "column.setOnClickListener {")
-        val lockedStart = longPress.indexOf("if (current.locked)")
+        val lockedStart = longPress.indexOf("if (isAccessProtected(current))")
         val unlockedBranch = longPress.lastIndexOf("} else {")
         val lockedBranch = longPress.substring(lockedStart, unlockedBranch)
 
@@ -361,7 +368,7 @@ class ClipPanelStructureTest {
         val message = section(panel, "private fun showLockedClipMessage()", "private fun rounded(")
 
         assertTrue(tap.contains("val current = items.firstOrNull { it.id == meta.id }"))
-        assertTrue(tap.contains("if (current?.locked == true)"))
+        assertTrue(tap.contains("if (current != null && isAccessProtected(current))"))
         assertTrue(tap.contains("showLockedClipMessage()"))
         assertTrue(tap.contains("else if (current != null)"))
         assertTrue(tap.contains("callbacks.onPaste(meta.id)"))
@@ -383,8 +390,9 @@ class ClipPanelStructureTest {
         assertTrue(actions.contains("BarAction.EDIT"))
         assertTrue(actions.contains("BarAction.SHARE"))
         assertTrue(actions.contains("BarAction.DELETE"))
-        assertTrue(open.contains("val canUnlock = supportsIndividualLock(meta)"))
-        assertTrue(open.contains("val actionEnabled = !meta.locked || (action == BarAction.LOCK_UNLOCK && canUnlock)"))
+        assertTrue(open.contains("val protected = isAccessProtected(meta)"))
+        assertTrue(open.contains("val canUnlock = supportsIndividualLock(meta) && protected"))
+        assertTrue(open.contains("val actionEnabled = if (action == BarAction.LOCK_UNLOCK)"))
         assertTrue(open.contains("button.isEnabled = actionEnabled"))
         assertTrue(open.contains("button.isClickable = actionEnabled"))
         assertTrue(open.contains("button.alpha = if (actionEnabled) 1f else LOCKED_ACTION_ALPHA"))
@@ -396,8 +404,8 @@ class ClipPanelStructureTest {
     fun staleBarActionRechecksCurrentClipAndRejectsLockedOrIneligibleActions() {
         val dispatch = section(panel, "private fun onBarAction(", "private fun deleteFromBar(")
         val currentLookup = dispatch.indexOf("val current = items.firstOrNull { it.id == id }")
-        val lockedGuard = dispatch.indexOf("current.locked && action != BarAction.LOCK_UNLOCK")
-        val eligibilityGuard = dispatch.indexOf("action == BarAction.LOCK_UNLOCK && !supportsIndividualLock(current)")
+        val lockedGuard = dispatch.indexOf("protected && action != BarAction.LOCK_UNLOCK")
+        val eligibilityGuard = dispatch.indexOf("action == BarAction.LOCK_UNLOCK &&")
         val dispatchSwitch = dispatch.indexOf("when (action)")
 
         assertTrue(currentLookup >= 0)
@@ -415,11 +423,11 @@ class ClipPanelStructureTest {
         val click = pin.substring(pin.indexOf("b.setOnClickListener"))
 
         assertTrue(pin.contains("if (meta.locked)"))
-        assertTrue(pin.contains("b.alpha = LOCKED_ACTION_ALPHA"))
-        assertTrue(pin.contains("b.isEnabled = !meta.locked"))
-        assertTrue(pin.contains("b.isClickable = !meta.locked"))
+        assertTrue(pin.contains("hasTemporaryAccess(meta)"))
+        assertTrue(pin.contains("b.isEnabled = !isAccessProtected(meta)"))
+        assertTrue(pin.contains("b.isClickable = !isAccessProtected(meta)"))
         assertTrue(click.contains("items.firstOrNull { it.id == meta.id }"))
-        assertTrue(click.contains("if (current.locked)"))
+        assertTrue(click.contains("if (isAccessProtected(current))"))
         assertTrue(click.contains("togglePinned(current)"))
         val pinUpdate = section(panel, "private fun togglePinned(", "/** زر النقاط الثلاث")
         assertTrue(pinUpdate.contains("it.setPinned(meta.id, !meta.pinned)"))
@@ -432,13 +440,17 @@ class ClipPanelStructureTest {
         val close = section(panel, "private fun closeCard()", "/** إصدار PUBLISH_TEXT")
         val reload = section(panel, "fun reload()", "private fun applySnapshot(")
 
-        assertTrue(listener.contains("cardTextRequest++"))
-        assertTrue(listener.contains("cardBody?.text = \"\""))
-        assertTrue(listener.contains("cardHint?.text = \"\""))
-        assertTrue(listener.indexOf("cardTextRequest++") < listener.indexOf("reload()"))
-        assertTrue(reload.contains("selected.retainAll(items.filterNot { it.locked }.map { it.id }.toSet())"))
+        val conceal = section(panel, "private fun concealTemporaryAccessProjection()", "private fun expireTemporaryRows(")
+
+        assertTrue(listener.contains("concealTemporaryAccessProjection()"))
+        assertTrue(listener.indexOf("concealTemporaryAccessProjection()") < listener.indexOf("reload()"))
+        assertTrue(conceal.contains("cardTextRequest++"))
+        assertTrue(conceal.contains("cardBody?.text = \"\""))
+        assertTrue(conceal.contains("cardHint?.text = \"\""))
+        assertTrue(conceal.indexOf("cardTextRequest++") < conceal.indexOf("cardBody?.text = \"\""))
+        assertTrue(reload.contains("selected.retainAll(items.filterNot { isAccessProtected(it) }.map { it.id }.toSet())"))
         assertTrue(refresh.contains("val current = items.firstOrNull { it.id == cardClipId }"))
-        assertTrue(refresh.contains("if (current == null || current.locked)"))
+        assertTrue(refresh.contains("if (current == null || isAccessProtected(current))"))
         assertTrue(refresh.contains("closeCard()"))
         assertTrue(close.contains("cardTextRequest++"))
         assertTrue(close.contains("cardBody?.text = \"\""))
@@ -450,14 +462,14 @@ class ClipPanelStructureTest {
     fun staleCardActionCannotRunAfterItsCurrentClipBecomesLocked() {
         val dispatch = section(panel, "private fun onCardAction(", "private fun deleteFromCard(")
         val lookup = dispatch.indexOf("val current = items.firstOrNull { it.id == id }")
-        val guard = dispatch.indexOf("if (id == NONE || current == null || current.locked)")
+        val guard = dispatch.indexOf("if (id == NONE || current == null || isAccessProtected(current))")
         val actionSwitch = dispatch.indexOf("when (action)")
 
         assertTrue(lookup >= 0)
         assertTrue(guard > lookup)
         assertTrue(actionSwitch > guard)
         assertTrue(dispatch.contains("closeCard()"))
-        assertTrue(dispatch.contains("current.locked"))
+        assertTrue(dispatch.contains("isAccessProtected(current)"))
     }
 
     @Test
@@ -468,6 +480,62 @@ class ClipPanelStructureTest {
         assertTrue(load.contains("manager.withAuthorizedEffect(context, id, ClipAccessOperation.PUBLISH_TEXT)"))
         assertTrue(load.contains("request != cardTextRequest"))
         assertTrue(load.contains("cardClipId != id"))
+    }
+
+    @Test
+    fun temporaryAccessProjectionIsPerClipAndUsesTheAuthorityExpiryClock() {
+        val models = File(root + "clip/ClipModels.kt").readText(Charsets.UTF_8)
+        val authority = File(root + "clip/ClipAccessAuthority.kt").readText(Charsets.UTF_8)
+        val secure = File(root + "clip/SecureClipRepository.kt").readText(Charsets.UTF_8)
+        val router = File(root + "clip/ClipOperationRouter.kt").readText(Charsets.UTF_8)
+        val panel = this.panel
+        val viewer = File(root + "clip/ClipViewerPanel.kt").readText(Charsets.UTF_8)
+        val dispose = section(panel, "fun dispose()", "private fun showLockedClipMessage(")
+
+        assertTrue(models.contains("temporaryAccessExpiresAtElapsedRealtime: Long? = null"))
+        assertTrue(models.contains("locked && temporaryAccessExpiresAtElapsedRealtime?.let { nowElapsedRealtime < it } == true"))
+        assertTrue(models.contains("fun isAccessProtectedAt(nowElapsedRealtime: Long)"))
+        assertTrue(authority.contains("internal fun temporaryGrantExpiresAt(clipId: Long): Long?"))
+        assertTrue(authority.contains("return currentGrant(clipId)?.expiresAt"))
+        assertTrue(secure.contains("authority.temporaryGrantExpiresAt(meta.id)"))
+        assertTrue(router.contains("withPlain(view.meta, view.content)"))
+        assertTrue(panel.contains("SystemClock.elapsedRealtime()"))
+        assertTrue(panel.contains("concealTemporaryAccessProjection()"))
+        assertTrue(panel.contains("scheduleGrantExpiryTimer()"))
+        assertTrue(panel.contains("onViewAttachedToWindow"))
+        assertTrue(panel.contains("expireTemporaryRows(current)"))
+        assertTrue(panel.contains("temporaryAccessExpiresAtElapsedRealtime = null"))
+        assertTrue(dispose.contains("items = emptyList()"))
+        assertTrue(dispose.contains("clearRenderedText"))
+        assertTrue(viewer.contains("temporaryAccessExpiresAtElapsedRealtime"))
+        assertTrue(viewer.contains("SystemClock.elapsedRealtime() >= deadline"))
+        assertTrue(viewer.contains("expireTemporaryAccess()"))
+        assertTrue(viewer.contains("viewGate.cancelAll()"))
+        assertTrue(viewer.contains("actionGate.cancelAll()"))
+        assertTrue(viewer.contains("currentText = \"\""))
+        assertTrue(viewer.contains("currentBatch = null"))
+        assertTrue(viewer.contains("index = null"))
+        assertTrue(viewer.contains("history.clear()"))
+        assertTrue(viewer.contains("restoreState = null"))
+        assertTrue(viewer.contains("manager.addChangeListener(changeListener)"))
+        assertTrue(viewer.contains("onViewAttachedToWindow"))
+        assertTrue(viewer.contains("revalidateAccessOnResume()"))
+        assertTrue(viewer.contains("manager.withAuthorizedEffect(context, clipId, ClipAccessOperation.PUBLISH_TEXT)"))
+        assertFalse(panel.contains("var unlocked"))
+        assertFalse(viewer.contains("var unlocked"))
+    }
+
+    @Test
+    fun successfulUnlockClosesPinAndOpensTheSameClipInTheViewer() {
+        val submit = section(service, "private fun submitPendingClipPin(", "private fun requestClipboardAccess(")
+        val success = section(submit, "ClipPinResult.Success -> {", "ClipPinResult.NotApplicable ->")
+
+        assertTrue(success.contains("pendingClipPinAction = null"))
+        assertTrue(success.contains("panel.dispose()"))
+        assertTrue(success.contains("closeExclusiveAndSync()"))
+        assertTrue(success.contains("if (request.action == ClipPinAction.UNLOCK)"))
+        assertTrue(success.contains("openViewer(request.clipId, null)"))
+        assertTrue(success.indexOf("closeExclusiveAndSync()") < success.indexOf("openViewer(request.clipId, null)"))
     }
 
     @Test

@@ -611,6 +611,11 @@ class ClipOperationRouterTest {
             val visible = f.router.snapshot().items.first { it.id == id }
             assertTrue(visible.locked)
             assertEquals(text, visible.preview)
+            val grantExpiry = Math.addExact(f.now, ClipAccessAuthority.DEFAULT_GRANT_TTL_MILLIS)
+            assertEquals(grantExpiry, visible.temporaryAccessExpiresAtElapsedRealtime)
+            assertTrue(visible.hasTemporaryAccessAt(f.now))
+            assertFalse(visible.isAccessProtectedAt(f.now))
+            assertTrue(visible.isAccessProtectedAt(grantExpiry))
             assertEquals(lockedRow, f.storage.get(id))
             val secureAfter = f.storage.readSecure(id)!!
             assertArrayEquals(oldFileId, secureAfter.fileId!!)
@@ -628,6 +633,128 @@ class ClipOperationRouterTest {
             secureBefore.metaBlob?.fill(0)
             secureBefore.dekWrap?.fill(0)
         }
+    }
+
+    @Test
+    fun temporaryGrantUsesTheAuthorityDeadlineAndExpiresWithoutRenewalOrStalePublication() {
+        val f = Fixture()
+        f.start()
+        val text = "temporary grant expiry boundary"
+        val id = saved(f.router.saveFromEditor(text))
+        assertTrue(f.router.lockClip(id, "123456".toCharArray()))
+        val lockedRow = f.storage.get(id)!!
+        val pin = "123456".toCharArray()
+        assertTrue(f.router.unlockClip(id, pin))
+        assertTrue(pin.all { it == '\u0000' })
+
+        val expectedDeadline = Math.addExact(f.now, ClipAccessAuthority.DEFAULT_GRANT_TTL_MILLIS)
+        val visible = f.router.snapshot().items.first { it.id == id }
+        assertTrue(visible.locked)
+        assertEquals(text, visible.preview)
+        assertEquals(expectedDeadline, visible.temporaryAccessExpiresAtElapsedRealtime)
+        val oldTicket = issued(f.router.beginAuthorizedOperation(id, ClipAccessOperation.PUBLISH_TEXT))
+
+        // القراءة وفتح metadata عدة مرات لا تمددان الموعد الأصلي للمنحة.
+        f.now = Math.addExact(f.now, 60_000L)
+        assertEquals(text, f.router.readText(id))
+        assertEquals(expectedDeadline, f.router.meta(id)!!.temporaryAccessExpiresAtElapsedRealtime)
+        assertEquals(expectedDeadline, f.router.snapshot().items.first { it.id == id }
+            .temporaryAccessExpiresAtElapsedRealtime)
+
+        // الحد الفاصل حصري: now == expiresAt يسحب المنحة ويحجب المعاينة.
+        f.now = expectedDeadline
+        assertFalse(f.authority.hasGrant(id))
+        val hidden = f.router.snapshot().items.first { it.id == id }
+        assertTrue(hidden.locked)
+        assertEquals("", hidden.preview)
+        assertEquals("", hidden.previewTail)
+        assertEquals(0, hidden.lineCount)
+        assertNull(hidden.temporaryAccessExpiresAtElapsedRealtime)
+        assertEquals(
+            ClipAccessDeniedException.Reason.NO_GRANT,
+            denied { f.router.readText(id) }
+        )
+
+        var published = false
+        assertEquals(
+            ClipAccessDeniedException.Reason.NO_GRANT,
+            denied {
+                f.router.withAuthorizedEffect(oldTicket.context, id, ClipAccessOperation.PUBLISH_TEXT) {
+                    published = true
+                }
+            }
+        )
+        assertFalse(published)
+        assertEquals(lockedRow, f.storage.get(id))
+    }
+
+    @Test
+    fun explicitGrantRevocationHidesPreviewAndRejectsAnAlreadyIssuedPublicationTicket() {
+        val f = Fixture()
+        f.start()
+        val text = "revoked grant must not publish"
+        val id = saved(f.router.saveFromEditor(text))
+        assertTrue(f.router.lockClip(id, "123456".toCharArray()))
+        val lockedRow = f.storage.get(id)!!
+        assertTrue(f.router.unlockClip(id, "123456".toCharArray()))
+
+        val before = f.router.snapshot().items.first { it.id == id }
+        assertEquals(text, before.preview)
+        assertTrue(before.locked)
+        val ticket = issued(f.router.beginAuthorizedOperation(id, ClipAccessOperation.PUBLISH_TEXT))
+
+        f.authority.revoke(id)
+
+        assertFalse(f.authority.hasGrant(id))
+        val hidden = f.router.snapshot().items.first { it.id == id }
+        assertTrue(hidden.locked)
+        assertEquals("", hidden.preview)
+        assertEquals("", hidden.previewTail)
+        assertNull(hidden.temporaryAccessExpiresAtElapsedRealtime)
+        assertEquals(
+            ClipAccessDeniedException.Reason.NO_GRANT,
+            denied { f.router.readText(id) }
+        )
+
+        var published = false
+        assertEquals(
+            ClipAccessDeniedException.Reason.NO_GRANT,
+            denied {
+                f.router.withAuthorizedEffect(ticket.context, id, ClipAccessOperation.PUBLISH_TEXT) {
+                    published = true
+                }
+            }
+        )
+        assertFalse(published)
+        assertEquals(lockedRow, f.storage.get(id))
+    }
+
+    @Test
+    fun changingLockedClipContentRevokesItsGrantAndRejectsThePriorTicket() {
+        val f = Fixture()
+        f.start()
+        val id = saved(f.router.saveFromEditor("before protected edit"))
+        assertTrue(f.router.lockClip(id, "123456".toCharArray()))
+        assertTrue(f.router.unlockClip(id, "123456".toCharArray()))
+        val ticket = issued(f.router.beginAuthorizedOperation(id, ClipAccessOperation.PUBLISH_TEXT))
+
+        assertEquals(UpdateResult.Updated(id), f.router.updateText(id, "after protected edit"))
+
+        assertFalse(f.authority.hasGrant(id))
+        val row = f.storage.get(id)!!
+        assertTrue(row.locked)
+        val hidden = f.router.snapshot().items.first { it.id == id }
+        assertTrue(hidden.locked)
+        assertEquals("", hidden.preview)
+        assertNull(hidden.temporaryAccessExpiresAtElapsedRealtime)
+        assertEquals(
+            ClipAccessDeniedException.Reason.NO_GRANT,
+            denied { f.router.withAuthorizedEffect(ticket.context, id, ClipAccessOperation.PUBLISH_TEXT) { Unit } }
+        )
+        assertEquals(
+            ClipAccessDeniedException.Reason.NO_GRANT,
+            denied { f.router.readText(id) }
+        )
     }
 
     @Test

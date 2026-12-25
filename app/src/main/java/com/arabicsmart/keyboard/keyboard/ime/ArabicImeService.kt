@@ -104,6 +104,7 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
     private lateinit var clipCapture: ClipCapture
     private lateinit var clipPaster: ClipPaster
     private lateinit var shareFiles: ShareFiles
+    private var clipboardPanel: ClipboardPanel? = null
     private var viewerPanel: ClipViewerPanel? = null
     private val shareReturn = ShareReturn()
     private val shareEngineDelegate = lazy { ClipShareEngine(this, clipManager) }
@@ -825,6 +826,8 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
 
     override fun onWindowShown() {
         super.onWindowShown()
+        clipboardPanel?.revalidateAccessOnResume()
+        viewerPanel?.revalidateAccessOnResume()
         syncClipboardWindowSecurity()
     }
 
@@ -837,6 +840,8 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
         pendingClipPinAction = null
         deviceAuthInProgress = false
         VaultImeBridge.cancelPendingReset()
+        clipboardPanel?.dispose()
+        clipboardPanel = null
         if (shareEngineDelegate.isInitialized()) {
             shareEngine.dispose()
         }
@@ -926,6 +931,9 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
                     panel.dispose()
                     if (vaultPinPanel === panel) vaultPinPanel = null
                     closeExclusiveAndSync()
+                    if (request.action == ClipPinAction.UNLOCK) {
+                        openViewer(request.clipId, null)
+                    }
                 }
                 ClipPinResult.NotApplicable ->
                     panel.showMessage("تعذر تنفيذ العملية على هذا المقطع. لم تتغير بياناته.", true)
@@ -1092,6 +1100,8 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
     private fun showClipList() {
         val view = keyboardView ?: return
 
+        clipboardPanel?.dispose()
+        clipboardPanel = null
         disposeViewer()
         view.closeOverlay()
 
@@ -1139,12 +1149,15 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
             }
         )
 
+        clipboardPanel = panel
         view.showPanel(panel.view)
         syncClipboardWindowSecurity()
     }
 
     /** يُغلق أي لوحة حافظة (قائمة أو عارض) ويُلغي عمليات العارض الجارية. */
     private fun closeClipPanels() {
+        clipboardPanel?.dispose()
+        clipboardPanel = null
         pendingClipPinAction = null
         shareEngine.cancel()
         shareFlow.reset()
@@ -1320,6 +1333,8 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
             return
         }
 
+        clipboardPanel?.dispose()
+        clipboardPanel = null
         disposeViewer()
         view.closePanel()
 

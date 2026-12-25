@@ -31,8 +31,21 @@ data class ClipMeta(
     /** مصدر الترحيل القديم لعملية ترحيل معلقة. */
     val pendingSource: String? = null,
     /** الوجهة المشفرة المقصودة لعملية معلقة. */
-    val pendingDest: String? = null
-)
+    val pendingDest: String? = null,
+    /**
+     * موعد انتهاء منحة الوصول الفردية وفق SystemClock.elapsedRealtime.
+     * إسقاط مؤقت للواجهة فقط؛ لا يدخل في مخطط SQLite ولا البيانات الوصفية المحفوظة.
+     */
+    val temporaryAccessExpiresAtElapsedRealtime: Long? = null
+) {
+    /** منحة حية للمقطع نفسه؛ تقارن بساعة السلطة ولا تُجدد عبر القراءة. */
+    fun hasTemporaryAccessAt(nowElapsedRealtime: Long): Boolean =
+        locked && temporaryAccessExpiresAtElapsedRealtime?.let { nowElapsedRealtime < it } == true
+
+    /** حالة الحماية الفعلية لهذا السجل في لحظة العرض. */
+    fun isAccessProtectedAt(nowElapsedRealtime: Long): Boolean =
+        locked && !hasTemporaryAccessAt(nowElapsedRealtime)
+}
 
 /** أنواع آخر إجراء (قيم مخزّنة في العمود last_action؛ لا تُغيَّر أرقامها). */
 object ClipAction {

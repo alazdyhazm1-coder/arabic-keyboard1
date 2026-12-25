@@ -346,6 +346,22 @@ class ClipAccessAuthority internal constructor(
     fun hasGrant(clipId: Long): Boolean =
         rotationGate?.isBlocked() != true && currentGrant(clipId) != null
 
+    /**
+     * يعيد موعد الانتهاء المطلق للمنحة الحية لهذا المعرّف فقط.
+     * يستخدم currentGrant ساعة السلطة نفسها، فلا يصدر تصريحًا ولا يمدد المهلة.
+     */
+    @Synchronized
+    internal fun temporaryGrantExpiresAt(clipId: Long): Long? {
+        if (rotationGate?.isBlocked() == true) return null
+        val meta = metadataLookup?.invoke(clipId) ?: return null
+        if (meta.storageState != StorageState.ACTIVE ||
+            meta.pendingKind != PendingKind.NONE ||
+            meta.formatVersion != BodyFormat.ENCRYPTED_V1 ||
+            !meta.locked
+        ) return null
+        return currentGrant(clipId)?.expiresAt
+    }
+
     /** إصدار تذكرة بعد التفويض الأولي وربطها بجيل الخزنة أو إصدار المنحة. */
     /** Issue from the current row read while holding the same monitor used by mutations/effects. */
     @Synchronized

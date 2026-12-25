@@ -66,7 +66,7 @@ internal class ClipOperationRouter(
             }
 
             when (view.status) {
-                SecureClipView.Status.VISIBLE -> shown.add(withPlain(meta, view.content))
+                SecureClipView.Status.VISIBLE -> shown.add(withPlain(view.meta, view.content))
                 SecureClipView.Status.HIDDEN_LOCKED -> shown.add(
                     meta.copy(
                         locked = true,
@@ -116,7 +116,7 @@ internal class ClipOperationRouter(
                 val view = secure.view(id, gate.session()) ?: return null
 
                 when (view.status) {
-                    SecureClipView.Status.VISIBLE -> withPlain(meta, view.content)
+                    SecureClipView.Status.VISIBLE -> withPlain(view.meta, view.content)
                     SecureClipView.Status.HIDDEN_LOCKED ->
                         throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NO_GRANT)
                     SecureClipView.Status.HIDDEN_NO_SESSION ->
