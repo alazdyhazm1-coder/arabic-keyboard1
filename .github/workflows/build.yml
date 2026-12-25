@@ -721,7 +721,7 @@ jobs:
   signed-apk:
     name: Build and verify permanent-signed debug APK
     # Signing secrets and tag-write permission are restricted to a manual dispatch on this branch.
-    if: ${{ github.ref == 'refs/heads/phase8_3-b2-4-drafts-session' && github.event_name == 'workflow_dispatch' && !inputs.utp_diagnostics_only }}
+    if: ${{ (github.ref == 'refs/heads/phase8_3-b2-4-drafts-session' || github.ref == 'refs/heads/phase8_3-c1-l4-recents-protection') && github.event_name == 'workflow_dispatch' && !inputs.utp_diagnostics_only }}
     needs: [build, instrumented]
     runs-on: ubuntu-24.04
     concurrency:
