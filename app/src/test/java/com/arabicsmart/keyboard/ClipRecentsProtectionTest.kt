@@ -1,6 +1,7 @@
 package com.arabicsmart.keyboard
 
 import java.io.File
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Assert.assertFalse
 import org.junit.Test
@@ -176,8 +177,8 @@ class ClipRecentsProtectionTest {
 
     @Test
     fun abortShareIsTheOnlyDirectExclusiveCloseInTheShareHandoffFlow() {
-        val flow = section(service, "private fun startShare(", "private fun openViewer()")
-        val abort = section(service, "private fun abortShare(", "private fun openViewer()")
+        val flow = section(service, "private fun startShare(", "private fun openViewer(")
+        val abort = section(service, "private fun abortShare(", "private fun openViewer(")
 
         assertEquals(1, Regex("closeExclusive\\(\\)").findAll(flow).count())
         assertTrue(abort.contains("keyboardView?.closeExclusive()"))
