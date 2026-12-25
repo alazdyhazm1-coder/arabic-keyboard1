@@ -95,7 +95,7 @@ class ClipRecentsProtectionTest {
         assertTrue(pin.contains("syncClipboardWindowSecurity()"))
         assertTrue(share.contains("view.showExclusive(panel.view)"))
         assertTrue(share.contains("syncClipboardWindowSecurity()"))
-        assertTrue(share.contains("closeExclusiveAndSync()"))
+        assertTrue(share.contains("view.closeExclusive()"))
         assertTrue(viewer.contains("view.showOverlay(panel.view)"))
         assertTrue(viewer.contains("syncClipboardWindowSecurity()"))
     }
