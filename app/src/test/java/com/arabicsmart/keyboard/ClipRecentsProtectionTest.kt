@@ -124,15 +124,67 @@ class ClipRecentsProtectionTest {
     fun inputViewHideAndShareReturnDoNotClearProtectionWhileAClipboardSurfaceRemains() {
         val finish = section(service, "override fun onFinishInputView(", "override fun onWindowShown()")
         val start = section(service, "override fun onStartInputView(", "/** الأقواس تعمل فقط")
+        val pinCleanup = section(start, "if (pendingClipPinAction != null)", "// العودة من نافذة المشاركة")
         val cancel = section(service, "private fun requestShare(", "private fun startShare(")
         val abort = section(service, "private fun abortShare(", "private fun openViewer(")
 
         assertTrue(finish.contains("syncClipboardWindowSecurity()"))
         assertTrue(finish.contains("closeExclusiveAndSync()"))
+        assertTrue(pinCleanup.contains("keyboardView?.closeExclusive()"))
+        val pinClose = pinCleanup.indexOf("keyboardView?.closeExclusive()")
+        val pinSync = pinCleanup.indexOf("syncClipboardWindowSecurity()", pinClose)
+        assertTrue(pinClose >= 0)
+        assertTrue(pinSync > pinClose)
+        assertTrue(pinCleanup.substring(pinClose + "keyboardView?.closeExclusive()".length, pinSync).isBlank())
         assertTrue(start.contains("closeExclusiveAndSync()"))
-        assertTrue(start.contains("syncClipboardWindowSecurity()"))
-        assertTrue(cancel.contains("closeExclusiveAndSync()"))
-        assertTrue(abort.contains("closeExclusiveAndSync()"))
+
+        assertTrue(cancel.contains("if (shareFlow.cancel())"))
+        val cancelClose = cancel.indexOf("view.closeExclusive()")
+        val cancelSync = cancel.indexOf("syncClipboardWindowSecurity()", cancelClose)
+        assertTrue(cancelClose >= 0)
+        assertTrue(cancelSync > cancelClose)
+        assertTrue(cancel.substring(cancelClose + "view.closeExclusive()".length, cancelSync).isBlank())
+        assertFalse(cancel.contains("closeExclusiveAndSync()"))
+
+        val abortClose = abort.indexOf("keyboardView?.closeExclusive()")
+        val abortSync = abort.indexOf("syncClipboardWindowSecurity()", abortClose)
+        assertTrue(abortClose >= 0)
+        assertTrue(abortSync > abortClose)
+        assertTrue(abort.substring(abortClose + "keyboardView?.closeExclusive()".length, abortSync).isBlank())
+        assertFalse(abort.contains("closeExclusiveAndSync()"))
+    }
+
+    @Test
+    fun closeClipPanelsClosesEverySensitiveSurfaceBeforeSynchronizingTheImeWindow() {
+        val close = section(service, "private fun closeClipPanels()", "private fun disposeViewer()")
+        val exclusiveClose = close.indexOf("keyboardView?.closeExclusive()")
+        val viewerDispose = close.indexOf("disposeViewer()")
+        val overlayClose = close.indexOf("keyboardView?.closeOverlay()")
+        val panelClose = close.indexOf("keyboardView?.closePanel()")
+        val sync = close.indexOf("syncClipboardWindowSecurity()")
+
+        assertTrue(close.contains("shareEngine.cancel()"))
+        assertTrue(close.contains("shareFlow.reset()"))
+        assertTrue(exclusiveClose >= 0)
+        assertTrue(viewerDispose > exclusiveClose)
+        assertTrue(overlayClose > viewerDispose)
+        assertTrue(panelClose > overlayClose)
+        assertTrue(sync > panelClose)
+        assertFalse(close.substring(0, panelClose).contains("syncClipboardWindowSecurity()"))
+        assertFalse(close.contains("closeExclusiveAndSync()"))
+    }
+
+    @Test
+    fun abortShareIsTheOnlyDirectExclusiveCloseInTheShareHandoffFlow() {
+        val flow = section(service, "private fun startShare(", "private fun openViewer()")
+        val abort = section(service, "private fun abortShare(", "private fun openViewer()")
+
+        assertEquals(1, Regex("closeExclusive\\(\\)").findAll(flow).count())
+        assertTrue(abort.contains("keyboardView?.closeExclusive()"))
+        val close = abort.indexOf("keyboardView?.closeExclusive()")
+        val sync = abort.indexOf("syncClipboardWindowSecurity()", close)
+        assertTrue(sync > close)
+        assertTrue(abort.substring(close + "keyboardView?.closeExclusive()".length, sync).isBlank())
     }
 
     @Test

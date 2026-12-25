@@ -291,7 +291,8 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
             if (!deviceAuthInProgress) {
                 vaultPinPanel?.dispose()
                 vaultPinPanel = null
-                closeExclusiveAndSync()
+                keyboardView?.closeExclusive()
+                syncClipboardWindowSecurity()
             }
         }
 
@@ -1147,7 +1148,7 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
         pendingClipPinAction = null
         shareEngine.cancel()
         shareFlow.reset()
-        closeExclusiveAndSync()
+        keyboardView?.closeExclusive()
         disposeViewer()
         keyboardView?.closeOverlay()
         keyboardView?.closePanel()
@@ -1230,7 +1231,8 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
 
                 override fun onCancel() {
                     if (shareFlow.cancel()) {
-                        closeExclusiveAndSync()
+                        view.closeExclusive()
+                        syncClipboardWindowSecurity()
                     }
                 }
             }
@@ -1304,7 +1306,8 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
     /** فشل التجهيز أو الإطلاق: تُزال الشاشة الحاجبة فتعود الواجهة السابقة كما كانت مع رسالة الفشل. */
     private fun abortShare(ticket: Int, message: String) {
         if (shareFlow.failed(ticket)) {
-            closeExclusiveAndSync()
+            keyboardView?.closeExclusive()
+            syncClipboardWindowSecurity()
             setStatus(message, true)
         }
     }
