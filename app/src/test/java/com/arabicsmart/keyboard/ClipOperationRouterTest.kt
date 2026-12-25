@@ -748,7 +748,7 @@ class ClipOperationRouterTest {
         assertEquals("", hidden.preview)
         assertNull(hidden.temporaryAccessExpiresAtElapsedRealtime)
         assertEquals(
-            ClipAccessDeniedException.Reason.NO_GRANT,
+            ClipAccessDeniedException.Reason.NOT_READY,
             denied { f.router.withAuthorizedEffect(ticket.context, id, ClipAccessOperation.PUBLISH_TEXT) { Unit } }
         )
         assertEquals(

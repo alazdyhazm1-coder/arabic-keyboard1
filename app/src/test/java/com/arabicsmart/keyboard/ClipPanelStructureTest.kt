@@ -253,9 +253,16 @@ class ClipPanelStructureTest {
         val actionSlot = section(panel, "private fun actionSlot(", "private fun pinButton(")
 
         assertTrue(metaLine.contains("if (meta.locked)"))
-        assertTrue(metaLine.contains("hasTemporaryAccess(meta)"))
-        assertTrue(metaLine.contains("محتوى محمي · الوصول المؤقت متاح"))
-        assertTrue(metaLine.contains("return \"محتوى محمي\""))
+        val lockedMetaLine = section(metaLine, "if (meta.locked)", "val parts =")
+        assertTrue(lockedMetaLine.contains("hasTemporaryAccess(meta)"))
+        val liveAccessBranch = section(
+            lockedMetaLine,
+            "return if (hasTemporaryAccess(meta)) {",
+            "} else {"
+        )
+        val protectedFallbackBranch = lockedMetaLine.substring(lockedMetaLine.indexOf("} else {"))
+        assertTrue(liveAccessBranch.contains("\"محتوى محمي · الوصول المؤقت متاح\""))
+        assertTrue(protectedFallbackBranch.contains("\"محتوى محمي\""))
 
         assertTrue(preview.contains("if (isAccessProtected(meta))"))
         assertTrue(preview.contains("target.text = \"مقطع محمي\""))
