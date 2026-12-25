@@ -87,7 +87,7 @@ class ClipRecentsProtectionTest {
 
         assertTrue(list.contains("view.showPanel(panel.view)"))
         assertTrue(list.contains("syncClipboardWindowSecurity()"))
-        assertTrue(close.contains("closeExclusiveAndSync()"))
+        assertTrue(close.contains("keyboardView?.closeExclusive()"))
         assertTrue(close.contains("closeOverlay()"))
         assertTrue(close.contains("closePanel()"))
         assertTrue(close.contains("syncClipboardWindowSecurity()"))
