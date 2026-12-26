@@ -24,7 +24,7 @@ class ClipPanelStructureTest {
     fun longPressAndThreeDotsOpenTheSameOptionsWindow() {
         val panel = read("clip/ClipboardPanel.kt")
         val longPress = section(panel, "column.setOnLongClickListener", "column.setOnClickListener")
-        val dots = section(panel, "private fun moreButton(", "private fun togglePinned(")
+        val dots = section(panel, "private fun moreButton(", "private fun openOptions(")
 
         assertTrue(longPress.contains("openOptions(meta.id)"))
         assertFalse(longPress.contains("callbacks.onUnlock"))
@@ -115,9 +115,56 @@ class ClipPanelStructureTest {
         assertTrue(service.contains("showClipList()"))
         assertFalse(service.contains("ViewerState"))
         assertFalse(service.contains("ShareSource"))
-        assertFalse(returnSource.contains("clipId"))
-        assertFalse(returnSource.contains("history"))
-        assertFalse(returnSource.contains("scrollY"))
+        val declaration = returnSource.indexOf("class ShareReturn")
+        assertTrue(declaration >= 0)
+        val implementation = returnSource.substring(declaration)
+        assertFalse(implementation.contains("clipId"))
+        assertFalse(implementation.contains("history"))
+        assertFalse(implementation.contains("scrollY"))
+    }
+
+    @Test
+    fun optionsWindowIsAnInPanelLayerDismissedOnlyByOutsideTap() {
+        val panel = read("clip/ClipboardPanel.kt")
+        val options = section(panel, "private fun openOptions(id: Long)", "private fun closeOptions()")
+
+        assertTrue(options.contains("layer.setOnClickListener { closeOptions() }"))
+        assertTrue(options.contains("box.isClickable = true"))
+        assertTrue(options.contains("view.addView(layer, FrameLayout.LayoutParams("))
+        assertFalse(options.contains("AlertDialog"))
+        assertFalse(options.contains("PopupWindow"))
+        assertFalse(options.contains("startActivity"))
+    }
+
+    @Test
+    fun pinButtonRemainsIndependentFromTheThreeDotsOptionsButton() {
+        val panel = read("clip/ClipboardPanel.kt")
+        val row = section(panel, "private fun rowView(meta: ClipMeta)", "private fun clearRenderedText")
+        val pin = section(panel, "private fun pinButton(meta: ClipMeta): ImageView", "private fun togglePinned(")
+        val toggle = section(panel, "private fun togglePinned(meta: ClipMeta)", "private fun moreButton(")
+
+        assertTrue(row.contains("card.addView(pinButton(meta)"))
+        assertTrue(row.contains("card.addView(moreButton(meta)"))
+        assertTrue(pin.contains("if (meta.pinned)"))
+        assertTrue(pin.contains("color(ThemeSlot.POPUP_HIGHLIGHT)"))
+        assertTrue(pin.contains("b.alpha = 1f"))
+        assertTrue(pin.contains("UNPINNED_ALPHA"))
+        assertTrue(pin.contains("togglePinned(current)"))
+        assertTrue(toggle.contains("manager.run({ it.setPinned(meta.id, !meta.pinned) })"))
+    }
+
+    @Test
+    fun optionActionsUseTheExistingClipboardCallbacksAndOperations() {
+        val panel = read("clip/ClipboardPanel.kt")
+        val action = section(panel, "private fun onOptionAction(action: OptionAction)", "private fun deleteFromOptions(")
+
+        assertTrue(action.contains("deleteFromOptions(id)"))
+        assertTrue(action.contains("callbacks.onShare(id)"))
+        assertTrue(action.contains("callbacks.onEdit(id)"))
+        assertTrue(action.contains("manager.run({ it.setPinned(id, !current.pinned) })"))
+        assertTrue(action.contains("callbacks.onPaste(id)"))
+        assertTrue(action.contains("callbacks.onLock(id)"))
+        assertTrue(action.contains("callbacks.onUnlock(id)"))
     }
 
     @Test

@@ -280,10 +280,39 @@ class ClipRoutingStructureTest {
         assertTrue(engine.contains("fun discard(result: Result.Ready)"))
         assertTrue(engine.contains("fun onVaultLocked()"))
         assertTrue(share.contains("ClipShareDelivery.deliver("))
-        assertTrue(share.contains("clipManager.withAuthorizedEffect(context, clipId, operation, effect)"))
+        assertTrue(share.contains("clipManager.withAuthorizedEffect(context, id, operation, effect)"))
         assertTrue(share.contains("startActivity(prepared.intent)"))
         assertTrue(share.contains("shareEngine.discard(prepared)"))
         assertTrue(share.contains("shareEngine.markLaunched(prepared)"))
+
+        val request = service.substring(
+            service.indexOf("private fun requestShare"),
+            service.indexOf("private fun startShare")
+        )
+        assertTrue(request.contains("ShareConfirmPanel("))
+        assertTrue(request.contains("override fun onProceed()"))
+        assertTrue(request.contains("startShare(id)"))
+        assertTrue(request.contains("override fun onCancel()"))
+        assertTrue(request.contains("shareFlow.cancel()"))
+
+        val delivery = engine.substring(engine.indexOf("internal object ClipShareDelivery"))
+        val effectStart = delivery.indexOf("withAuthorizedEffect(context, clipId, ClipAccessOperation.SHARE)")
+        val start = delivery.indexOf("startActivity()", effectStart)
+        val launched = delivery.indexOf("launched = true", start)
+        val launchGuard = delivery.indexOf("if (!launched) return false", launched)
+        val record = delivery.indexOf("recordShare()", launchGuard)
+        assertTrue(effectStart >= 0)
+        assertTrue(start > effectStart)
+        assertTrue(launched > start)
+        assertTrue(launchGuard > launched)
+        assertTrue(record > launchGuard)
+
+        val failedDelivery = share.indexOf("if (!launched)")
+        val discardAfterFailure = share.indexOf("shareEngine.discard(prepared)", failedDelivery)
+        val abortAfterFailure = share.indexOf("abortShare(ticket, ClipShareMessages.SHARE_FAILED)", failedDelivery)
+        assertTrue(failedDelivery >= 0)
+        assertTrue(discardAfterFailure > failedDelivery)
+        assertTrue(abortAfterFailure > discardAfterFailure)
     }
 
 }

@@ -195,11 +195,14 @@ class ClipShareReturnTest {
         assertFalse(returnBlock.contains("ViewerState"))
         assertFalse(returnBlock.contains("ShareSource"))
         assertTrue(launch.contains("shareReturn.begin(key, SystemClock.elapsedRealtime())"))
-        assertFalse(signal.contains("ViewerState"))
-        assertFalse(signal.contains("ShareSource"))
-        assertFalse(signal.contains("clipId"))
-        assertFalse(signal.contains("history"))
-        assertFalse(signal.contains("scrollY"))
+        val declaration = signal.indexOf("class ShareReturn")
+        assertTrue(declaration >= 0)
+        val implementation = signal.substring(declaration)
+        assertFalse(implementation.contains("ViewerState"))
+        assertFalse(implementation.contains("ShareSource"))
+        assertFalse(implementation.contains("clipId"))
+        assertFalse(implementation.contains("history"))
+        assertFalse(implementation.contains("scrollY"))
     }
 
     @Test

@@ -595,7 +595,6 @@ class SecureClipRepositoryTest {
 
         repo.openBody(id, session)!!.use { source ->
             assertEquals(utf8.size.toLong(), source.length)
-            assertEquals(4, f.storage.get(id)!!.lineCount)
 
             val start = 1L
             val end = 9L

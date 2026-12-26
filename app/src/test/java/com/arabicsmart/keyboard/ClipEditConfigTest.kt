@@ -108,7 +108,7 @@ class ClipEditConfigTest {
         )
 
         val start = s.indexOf("private fun openEditScreen")
-        val end = s.indexOf("private fun openViewer")
+        val end = s.indexOf("private fun requestShare")
 
         assertTrue(start > 0 && end > start)
         assertFalse(s.substring(start, end).contains("putExtra"))
@@ -216,46 +216,6 @@ class ClipEditConfigTest {
         assertTrue(a.contains("session.detach()"))
     }
 
-    // ---- البطاقة المنبثقة ----
-
-    @Test
-    fun cardIsAnInPanelLayerNotADialogOrWindowOrActivity() {
-        val p = panel
-
-        assertFalse(p.contains("AlertDialog"))
-        assertFalse(p.contains("Dialog("))
-        assertFalse(p.contains("PopupWindow"))
-        assertFalse(p.contains("startActivity"))
-        assertFalse(p.contains("WindowManager"))
-        // الضغط المطوّل على منطقة النص يفتح البطاقة (بعد نقل المعالج من الصف إلى النص).
-        assertTrue(p.contains("column.setOnLongClickListener"))
-        assertTrue(p.contains("openCard(meta.id)"))
-        assertTrue(p.contains("view.addView(\n            layer,"))
-    }
-
-    @Test
-    fun cardHasTheFiveActionsInTheSpecifiedOrderAndNothingElse() {
-        val p = panel
-
-        val block = Regex("private val CARD_ACTIONS = listOf\\(([\\s\\S]*?)\\)").find(p)
-        assertTrue(block != null)
-
-        val names = Regex("CardAction\\.([A-Z]+)").findAll(block!!.groupValues[1]).map { it.groupValues[1] }.toList()
-
-        assertEquals(listOf("DELETE", "SHARE", "EDIT", "PIN", "SEND"), names)
-        val cardEnum = Regex("private enum class CardAction[\\s\\S]*?\\n    \\}").find(p)!!.value
-
-        assertEquals(5, Regex("[A-Z]+\\(R\\.drawable").findAll(cardEnum).count())
-    }
-
-    @Test
-    fun outsideTapClosesTheCardWithoutRunningAnyAction() {
-        val p = panel
-
-        assertTrue(p.contains("layer.setOnClickListener { closeCard() }"))
-        assertTrue(p.contains("card.isClickable = true"))
-    }
-
     @Test
     fun sendReusesTheExistingPasteCallbackAndNormalTapIsUnchanged() {
         val p = panel
@@ -264,17 +224,6 @@ class ClipEditConfigTest {
         assertTrue(p.contains("callbacks.onPaste(meta.id)"))
         // «عرض» الموسّع لم يعد له زر في القائمة بعد استبدال قائمة ⋮ النصية (مسألة مفتوحة).
         assertFalse(p.contains("callbacks.onView("))
-    }
-
-    @Test
-    fun cardShareConfirmsInAStandaloneScreenThenUsesTheSharedShareEngine() {
-        val s = service
-        val engine = read(root + "clip/ClipShareEngine.kt")
-
-        // R10: مسار مشاركة واحد مشترك؛ المشاركة من القائمة لا تفتح العارض.
-        assertTrue(s.contains("requestShare(id, ViewerState.fromList(id))"))
-        assertFalse(s.contains("openViewer(id, null, true)"))
-        assertEquals(1, Regex("ShareIntents\\.textShare").findAll(engine).count())
     }
 
     @Test
@@ -367,46 +316,6 @@ class ClipEditConfigTest {
         assertTrue(row.contains("LinearLayout.LayoutParams(dp(MORE_WIDTH_DP), fill)"))
         assertTrue(row.contains("LinearLayout.LayoutParams(0, fill, 1f)"))
         assertFalse(row.contains("setMargins"))
-    }
-
-    @Test
-    fun threeDotsBarHasFourActionsInTheSpecifiedOrderAndOneBarAtATime() {
-        val p = panel
-
-        val block = Regex("private val BAR_ACTIONS = listOf\\(([\\s\\S]*?)\\)").find(p)
-        assertTrue(block != null)
-
-        val names = Regex("BarAction\\.([A-Z]+)").findAll(block!!.groupValues[1]).map { it.groupValues[1] }.toList()
-
-        assertEquals(listOf("OPEN", "EDIT", "SHARE", "DELETE"), names)
-
-        // شريط واحد: openBar يغلق السابق أولًا، والطبقة الشفافة تستهلك أي لمسة خارجه.
-        assertTrue(p.contains("private fun openBar(id: Long, anchor: View) {\n        closeBar()"))
-        assertTrue(p.contains("event.actionMasked == MotionEvent.ACTION_DOWN"))
-        assertTrue(p.contains("AbsListView.OnScrollListener"))
-        assertTrue(p.contains("refreshBarState()"))
-    }
-
-    @Test
-    fun pinIconIsIndependentOfTheBarAndReflectsState() {
-        val p = panel
-        val bar = p.substring(p.indexOf("private enum class BarAction"), p.indexOf("private fun openBar("))
-
-        assertFalse(bar.contains("PIN"))
-        assertTrue(p.contains("private fun pinButton(meta: ClipMeta): ImageView"))
-        assertTrue(p.contains("if (meta.pinned)"))
-        assertTrue(p.contains("UNPINNED_ALPHA"))
-        assertTrue(p.contains("setPinned(meta.id, !meta.pinned)"))
-    }
-
-    @Test
-    fun barActionsReuseExistingLogicWithoutNewPaths() {
-        val p = panel
-
-        assertTrue(p.contains("callbacks.onEdit(id)"))
-        assertTrue(p.contains("callbacks.onShare(id)"))
-        assertTrue(p.contains("manager.run({ it.delete(id) }) { reload() }"))
-        assertTrue(p.contains("openCard(id)"))
     }
 
     @Test
