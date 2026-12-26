@@ -1,9 +1,7 @@
 package com.arabicsmart.keyboard
 
 import com.arabicsmart.keyboard.clip.ClipByteSource
-import com.arabicsmart.keyboard.clip.ClipLineIndexer
 import com.arabicsmart.keyboard.clip.ClipStreams
-import com.arabicsmart.keyboard.clip.IndexResult
 import com.arabicsmart.keyboard.clip.Utf8
 import com.arabicsmart.keyboard.crypto.AesGcm
 import com.arabicsmart.keyboard.crypto.AesGcmKeyWrapper
@@ -458,43 +456,6 @@ class EncryptedBlockFormatTest {
         assertFailsIo { w.unwrap(wrapped, "other".toByteArray()) }
         assertFailsIo { AesGcmKeyWrapper(key()).unwrap(wrapped, aad) }
         assertFailsIo { w.unwrap(wrapped.copyOf(wrapped.size - 1), aad) }
-    }
-
-    // ---------------- التوافق مع العارض وفهرس الأسطر ----------------
-
-    @Test
-    fun theLineIndexOverAnEncryptedSourceEqualsTheOneOverPlaintext() {
-        val text = "سطر أول\r\nsecond line\nثالث\rرابع 😀\n\nlast"
-        val plain = text.toByteArray(Charsets.UTF_8)
-        val plainIndex = (ClipLineIndexer.build(BytesSource(plain)) as IndexResult.Built).index
-
-        for (blockSize in intArrayOf(3, 16, 16 * 1024)) {
-            open(encrypt(plain, blockSize = blockSize)).use { source ->
-                val index = (ClipLineIndexer.build(source) as IndexResult.Built).index
-
-                assertEquals(plainIndex.lineCount, index.lineCount)
-                assertEquals(plainIndex.length, index.length)
-
-                for (line in 0 until index.lineCount) {
-                    assertEquals(plainIndex.lineStart(line), index.lineStart(line))
-                    assertEquals(plainIndex.lineContentEnd(line), index.lineContentEnd(line))
-                }
-            }
-        }
-    }
-
-    @Test
-    fun aTamperedFileMakesTheIndexerReportUnreadableNotPartialData() {
-        val plain = ByteArray(1000) { 'a'.code.toByte() }
-        val file = encrypt(plain, blockSize = 100)
-        val tampered = file.copyOf()
-        val target = EncryptedBlockFormat.HEADER_BYTES + 3 * 116 + 5
-
-        tampered[target] = (tampered[target].toInt() xor 0x01).toByte()
-
-        open(tampered).use { source ->
-            assertTrue(ClipLineIndexer.build(source) is IndexResult.Unreadable)
-        }
     }
 
     // ---------------- فحوص نصية (لا تثبت سلوك Android) ----------------

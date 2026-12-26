@@ -2,10 +2,10 @@ package com.arabicsmart.keyboard
 
 import com.arabicsmart.keyboard.clip.FieldKey
 import com.arabicsmart.keyboard.clip.ShareReturn
-import com.arabicsmart.keyboard.clip.ViewerState
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
-import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class FieldKeyTest {
@@ -55,22 +55,20 @@ class FieldKeyTest {
     @Test
     fun otherFieldInSameAppIsDiscardedAndOriginalIsNotRestoredLater() {
         val r = ShareReturn(600_000L)
-        val state = ViewerState(1L, 0L, emptyList(), 0, 10L, 1)
 
-        r.begin(key(name = "first"), state, 1000L)
+        r.begin(key(name = "first"), 1000L)
 
-        assertNull(r.consume(key(name = "second"), 2000L))
-        assertNull(r.consume(key(name = "first"), 3000L))
+        assertFalse(r.consume(key(name = "second"), 2000L))
+        assertFalse(r.consume(key(name = "first"), 3000L))
     }
 
     @Test
     fun sameEvidenceStillDeliversTheStateOnce() {
         val r = ShareReturn(600_000L)
-        val state = ViewerState(1L, 5L, listOf(0L), 3, 10L, 1)
 
-        r.begin(key(), state, 1000L)
+        r.begin(key(), 1000L)
 
-        assertEquals(5L, r.consume(key(), 2000L)!!.batchStart)
-        assertNull(r.consume(key(), 2500L))
+        assertTrue(r.consume(key(), 2000L))
+        assertFalse(r.consume(key(), 2500L))
     }
 }

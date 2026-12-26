@@ -19,13 +19,11 @@ import com.arabicsmart.keyboard.clip.ClipAction
 import com.arabicsmart.keyboard.clip.ClipOrdering
 import com.arabicsmart.keyboard.clip.ClipBodyFiles
 import com.arabicsmart.keyboard.clip.ClipHasher
-import com.arabicsmart.keyboard.clip.ClipLineIndexer
 import com.arabicsmart.keyboard.clip.ClipMetaCodec
 import com.arabicsmart.keyboard.clip.ClipReconcilerV3
 import com.arabicsmart.keyboard.clip.ClipRepository
 import com.arabicsmart.keyboard.clip.DeleteReport
 import com.arabicsmart.keyboard.clip.EncryptedBodyFiles
-import com.arabicsmart.keyboard.clip.IndexResult
 import com.arabicsmart.keyboard.clip.LockMaterial
 import com.arabicsmart.keyboard.clip.MigrateResult
 import com.arabicsmart.keyboard.clip.PendingKind
@@ -51,6 +49,7 @@ import java.security.KeyPairGenerator
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -588,16 +587,27 @@ class SecureClipRepositoryTest {
     fun theBodyIsReadFromTheRecordedEncryptedFormatWithRangeReads() {
         val f = Fixture()
         val text = "سطر١\r\nline two\nثالث 😀\nlast"
+        val utf8 = text.toByteArray(Charsets.UTF_8)
         val id = saved(f.secure().createClip(text, session))
         val repo = f.secure()
 
         assertEquals(text, repo.readText(id, session))
 
         repo.openBody(id, session)!!.use { source ->
-            val built = ClipLineIndexer.build(source)
+            assertEquals(utf8.size.toLong(), source.length)
+            assertEquals(4, f.storage.get(id)!!.lineCount)
 
-            assertTrue(built is IndexResult.Built)
-            assertEquals(4, (built as IndexResult.Built).index.lineCount)
+            val start = 1L
+            val end = 9L
+            assertTrue(start >= 0L)
+            assertTrue(end > start)
+            assertTrue(end <= source.length)
+
+            val range = ClipStreams.readRange(source, start, end) { false }!!
+            assertArrayEquals(
+                utf8.copyOfRange(start.toInt(), end.toInt()),
+                range
+            )
         }
     }
 
