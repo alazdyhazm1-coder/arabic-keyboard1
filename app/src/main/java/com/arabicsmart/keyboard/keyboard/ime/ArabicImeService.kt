@@ -39,7 +39,6 @@ import com.arabicsmart.keyboard.clip.ClipMessages
 import com.arabicsmart.keyboard.clip.ClipAction
 import com.arabicsmart.keyboard.clip.ClipPaster
 import com.arabicsmart.keyboard.clip.ClipboardPanel
-import com.arabicsmart.keyboard.clip.ClipUiMode
 import com.arabicsmart.keyboard.settings.ClipEditActivity
 import com.arabicsmart.keyboard.keyboard.KeyboardTheme
 import com.arabicsmart.keyboard.vault.VaultError
@@ -48,19 +47,14 @@ import com.arabicsmart.keyboard.vault.VaultOutcome
 import com.arabicsmart.keyboard.vault.VaultPhase
 import com.arabicsmart.keyboard.vault.VaultState
 import com.arabicsmart.keyboard.vault.VaultPinPanel
-import com.arabicsmart.keyboard.clip.ClipUiTransitions
-import com.arabicsmart.keyboard.clip.ClipViewerPanel
-import com.arabicsmart.keyboard.clip.ViewerOverlay
 import com.arabicsmart.keyboard.clip.FieldKey
 import com.arabicsmart.keyboard.clip.ClipShareEngine
 import com.arabicsmart.keyboard.clip.ClipShareDelivery
 import com.arabicsmart.keyboard.clip.ShareConfirmPanel
 import com.arabicsmart.keyboard.clip.ShareFlow
-import com.arabicsmart.keyboard.clip.ShareSource
-import com.arabicsmart.keyboard.clip.ViewerMessages
 import com.arabicsmart.keyboard.clip.ShareFiles
 import com.arabicsmart.keyboard.clip.ShareReturn
-import com.arabicsmart.keyboard.clip.ViewerState
+import com.arabicsmart.keyboard.clip.ClipShareMessages
 import java.io.File
 
 class ArabicImeService : InputMethodService(), KeyboardView.Listener {
@@ -105,7 +99,6 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
     private lateinit var clipPaster: ClipPaster
     private lateinit var shareFiles: ShareFiles
     private var clipboardPanel: ClipboardPanel? = null
-    private var viewerPanel: ClipViewerPanel? = null
     private val shareReturn = ShareReturn()
     private val shareEngineDelegate = lazy { ClipShareEngine(this, clipManager) }
     private val shareEngine by shareEngineDelegate
@@ -202,7 +195,6 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
         val view = KeyboardView(this, this)
         view.applyTheme(themeStore.load())
         view.applySizes(layoutPrefs.load(resources.configuration.orientation))
-        disposeViewer()
         keyboardView = view
 
         render()
@@ -220,7 +212,7 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
         val imeWindow = getWindow().window ?: return
         val keyboard = keyboardView
         val sensitiveSurfaceOpen = keyboard?.let {
-            it.isPanelOpen() || it.isOverlayOpen() || it.isExclusiveOpen()
+            it.isPanelOpen() || it.isExclusiveOpen()
         } == true
 
         if (sensitiveSurfaceOpen) {
@@ -308,29 +300,21 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
         )
         shareFieldKey = key
 
-        val returnState: ViewerState? = if (passwordField) {
+        // لا تستعاد عند العودة من المشاركة إلا قائمة الحافظة، وبقرينة الحقل والمهلة فقط.
+        val returnToList = if (passwordField) {
             shareReturn.cancel()
-            null
+            false
         } else {
             shareReturn.consume(key, SystemClock.elapsedRealtime())
         }
 
-        if (returnState != null && keyboardView?.isExclusiveOpen() == true && shareFlow.returned()) {
-            // الواجهة السابقة (قائمة بموضعها أو عارض بحالته) سليمة خلف شاشة التأكيد الحاجبة:
-            // يكفي إغلاق الحاجب لتعود تلقائيًا كما كانت، دون بطاقة استئناف.
+        if (returnToList && keyboardView?.isExclusiveOpen() == true && shareFlow.returned()) {
             closeExclusiveAndSync()
         } else {
             closeClipPanels()
-
-            if (returnState != null) {
-                // الواجهة لم تعد موجودة (أُعيد إنشاء نافذة الإدخال): تُعاد بناؤها من الحالة المحفوظة.
+            if (returnToList) {
                 keyboardView?.post {
-                    if (!passwordField && shareFieldKey == key) {
-                        when (returnState.source) {
-                            ShareSource.LIST -> showClipList()
-                            ShareSource.VIEWER -> openViewer(returnState.clipId, returnState)
-                        }
-                    }
+                    if (!passwordField && shareFieldKey == key) showClipList()
                 }
             }
         }
@@ -827,7 +811,6 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
     override fun onWindowShown() {
         super.onWindowShown()
         clipboardPanel?.revalidateAccessOnResume()
-        viewerPanel?.revalidateAccessOnResume()
         syncClipboardWindowSecurity()
     }
 
@@ -845,7 +828,6 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
         if (shareEngineDelegate.isInitialized()) {
             shareEngine.dispose()
         }
-        disposeViewer()
         clipPaster.stop()
         clipCapture.stop()
         super.onDestroy()
@@ -854,7 +836,7 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
     override fun onClipboardClick() {
         val view = keyboardView ?: return
 
-        if (ClipUiTransitions.onClipboardButton(currentUiMode(view)) == ClipUiMode.NORMAL) {
+        if (view.isPanelOpen()) {
             closeClipPanels()
             return
         }
@@ -931,9 +913,7 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
                     panel.dispose()
                     if (vaultPinPanel === panel) vaultPinPanel = null
                     closeExclusiveAndSync()
-                    if (request.action == ClipPinAction.UNLOCK) {
-                        openViewer(request.clipId, null)
-                    }
+                    clipboardPanel?.refreshOptionsAfterPin(request.clipId)
                 }
                 ClipPinResult.NotApplicable ->
                     panel.showMessage("تعذر تنفيذ العملية على هذا المقطع. لم تتغير بياناته.", true)
@@ -1091,19 +1071,11 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
         }
     }
 
-    private fun currentUiMode(view: KeyboardView): ClipUiMode = when {
-        view.isOverlayOpen() -> ClipUiMode.VIEWER
-        view.isPanelOpen() -> ClipUiMode.LIST
-        else -> ClipUiMode.NORMAL
-    }
-
     private fun showClipList() {
         val view = keyboardView ?: return
 
         clipboardPanel?.dispose()
         clipboardPanel = null
-        disposeViewer()
-        view.closeOverlay()
 
         val panel = ClipboardPanel(
             this,
@@ -1121,10 +1093,6 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
                     pasteClip(id, tokenAtClick)
                 }
 
-                override fun onView(id: Long) {
-                    openViewer(id, null)
-                }
-
                 override fun onEdit(id: Long) {
                     openEditScreen(id)
                 }
@@ -1136,7 +1104,7 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
 
                 override fun onShare(id: Long) {
                     // مسار مشاركة واحد: تأكيد مستقل ثم تجهيز وإطلاق، والقائمة محفوظة خلفه بموضعها.
-                    requestShare(id, ViewerState.fromList(id))
+                    requestShare(id)
                 }
 
                 override fun onLock(id: Long) {
@@ -1161,39 +1129,10 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
         pendingClipPinAction = null
         shareEngine.cancel()
         shareFlow.reset()
+        shareReturn.cancel()
         keyboardView?.closeExclusive()
-        disposeViewer()
-        keyboardView?.closeOverlay()
         keyboardView?.closePanel()
         syncClipboardWindowSecurity()
-    }
-
-    /**
-     * عند فتح العارض الكبير تتمدد نافذة الإدخال إلى أعلى فقط، ويبقى تطبيق المضيف بحجمه كما مع لوحة
-     * المفاتيح العادية (لا تغيير في حجمه ولا في حقله). تُلمس منطقة العارض بالكامل (FRAME)، وتُزاد
-     * insets المحتوى بمقدار ما فوق المفاتيح. بلا عارض يبقى سلوك الخدمة الافتراضي كما هو.
-     */
-    override fun onComputeInsets(outInsets: InputMethodService.Insets) {
-        super.onComputeInsets(outInsets)
-
-        val above = keyboardView?.aboveKeyboardPx() ?: 0
-
-        if (above > 0) {
-            val adjusted = ViewerOverlay.insets(
-                outInsets.contentTopInsets,
-                outInsets.visibleTopInsets,
-                above
-            )
-
-            outInsets.contentTopInsets = adjusted.contentTop
-            outInsets.visibleTopInsets = adjusted.visibleTop
-            outInsets.touchableInsets = InputMethodService.Insets.TOUCHABLE_INSETS_FRAME
-        }
-    }
-
-    private fun disposeViewer() {
-        viewerPanel?.dispose()
-        viewerPanel = null
     }
 
     /**
@@ -1213,33 +1152,24 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
     }
 
     /**
-     * مدخل المشاركة الوحيد (من القائمة ومن العارض): شاشة تأكيد مستقلة تحجب واجهة لوحة المفاتيح كلها
-     * (القائمة أو العارض محفوظان خلفها بحالتهما). «إلغاء» يغلقها فقط ولا يرسل شيئًا. «متابعة» تُبقيها
-     * حاجبة أثناء التجهيز، ولا تُغلق إلا إن فشل التجهيز أو الإطلاق (فتعود الواجهة السابقة مع رسالة)،
-     * أو عند العودة من المشاركة.
+     * مسار مشاركة موحد من نافذة الخيارات: القائمة تبقى خلف سطح التأكيد الحاجب.
+     * لا يحمل طلب العودة سوى قرينة الحقل ووقت البدء، ويعيد قائمة الحافظة فقط.
      */
-    private fun requestShare(id: Long, state: ViewerState) {
+    private fun requestShare(id: Long) {
         val view = keyboardView ?: return
-
-        if (shareFlow.coversKeyboard || view.isExclusiveOpen()) {
-            return
-        }
-
+        if (shareFlow.coversKeyboard || view.isExclusiveOpen()) return
         if (passwordField) {
             setStatus(ClipMessages.PASSWORD_BLOCKED, true)
             return
         }
-
-        if (!shareFlow.begin()) {
-            return
-        }
+        if (!shareFlow.begin()) return
 
         val panel = ShareConfirmPanel(
             this,
             { view.currentTheme() },
             object : ShareConfirmPanel.Callbacks {
                 override fun onProceed() {
-                    startShare(id, state)
+                    startShare(id)
                 }
 
                 override fun onCancel() {
@@ -1250,31 +1180,25 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
                 }
             }
         )
-
         view.showExclusive(panel.view)
         syncClipboardWindowSecurity()
     }
 
-    private fun startShare(id: Long, state: ViewerState) {
+    private fun startShare(id: Long) {
         val ticket = shareFlow.proceed()
-
-        if (ticket == ShareFlow.NONE) {
-            return
-        }
-
+        if (ticket == ShareFlow.NONE) return
         val key = shareFieldKey
-
         if (key == null) {
-            abortShare(ticket, ViewerMessages.SHARE_FAILED)
+            abortShare(ticket, ClipShareMessages.SHARE_FAILED)
             return
         }
 
         shareEngine.prepare(id) { result ->
             if (shareFlow.readyToLaunch(ticket)) {
                 when (result) {
-                    is ClipShareEngine.Result.Ready -> launchShare(ticket, result, key, state)
-                    is ClipShareEngine.Result.Missing -> abortShare(ticket, ViewerMessages.CLIP_MISSING)
-                    is ClipShareEngine.Result.Failed -> abortShare(ticket, ViewerMessages.SHARE_FAILED)
+                    is ClipShareEngine.Result.Ready -> launchShare(ticket, result, key, id)
+                    is ClipShareEngine.Result.Missing -> abortShare(ticket, ClipShareMessages.CLIP_MISSING)
+                    is ClipShareEngine.Result.Failed -> abortShare(ticket, ClipShareMessages.SHARE_FAILED)
                 }
             } else if (result is ClipShareEngine.Result.Ready) {
                 shareEngine.discard(result)
@@ -1286,10 +1210,9 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
         ticket: Int,
         prepared: ClipShareEngine.Result.Ready,
         key: String,
-        state: ViewerState
+        clipId: Long
     ) {
-        shareReturn.begin(key, state, SystemClock.elapsedRealtime())
-
+        shareReturn.begin(key, SystemClock.elapsedRealtime())
         if (!shareFlow.launched(ticket)) {
             shareReturn.cancel()
             shareEngine.discard(prepared)
@@ -1298,71 +1221,29 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
 
         val launched = ClipShareDelivery.deliver(
             prepared.context,
-            state.clipId,
-            { context, clipId, operation, effect ->
-                clipManager.withAuthorizedEffect(context, clipId, operation, effect)
+            clipId,
+            { context, id, operation, effect ->
+                clipManager.withAuthorizedEffect(context, id, operation, effect)
             },
             { startActivity(prepared.intent) },
-            { clipManager.recordAction(state.clipId, ClipAction.SHARE) }
+            { clipManager.recordAction(clipId, ClipAction.SHARE) }
         )
-
         if (!launched) {
             shareReturn.cancel()
             shareEngine.discard(prepared)
-            abortShare(ticket, ViewerMessages.SHARE_FAILED)
+            abortShare(ticket, ClipShareMessages.SHARE_FAILED)
             return
         }
-
         shareEngine.markLaunched(prepared)
     }
 
-    /** فشل التجهيز أو الإطلاق: تُزال الشاشة الحاجبة فتعود الواجهة السابقة كما كانت مع رسالة الفشل. */
+    /** فشل التجهيز أو الإطلاق: تزال الشاشة الحاجبة وتبقى قائمة الحافظة خلفها. */
     private fun abortShare(ticket: Int, message: String) {
         if (shareFlow.failed(ticket)) {
             keyboardView?.closeExclusive()
             syncClipboardWindowSecurity()
             setStatus(message, true)
         }
-    }
-
-    private fun openViewer(id: Long, restore: ViewerState?) {
-        val view = keyboardView ?: return
-
-        if (passwordField) {
-            setStatus(ClipMessages.PASSWORD_BLOCKED, true)
-            return
-        }
-
-        clipboardPanel?.dispose()
-        clipboardPanel = null
-        disposeViewer()
-        view.closePanel()
-
-        val panel = ClipViewerPanel(
-            this,
-            { view.currentTheme() },
-            clipManager,
-            id,
-            restore,
-            object : ClipViewerPanel.Callbacks {
-                override fun onBack() {
-                    // من العارض إلى قائمة الحافظة (ClipUiTransitions.onBack).
-                    showClipList()
-                }
-
-                override fun onStatus(text: String, warning: Boolean) {
-                    setStatus(text, warning)
-                }
-
-                override fun onShareRequest(state: ViewerState) {
-                    requestShare(state.clipId, state)
-                }
-            }
-        )
-
-        viewerPanel = panel
-        view.showOverlay(panel.view)
-        syncClipboardWindowSecurity()
     }
 
     private fun pasteClip(id: Long, tokenAtClick: Int) {

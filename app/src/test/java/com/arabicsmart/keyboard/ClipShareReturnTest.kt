@@ -2,13 +2,10 @@ package com.arabicsmart.keyboard
 
 import com.arabicsmart.keyboard.clip.ShareFlow
 import com.arabicsmart.keyboard.clip.ShareReturn
-import com.arabicsmart.keyboard.clip.ShareSource
-import com.arabicsmart.keyboard.clip.ViewerState
 import java.io.File
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
-import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -171,71 +168,7 @@ class ClipShareReturnTest {
         assertFalse(flow.returned())
     }
 
-    // ================= حالة العودة (ShareReturn + ViewerState) =================
-
-    private val ttl = 600_000L
-
-    @Test
-    fun listShareReturnsAListStateOnceForTheSameField() {
-        val r = ShareReturn(ttl)
-
-        r.begin("pkg:1:1", ViewerState.fromList(9L), 1000L)
-
-        val restored = r.consume("pkg:1:1", 2000L)!!
-
-        assertEquals(ShareSource.LIST, restored.source)
-        assertEquals(9L, restored.clipId)
-        assertNull(r.consume("pkg:1:1", 3000L))
-    }
-
-    @Test
-    fun viewerShareReturnsClipBatchHistoryAndScrollAutomatically() {
-        val r = ShareReturn(ttl)
-        val state = ViewerState(5L, 1234L, listOf(0L, 600L), 77, 5000L, 90)
-
-        r.begin("pkg:1:1", state, 1000L)
-
-        val restored = r.consume("pkg:1:1", 2000L)!!
-
-        assertEquals(ShareSource.VIEWER, restored.source)
-        assertEquals(5L, restored.clipId)
-        assertEquals(1234L, restored.batchStart)
-        assertEquals(listOf(0L, 600L), restored.history)
-        assertEquals(77, restored.scrollY)
-    }
-
-    @Test
-    fun changedAppOrFieldNeverRestoresAnOldUi() {
-        val list = ShareReturn(ttl)
-        list.begin("a.b:1:1", ViewerState.fromList(1L), 1000L)
-        assertNull(list.consume("c.d:1:1", 2000L))
-        assertNull(list.consume("a.b:1:1", 2500L))
-
-        val viewer = ShareReturn(ttl)
-        viewer.begin("pkg:1:1", ViewerState(1L, 0L, emptyList(), 0, 10L, 1), 1000L)
-        assertNull(viewer.consume("pkg:2:1", 2000L))
-        assertNull(viewer.consume("pkg:1:1", 3000L))
-    }
-
-    @Test
-    fun expiredOrCancelledListStateIsNotRestored() {
-        val expired = ShareReturn(ttl)
-        expired.begin("pkg:1:1", ViewerState.fromList(1L), 1000L)
-        assertNull(expired.consume("pkg:1:1", 1000L + ttl + 1))
-
-        val cancelled = ShareReturn(ttl)
-        cancelled.begin("pkg:1:1", ViewerState.fromList(1L), 1000L)
-        cancelled.cancel()
-        assertNull(cancelled.consume("pkg:1:1", 2000L))
-    }
-
-    @Test
-    fun defaultStateSourceIsViewerSoExistingCallersKeepTheirMeaning() {
-        assertEquals(ShareSource.VIEWER, ViewerState(1L, 0L, emptyList(), 0, 0L, 0).source)
-        assertEquals(ShareSource.LIST, ViewerState.fromList(1L).source)
-    }
-
-    // ================= فحوص نصية للمصدر (لا تثبت صحة العودة المرئية) =================
+    // ================= العودة إلى قائمة الحافظة فقط =================
 
     private val root = "src/main/java/com/arabicsmart/keyboard/keyboard/"
 
@@ -244,72 +177,75 @@ class ClipShareReturnTest {
     private fun section(src: String, from: String, to: String): String {
         val start = src.indexOf(from)
         val end = src.indexOf(to, start + from.length)
-
         assertTrue("$from missing", start >= 0)
         assertTrue("$to missing", end > start)
-
         return src.substring(start, end)
     }
 
     @Test
-    fun resumeCardAndItsPlumbingWereRemoved() {
-        val panel = read("clip/ClipboardPanel.kt")
-        val messages = read("clip/ViewerMessages.kt")
+    fun returnFlowConsumesOnlyAFieldBoundListSignal() {
         val service = read("ime/ArabicImeService.kt")
+        val returnBlock = section(service, "val returnToList =", "val activePinPanel = vaultPinPanel")
+        val launch = section(service, "private fun launchShare(", "private fun abortShare(")
+        val signal = read("clip/ShareReturn.kt")
 
-        assertFalse(panel.contains("buildResumeCard"))
-        assertFalse(panel.contains("resumePending"))
-        assertFalse(panel.contains("resumeCard"))
-        assertFalse(panel.contains("fun onResume"))
-        assertFalse(panel.contains("متابعة العرض"))
-        assertFalse(panel.contains("\"تجاهل\""))
-        assertFalse(messages.contains("RESUME_PROMPT"))
-        assertFalse(service.contains("fun onResume(state: ViewerState)"))
-        assertFalse(service.contains("showClipList(restoreState)"))
-        assertFalse(service.contains("showClipList(resume"))
+        assertTrue(returnBlock.contains("shareReturn.consume(key, SystemClock.elapsedRealtime())"))
+        assertTrue(returnBlock.contains("if (returnToList)"))
+        assertTrue(returnBlock.contains("showClipList()"))
+        assertFalse(returnBlock.contains("ViewerState"))
+        assertFalse(returnBlock.contains("ShareSource"))
+        assertTrue(launch.contains("shareReturn.begin(key, SystemClock.elapsedRealtime())"))
+        assertFalse(signal.contains("ViewerState"))
+        assertFalse(signal.contains("ShareSource"))
+        assertFalse(signal.contains("clipId"))
+        assertFalse(signal.contains("history"))
+        assertFalse(signal.contains("scrollY"))
     }
 
     @Test
-    fun sourceReturnIsAutomaticAndGuardedByTheFieldEvidence() {
+    fun shareCoverRemainsUntilLaunchOrFailureAndClosePanelsResetsFlow() {
         val service = read("ime/ArabicImeService.kt")
-        val start = section(service, "override fun onStartInputView", "/** الأقواس تعمل فقط")
+        val request = section(service, "private fun requestShare(", "private fun startShare(")
+        val start = section(service, "private fun startShare(", "private fun launchShare(")
+        val launch = section(service, "private fun launchShare(", "private fun abortShare(")
+        val close = section(service, "private fun closeClipPanels()", "private fun pasteClip(")
 
-        assertTrue(start.contains("shareReturn.consume(key, SystemClock.elapsedRealtime())"))
-        // الاستعادة السليمة: إغلاق الحاجب فقط (القائمة أو العارض محفوظان خلفه بحالتهما).
-        assertTrue(start.contains("keyboardView?.isExclusiveOpen() == true && shareFlow.returned()"))
-        assertTrue(start.contains("keyboardView?.closeExclusive()"))
-        // وإلا (نافذة أُعيد إنشاؤها أو سياق مختلف): تنظيف كامل ثم إعادة بناء من الحالة فقط إن سُلِّمت.
-        assertTrue(start.contains("closeClipPanels()"))
-        assertTrue(start.contains("ShareSource.LIST -> showClipList()"))
-        assertTrue(start.contains("ShareSource.VIEWER -> openViewer(returnState.clipId, returnState)"))
-    }
-
-    @Test
-    fun sourceCoverStaysUntilLaunchOrFailureAndClosePanelsResetsTheFlow() {
-        val service = read("ime/ArabicImeService.kt")
-        val flow = section(service, "private fun startShare", "private fun openViewer")
-        val close = section(service, "private fun closeClipPanels", "private fun disposeViewer")
-
-        // الحاجب لا يُغلق في مسار «متابعة» الناجح: الإغلاق الوحيد داخل abortShare.
-        assertEquals(1, Regex("closeExclusive\\(\\)").findAll(flow).count())
-        assertTrue(section(service, "private fun abortShare", "private fun openViewer").contains("closeExclusive()"))
-        assertTrue(flow.contains("shareFlow.readyToLaunch(ticket)"))
-        assertTrue(flow.contains("shareFlow.launched(ticket)"))
+        assertTrue(request.contains("view.showExclusive(panel.view)"))
+        assertTrue(request.contains("syncClipboardWindowSecurity()"))
+        assertTrue(start.contains("shareFlow.readyToLaunch(ticket)"))
+        assertTrue(launch.contains("ClipShareDelivery.deliver("))
+        assertTrue(launch.contains("shareEngine.markLaunched(prepared)"))
         assertTrue(close.contains("shareFlow.reset()"))
         assertTrue(close.contains("shareEngine.cancel()"))
+        assertTrue(close.contains("keyboardView?.closePanel()"))
     }
 
     @Test
-    fun sourceConfirmPanelShowsPreparationInsteadOfClosing() {
+    fun confirmationUsesShareSpecificMessagesAndRetainsSecurityWarning() {
         val panel = read("clip/ShareConfirmPanel.kt")
+        val messages = read("clip/ClipShareMessages.kt")
 
-        assertTrue(panel.contains("ViewerMessages.PREPARING_SHARE"))
+        assertTrue(panel.contains("ClipShareMessages.SHARE_WARNING"))
+        assertTrue(panel.contains("ClipShareMessages.PREPARING_SHARE"))
         assertTrue(panel.contains("buttonsRow.visibility = View.GONE"))
-        assertFalse(panel.contains("closeExclusive"))
+        assertFalse(panel.contains("ViewerMessages"))
+        assertTrue(messages.contains("لا تمتد حماية الخزنة"))
+        assertTrue(messages.contains("قد يحتفظ التطبيق المستقبِل"))
     }
 
     @Test
-    fun sourceNoLoggingWasAddedInR10() {
+    fun noViewerStateOrViewerReturnSourceRemainsInShareFlow() {
+        val service = read("ime/ArabicImeService.kt")
+        val panel = read("clip/ClipboardPanel.kt")
+        val returnSource = read("clip/ShareReturn.kt")
+        assertFalse(service.contains("ViewerState"))
+        assertFalse(service.contains("ShareSource.VIEWER"))
+        assertFalse(panel.contains("ViewerState"))
+        assertFalse(returnSource.contains("ShareSource"))
+    }
+
+    @Test
+    fun sourceNoLoggingWasAddedInShareFlow() {
         for (path in listOf("clip/ShareFlow.kt", "clip/ClipShareEngine.kt", "clip/ShareConfirmPanel.kt")) {
             assertFalse(path, Regex("\\bLog\\.").containsMatchIn(read(path)))
         }

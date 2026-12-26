@@ -1,42 +1,18 @@
 package com.arabicsmart.keyboard.clip
 
-/** من أين بدأت المشاركة، وإليه تعود الواجهة تلقائيًا. */
-enum class ShareSource { LIST, VIEWER }
-
 /**
- * حالة العودة من المشاركة (ذاكرة فقط، لا نص ولا محتوى): من العارض تحمل المقطع والدفعة وسجل التنقل
- * وموضع التمرير، ومن القائمة تحمل [source] = LIST ومعرّف المقطع فقط (موضع القائمة محفوظ في اللوحة
- * المحجوبة نفسها).
+ * إشارة عودة أحادية الاستهلاك من تطبيق المشاركة إلى قائمة الحافظة فقط.
+ * لا تحمل محتوى أو clipId أو حالة عارض أو تاريخًا أو موضع تمرير.
  */
-class ViewerState(
-    val clipId: Long,
-    val batchStart: Long,
-    val history: List<Long>,
-    val scrollY: Int,
-    val byteLength: Long,
-    val lineCount: Int,
-    val source: ShareSource = ShareSource.VIEWER
-) {
-    companion object {
-        fun fromList(clipId: Long): ViewerState =
-            ViewerState(clipId, 0L, emptyList(), 0, 0L, 0, ShareSource.LIST)
-    }
-}
+class ShareReturn(private val ttlMs: Long = DEFAULT_TTL_MS) {
 
-/**
- * يحمل حالة العودة أثناء نافذة المشاركة. تُسلَّم مرة واحدة فقط، وبشرط: مشاركة معلّقة،
- * وتطابق مفتاح الحقل (انظر [FieldKey]: قرائن EditorInfo فقط)، وعدم انتهاء المدة (قيمة مؤقتة
- * غير معتمدة). أي استدعاء لـ[consume] يستهلك الحالة حتى لو لم تُسلَّم، فلا تُستعاد واجهة قديمة في
- * سياق لاحق. عند التسليم تعود الواجهة تلقائيًا بلا خطوة استئناف يدوية.
- */
-class ShareReturn(private val ttlMs: Long = ViewerLimits.SHARE_RETURN_TTL_MS) {
-
-    private class Pending(val fieldKey: String, val state: ViewerState, val atMs: Long)
+    private class Pending(val fieldKey: String, val atMs: Long)
 
     private var pending: Pending? = null
 
-    fun begin(fieldKey: String, state: ViewerState, nowMs: Long) {
-        pending = Pending(fieldKey, state, nowMs)
+    /** يبدأ طلبًا جديدًا ويستبدل أي طلب سابق. */
+    fun begin(fieldKey: String, nowMs: Long) {
+        pending = Pending(fieldKey, nowMs)
     }
 
     fun cancel() {
@@ -45,18 +21,20 @@ class ShareReturn(private val ttlMs: Long = ViewerLimits.SHARE_RETURN_TTL_MS) {
 
     fun hasPending(): Boolean = pending != null
 
-    fun consume(fieldKey: String?, nowMs: Long): ViewerState? {
-        val p = pending ?: return null
+    /**
+     * يستهلك الطلب سواء نجح التحقق أم لا؛ لا يعيد حالة بعد اختلاف الحقل أو انتهاء الوقت
+     * أو رجوع الساعة الرتيبة إلى قيمة أسبق من وقت البدء.
+     */
+    fun consume(fieldKey: String?, nowMs: Long): Boolean {
+        val current = pending ?: return false
         pending = null
+        if (fieldKey == null || fieldKey != current.fieldKey) return false
+        if (nowMs < current.atMs || nowMs - current.atMs > ttlMs) return false
+        return true
+    }
 
-        if (fieldKey == null || fieldKey != p.fieldKey) {
-            return null
-        }
-
-        if (nowMs < p.atMs || nowMs - p.atMs > ttlMs) {
-            return null
-        }
-
-        return p.state
+    companion object {
+        // يحتفظ بمدة السياسة الحالية: عشر دقائق، دون تغيير اعتباطي.
+        const val DEFAULT_TTL_MS = 10L * 60L * 1000L
     }
 }

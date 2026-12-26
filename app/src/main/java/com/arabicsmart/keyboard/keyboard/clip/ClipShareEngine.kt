@@ -172,8 +172,8 @@ class ClipShareEngine internal constructor(
     private fun toResult(prep: Prep?, context: ClipOperationContext): Result {
         val intent: Intent? = try {
             when (prep) {
-                is Prep.Text -> ShareIntents.textShare(ViewerMessages.CHOOSER_TITLE, prep.text)
-                is Prep.SharedFile -> ShareIntents.fileShare(this.context, ViewerMessages.CHOOSER_TITLE, prep.file)
+                is Prep.Text -> ShareIntents.textShare(ClipShareMessages.CHOOSER_TITLE, prep.text)
+                is Prep.SharedFile -> ShareIntents.fileShare(this.context, ClipShareMessages.CHOOSER_TITLE, prep.file)
                 else -> null
             }
         } catch (e: Exception) {

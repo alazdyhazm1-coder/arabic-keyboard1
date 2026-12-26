@@ -11,11 +11,9 @@ import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
-import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.PopupWindow
 import android.widget.TextView
-import com.arabicsmart.keyboard.clip.ViewerOverlay
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -126,8 +124,6 @@ class KeyboardView(
     private val sendChip = TextView(context)
     private val statusView = TextView(context)
     private val keysContainer = LinearLayout(context)
-    private var overlayHost: FrameLayout? = null
-    private var overlayHeightPx = 0
 
     // شاشة مستقلة تحجب كل ما سواها (تأكيد المشاركة): ما كان ظاهرًا يُخفى ويُستعاد كما هو.
     private var exclusiveView: View? = null
@@ -328,61 +324,6 @@ class KeyboardView(
     fun isPanelOpen(): Boolean = panelView != null
 
     /**
-     * يعرض [content] (العارض الكبير) فوق لوحة المفاتيح: أول عنصر في الواجهة، وتبقى المفاتيح
-     * والشريط ظاهرين أسفله. تكبر نافذة الإدخال إلى أعلى فقط؛ لا ملء شاشة رسمي ولا InputConnection.
-     */
-    fun showOverlay(content: View) {
-        stopRepeat()
-        cancelPopupTask()
-        dismissPopup()
-
-        val previous = overlayHeightPx
-        closeOverlay()
-
-        val measured = height - previous
-        val keyboardPx = if (measured > 0) measured else dp(260)
-
-        val overlayPx = ViewerOverlay.overlayHeight(
-            resources.displayMetrics.heightPixels,
-            statusBarHeightPx(),
-            keyboardPx,
-            dp(OVERLAY_MARGIN_DP),
-            dp(OVERLAY_MIN_DP)
-        )
-
-        val host = FrameLayout(context)
-
-        host.addView(
-            content,
-            FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.MATCH_PARENT
-            )
-        )
-
-        addView(host, 0, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, overlayPx))
-
-        overlayHost = host
-        overlayHeightPx = overlayPx
-        setToolButtonState(ToolIds.CLIPBOARD, true, true)
-    }
-
-    fun closeOverlay() {
-        overlayHost?.let {
-            removeView(it)
-        }
-
-        overlayHost = null
-        overlayHeightPx = 0
-
-        if (panelView == null) {
-            setToolButtonState(ToolIds.CLIPBOARD, true, false)
-        }
-    }
-
-    fun isOverlayOpen(): Boolean = overlayHost != null
-
-    /**
      * يعرض [content] وحده: كل ما كان ظاهرًا (الشريط والمفاتيح واللوحة والعارض) يُخفى دون إزالته، فتبقى
      * حالته (موضع القائمة، تحديد العارض) كما هي عند الإغلاق. ارتفاع الشاشة المستقلة = ارتفاع الواجهة
      * الحالي كاملًا، فلا تتغير نافذة الإدخال ولا يتحرك التطبيق المضيف.
@@ -430,19 +371,6 @@ class KeyboardView(
     }
 
     fun isExclusiveOpen(): Boolean = exclusiveView != null
-
-    /**
-     * مقدار تمدد نافذة الإدخال إلى أعلى بسبب العارض (0 بلا عارض). ارتفاع الواجهة بالعارض =
-     * ارتفاعها العادي + هذا المقدار، والنافذة محاذية للأسفل، فحد محتوى التطبيق المضيف
-     * (أعلى النافذة + هذا المقدار) يبقى كما هو مع لوحة المفاتيح العادية.
-     */
-    fun aboveKeyboardPx(): Int = if (overlayHost == null) 0 else overlayHeightPx
-
-    private fun statusBarHeightPx(): Int {
-        val id = resources.getIdentifier("status_bar_height", "dimen", "android")
-
-        return if (id > 0) resources.getDimensionPixelSize(id) else dp(24)
-    }
 
     fun currentTheme(): KeyboardTheme = theme
 
@@ -1357,8 +1285,6 @@ class KeyboardView(
     private companion object {
 
         /** هامش وحد أدنى لارتفاع عارض الحافظة الكبير (لا يعالج D-001 للوضع الأفقي). */
-        const val OVERLAY_MARGIN_DP = 16
-        const val OVERLAY_MIN_DP = 160
 
         const val REPEAT_DELAY_MS = 400L
         const val REPEAT_INTERVAL_MS = 50L

@@ -7,7 +7,7 @@ import java.nio.charset.CodingErrorAction
 /** حد النسخ والمشاركة النصية المباشرة: 50,000 نقطة Unicode (لا وحدات UTF-16 ولا بايتات). */
 object CopyPolicy {
 
-    const val MAX = ViewerLimits.MAX_COPY_CODE_POINTS
+    const val MAX = 50_000
 
     /**
      * عدد نقاط Unicode مع إيقاف مبكر: يعيد العدد الفعلي إن لم يتجاوز [cap]،

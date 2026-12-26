@@ -72,7 +72,6 @@ class ClipRoutingStructureTest {
             "settings/SettingsActivity.kt",
             "settings/ProtectionActivity.kt",
             "clip/ClipboardPanel.kt",
-            "clip/ClipViewerPanel.kt",
             "clip/ClipShareEngine.kt",
             "clip/ClipEditSession.kt",
             "clip/ClipCapture.kt",
@@ -204,23 +203,24 @@ class ClipRoutingStructureTest {
     }
 
     @Test
-    fun protectedUiReadsAndClipboardWritesUseOpaqueAuthorizedContexts() {
+    fun optionsPreviewNeverReadsOrPublishesTheFullBody() {
         val panel = code("clip/ClipboardPanel.kt")
-        val viewer = code("clip/ClipViewerPanel.kt")
         val manager = code("clip/ClipManager.kt")
         val router = code("clip/ClipOperationRouter.kt")
         val publicOperations = code("clip/ClipOperations.kt")
+        val shareEngine = code("clip/ClipShareEngine.kt")
 
-        assertTrue(panel.contains("manager.issueClipOperation(id, ClipAccessOperation.PUBLISH_TEXT)"))
-        assertTrue(panel.contains("manager.withAuthorizedEffect(context, id, ClipAccessOperation.PUBLISH_TEXT)"))
-        assertTrue(viewer.contains("manager.issueClipOperation(clipId, ClipAccessOperation.PUBLISH_TEXT)"))
-        assertTrue(viewer.contains("manager.issueClipOperation(clipId, ClipAccessOperation.COPY)"))
-        assertTrue(viewer.contains("manager.withAuthorizedEffect(context, clipId, ClipAccessOperation.COPY)"))
-        assertTrue(viewer.contains("putOnClipboard(text)"))
-        assertTrue(viewer.contains("manager.recordAction(clipId, ClipAction.COPY)"))
+        assertTrue(panel.contains("CompactPreview.build(meta.preview, meta.previewTail, meta.charCount)"))
+        assertTrue(panel.contains("private fun openOptions(id: Long)"))
+        assertFalse(panel.contains("ClipAccessOperation.PUBLISH_TEXT"))
+        assertFalse(panel.contains("issueClipOperation"))
+        assertFalse(panel.contains("readText("))
+        assertFalse(panel.contains("openBody("))
+        assertFalse(panel.contains("ClipViewerPanel"))
         assertTrue(manager.contains("ClipAuthorizedOperations"))
         assertTrue(router.contains("ClipAuthorizedOperations"))
         assertTrue(router.contains("secure.clearAll(gate.session())"))
+        assertTrue(shareEngine.contains("manager.issueClipOperation(clipId, ClipAccessOperation.SHARE)"))
         assertFalse(publicOperations.contains("ClipOperationContext"))
         assertFalse(publicOperations.contains("ClipAuthorizedOperations"))
     }

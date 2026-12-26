@@ -49,11 +49,13 @@ class ClipRowIconsTest {
     }
 
     @Test
-    fun labelsExistOnlyForTheFourActions() {
+    fun labelsExistForActionsAndLockTransitions() {
         assertEquals("نسخ", ClipRowIcons.actionLabel(ClipAction.COPY))
         assertEquals("لصق", ClipRowIcons.actionLabel(ClipAction.PASTE))
         assertEquals("تعديل", ClipRowIcons.actionLabel(ClipAction.EDIT))
         assertEquals("مشاركة", ClipRowIcons.actionLabel(ClipAction.SHARE))
+        assertEquals("قفل", ClipRowIcons.actionLabel(ClipAction.LOCK))
+        assertEquals("فتح قفل", ClipRowIcons.actionLabel(ClipAction.UNLOCK))
         assertNull(ClipRowIcons.actionLabel(ClipAction.NONE))
         assertNull(ClipRowIcons.actionLabel(99))
     }
@@ -79,6 +81,20 @@ class ClipRowIconsTest {
         assertNull(ClipRowIcons.actionKindFor(meta(1, action = ClipAction.COPY, at = 5), 99L))
         assertNull(ClipRowIcons.actionKindFor(meta(1), 1L))
         assertNull(ClipRowIcons.actionKindFor(meta(1, pinned = true), null))
+    }
+
+    @Test
+    fun lockAndUnlockHaveDistinctActionSlotKindsAndKeepRecentEligibility() {
+        assertEquals(
+            Kind.LOCK,
+            ClipRowIcons.actionKindFor(meta(1, action = ClipAction.LOCK, at = 10), 1L)
+        )
+        assertEquals(
+            Kind.UNLOCK,
+            ClipRowIcons.actionKindFor(meta(1, action = ClipAction.UNLOCK, at = 11), 1L)
+        )
+        assertNull(ClipRowIcons.actionKindFor(meta(1, action = ClipAction.LOCK, at = 10), 99L))
+        assertNull(ClipRowIcons.actionKindFor(meta(1, action = ClipAction.UNLOCK, at = 11), 99L))
     }
 
     @Test

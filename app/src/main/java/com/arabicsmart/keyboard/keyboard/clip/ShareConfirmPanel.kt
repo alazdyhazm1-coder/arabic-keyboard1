@@ -80,7 +80,7 @@ class ShareConfirmPanel(
 
     /** بعد «متابعة»: الرسالة تصير حالة التجهيز ويختفي الزرّان فلا يتكرر القرار. */
     private fun showPreparing() {
-        body.text = ViewerMessages.PREPARING_SHARE
+        body.text = ClipShareMessages.PREPARING_SHARE
         buttonsRow.visibility = View.GONE
     }
 
@@ -100,7 +100,7 @@ class ShareConfirmPanel(
         card.setPadding(dp(12), dp(12), dp(12), dp(10))
 
         body = TextView(context)
-        body.text = ViewerMessages.SHARE_WARNING
+        body.text = ClipShareMessages.SHARE_WARNING
         body.textSize = 14f
         body.setTextColor(theme.color(ThemeSlot.KEY_TEXT))
         card.addView(body)
@@ -115,7 +115,7 @@ class ShareConfirmPanel(
         )
         rowParams.topMargin = dp(10)
 
-        val proceed = button(ViewerMessages.SHARE_PROCEED) {
+        val proceed = button(ClipShareMessages.SHARE_PROCEED) {
             if (decision.tryFire()) {
                 // تبقى الشاشة حاجبة أثناء التجهيز؛ الإغلاق بيد الخدمة بعد إطلاق المشاركة أو فشلها.
                 showPreparing()
@@ -123,7 +123,7 @@ class ShareConfirmPanel(
             }
         }
 
-        val cancel = button(ViewerMessages.SHARE_CANCEL) {
+        val cancel = button(ClipShareMessages.SHARE_CANCEL) {
             if (decision.tryFire()) {
                 callbacks.onCancel()
             }

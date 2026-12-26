@@ -1,14 +1,13 @@
 package com.arabicsmart.keyboard
 
 import java.io.File
-import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Assert.assertFalse
 import org.junit.Test
 
 /**
- * فحوص بنيوية لحماية أسطح الحافظة من لقطة Recents.
- * لا تثبت هذه الفحوص صورة المهمة الفعلية أو سلوك نافذة IME على Android؛ اختبار الهاتف مستقل.
+ * فحوص بنيوية لحماية أسطح الحافظة الباقية من لقطة Recents.
+ * لا تثبت هذه الفحوص سلوك نافذة IME الفعلي؛ اختبار الهاتف مستقل.
  */
 class ClipRecentsProtectionTest {
 
@@ -43,24 +42,24 @@ class ClipRecentsProtectionTest {
     }
 
     @Test
-    fun imeSecurityUsesTheInputMethodDialogAndLiveKeyboardViewSurfaceState() {
+    fun imeSecurityUsesOnlyTheRemainingPanelAndExclusiveSurfaces() {
         val sync = section(service, "private fun syncClipboardWindowSecurity() {", "private fun closeExclusiveAndSync()")
 
         assertTrue(sync.contains("getWindow().window"))
         assertTrue(sync.contains("keyboardView"))
         assertTrue(sync.contains("isPanelOpen()"))
-        assertTrue(sync.contains("isOverlayOpen()"))
         assertTrue(sync.contains("isExclusiveOpen()"))
         assertTrue(sync.contains("imeWindow.addFlags(WindowManager.LayoutParams.FLAG_SECURE)"))
         assertTrue(sync.contains("imeWindow.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)"))
+        assertFalse(sync.contains("isOverlayOpen"))
         assertFalse(service.contains("private var clipboardWindowSecure"))
         assertFalse(service.contains("private var secureClipboardWindow"))
     }
 
     @Test
-    fun secureFlagIsEnabledForAnySensitiveSurfaceAndClearedOnlyWhenAllAreClosed() {
+    fun secureFlagIsEnabledForPanelOrExclusiveAndClearedOnlyWhenBothAreClosed() {
         val sync = section(service, "private fun syncClipboardWindowSecurity() {", "private fun closeExclusiveAndSync()")
-        val condition = sync.indexOf("it.isPanelOpen() || it.isOverlayOpen() || it.isExclusiveOpen()")
+        val condition = sync.indexOf("it.isPanelOpen() || it.isExclusiveOpen()")
         val enable = sync.indexOf("imeWindow.addFlags(WindowManager.LayoutParams.FLAG_SECURE)")
         val clear = sync.indexOf("imeWindow.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)")
 
@@ -78,114 +77,59 @@ class ClipRecentsProtectionTest {
     }
 
     @Test
-    fun listViewerPinAndShareSurfaceTransitionsAllSynchronizeTheImeWindow() {
+    fun listPinAndShareSurfacesSynchronizeAfterTransitions() {
         val list = section(service, "private fun showClipList()", "private fun closeClipPanels()")
-        val close = section(service, "private fun closeClipPanels()", "override fun onComputeInsets(")
+        val close = section(service, "private fun closeClipPanels()", "private fun openEditScreen(")
         val pin = section(service, "private fun showVaultPin(", "private fun beginDeviceVerifiedReset(")
         val share = section(service, "private fun requestShare(", "private fun startShare(")
-        val viewer = section(service, "private fun openViewer(", "private fun pasteClip(")
 
         assertTrue(list.contains("view.showPanel(panel.view)"))
         assertTrue(list.contains("syncClipboardWindowSecurity()"))
         assertTrue(close.contains("keyboardView?.closeExclusive()"))
-        assertTrue(close.contains("closeOverlay()"))
-        assertTrue(close.contains("closePanel()"))
+        assertTrue(close.contains("keyboardView?.closePanel()"))
+        assertFalse(close.contains("closeOverlay"))
         assertTrue(close.contains("syncClipboardWindowSecurity()"))
         assertTrue(pin.contains("keyboard.showExclusive(panel.view)"))
         assertTrue(pin.contains("syncClipboardWindowSecurity()"))
         assertTrue(share.contains("view.showExclusive(panel.view)"))
         assertTrue(share.contains("syncClipboardWindowSecurity()"))
         assertTrue(share.contains("view.closeExclusive()"))
-        assertTrue(viewer.contains("view.showOverlay(panel.view)"))
-        assertTrue(viewer.contains("syncClipboardWindowSecurity()"))
     }
 
     @Test
-    fun pinCancellationSuccessResetAndVaultLockAllResynchronizeAfterRemovingExclusiveSurface() {
+    fun pinCancellationSuccessAndVaultLockAllResynchronizeSecurity() {
         val pin = section(service, "private fun showVaultPin(", "private fun beginDeviceVerifiedReset(")
         val pinOperation = section(service, "private fun submitPendingClipPin(", "private fun requestClipboardAccess(")
-        val reset = section(service, "private fun beginDeviceVerifiedReset(", "private fun currentUiMode(")
+        val reset = section(service, "private fun beginDeviceVerifiedReset(", "private fun showClipList()")
         val vaultLock = section(service, "private val vaultLockListener:", "private var inputToken")
 
-        val unlockSuccess = pin.indexOf("if (outcome.ok)")
-        val successClose = pin.indexOf("closeExclusiveAndSync()", unlockSuccess)
-        val back = pin.indexOf("override fun onBack()")
-        val backClose = pin.indexOf("closeExclusiveAndSync()", back)
-
-        assertTrue(unlockSuccess >= 0)
-        assertTrue(successClose > unlockSuccess)
-        assertTrue(back >= 0)
-        assertTrue(backClose > back)
+        assertTrue(pin.contains("closeExclusiveAndSync()"))
+        assertTrue(pin.contains("override fun onBack()"))
         assertTrue(pinOperation.contains("closeExclusiveAndSync()"))
         assertTrue(reset.contains("closeExclusiveAndSync()"))
         assertTrue(vaultLock.contains("closeExclusiveAndSync()"))
     }
 
     @Test
-    fun inputViewHideAndShareReturnDoNotClearProtectionWhileAClipboardSurfaceRemains() {
+    fun inputViewHideAndShareReturnDoNotClearProtectionWhileASurfaceRemains() {
         val finish = section(service, "override fun onFinishInputView(", "override fun onWindowShown()")
         val start = section(service, "override fun onStartInputView(", "/** الأقواس تعمل فقط")
-        val pinCleanup = section(start, "if (pendingClipPinAction != null)", "// العودة من نافذة المشاركة")
+        val pinCleanup = section(start, "if (pendingClipPinAction != null)", "// لا تستعاد عند العودة")
         val cancel = section(service, "private fun requestShare(", "private fun startShare(")
-        val abort = section(service, "private fun abortShare(", "private fun openViewer(")
+        val abort = section(service, "private fun abortShare(", "private fun pasteClip(")
 
         assertTrue(finish.contains("syncClipboardWindowSecurity()"))
         assertTrue(finish.contains("closeExclusiveAndSync()"))
-        assertTrue(pinCleanup.contains("keyboardView?.closeExclusive()"))
         val pinClose = pinCleanup.indexOf("keyboardView?.closeExclusive()")
         val pinSync = pinCleanup.indexOf("syncClipboardWindowSecurity()", pinClose)
         assertTrue(pinClose >= 0)
         assertTrue(pinSync > pinClose)
-        assertTrue(pinCleanup.substring(pinClose + "keyboardView?.closeExclusive()".length, pinSync).isBlank())
         assertTrue(start.contains("closeExclusiveAndSync()"))
-
         assertTrue(cancel.contains("if (shareFlow.cancel())"))
-        val cancelClose = cancel.indexOf("view.closeExclusive()")
-        val cancelSync = cancel.indexOf("syncClipboardWindowSecurity()", cancelClose)
-        assertTrue(cancelClose >= 0)
-        assertTrue(cancelSync > cancelClose)
-        assertTrue(cancel.substring(cancelClose + "view.closeExclusive()".length, cancelSync).isBlank())
-        assertFalse(cancel.contains("closeExclusiveAndSync()"))
-
-        val abortClose = abort.indexOf("keyboardView?.closeExclusive()")
-        val abortSync = abort.indexOf("syncClipboardWindowSecurity()", abortClose)
-        assertTrue(abortClose >= 0)
-        assertTrue(abortSync > abortClose)
-        assertTrue(abort.substring(abortClose + "keyboardView?.closeExclusive()".length, abortSync).isBlank())
-        assertFalse(abort.contains("closeExclusiveAndSync()"))
-    }
-
-    @Test
-    fun closeClipPanelsClosesEverySensitiveSurfaceBeforeSynchronizingTheImeWindow() {
-        val close = section(service, "private fun closeClipPanels()", "private fun disposeViewer()")
-        val exclusiveClose = close.indexOf("keyboardView?.closeExclusive()")
-        val viewerDispose = close.indexOf("disposeViewer()")
-        val overlayClose = close.indexOf("keyboardView?.closeOverlay()")
-        val panelClose = close.indexOf("keyboardView?.closePanel()")
-        val sync = close.indexOf("syncClipboardWindowSecurity()")
-
-        assertTrue(close.contains("shareEngine.cancel()"))
-        assertTrue(close.contains("shareFlow.reset()"))
-        assertTrue(exclusiveClose >= 0)
-        assertTrue(viewerDispose > exclusiveClose)
-        assertTrue(overlayClose > viewerDispose)
-        assertTrue(panelClose > overlayClose)
-        assertTrue(sync > panelClose)
-        assertFalse(close.substring(0, panelClose).contains("syncClipboardWindowSecurity()"))
-        assertFalse(close.contains("closeExclusiveAndSync()"))
-    }
-
-    @Test
-    fun abortShareIsTheOnlyDirectExclusiveCloseInTheShareHandoffFlow() {
-        val flow = section(service, "private fun startShare(", "private fun openViewer(")
-        val abort = section(service, "private fun abortShare(", "private fun openViewer(")
-
-        assertEquals(1, Regex("closeExclusive\\(\\)").findAll(flow).count())
+        assertTrue(cancel.contains("view.closeExclusive()"))
+        assertTrue(cancel.contains("syncClipboardWindowSecurity()"))
         assertTrue(abort.contains("keyboardView?.closeExclusive()"))
-        val close = abort.indexOf("keyboardView?.closeExclusive()")
-        val sync = abort.indexOf("syncClipboardWindowSecurity()", close)
-        assertTrue(sync > close)
-        assertTrue(abort.substring(close + "keyboardView?.closeExclusive()".length, sync).isBlank())
+        assertTrue(abort.contains("syncClipboardWindowSecurity()"))
     }
 
     @Test

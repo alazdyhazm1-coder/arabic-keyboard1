@@ -1,20 +1,17 @@
 package com.arabicsmart.keyboard.clip
 
 import android.content.Context
-import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
 import android.os.Handler
 import android.os.Looper
 import android.text.TextUtils
 import android.text.format.DateUtils
 import android.view.Gravity
-import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.ViewTreeObserver
 import android.widget.BaseAdapter
 import android.widget.Toast
-import android.widget.AbsListView
 import android.widget.CheckBox
 import android.widget.FrameLayout
 import android.widget.ImageView
@@ -45,7 +42,6 @@ class ClipboardPanel(
         /** إنشاء مقطع جديد (قلم+): يفتح ClipEditActivity الحالية بوضع NEW_CLIP. */
         fun onNewClip()
         fun onPaste(id: Long)
-        fun onView(id: Long)
 
         /** القلم في بطاقة العنصر: فتح شاشة التعديل المستقلة. */
         fun onEdit(id: Long)
@@ -77,17 +73,11 @@ class ClipboardPanel(
     private var cardClipId = NONE
     private var cardTextRequest = 0L
     private var cardBody: TextView? = null
-    private var cardScroll: FlashScrollView? = null
     private var cardHint: TextView? = null
-    private var cardPinButton: ImageView? = null
     private var cardDeleteButton: ImageView? = null
+    private val optionButtons = LinkedHashMap<OptionAction, ImageView>()
     private var cardDeleteArmed = false
 
-    // شريط إجراءات النقاط الثلاث (طبقة شفافة + شريط عائم، شريط واحد فقط).
-    private var barLayer: FrameLayout? = null
-    private var barClipId = NONE
-    private var barDeleteButton: ImageView? = null
-    private var barDeleteArmed = false
     private val reloadGate = RequestGate()
     private var disposed = false
 
@@ -102,8 +92,8 @@ class ClipboardPanel(
     /** لا تبقى بطاقة/معاينة/تحديد قديم ظاهرًا بعد القفل، حتى قبل اكتمال إعادة تحميل القائمة. */
     private val vaultLockListener: () -> Unit = {
         reloadGate.next()
-        closeBar()
-        closeCard()
+        
+        closeOptions()
         closeConfirm()
         selected.clear()
         for (index in 0 until listView.childCount) {
@@ -155,7 +145,6 @@ class ClipboardPanel(
 
     /** يبطل طلب نص البطاقة ويمسح أي نص سابق قبل إعادة طلب إسقاط حديث من الجلسة الحالية. */
     private fun clearPreviousClipProjection() {
-        cardTextRequest++
         cardBody?.text = ""
         cardHint?.text = ""
     }
@@ -167,8 +156,7 @@ class ClipboardPanel(
         reloadGate.next()
         manager.removeChangeListener(changeListener)
         manager.removeVaultLockListener(vaultLockListener)
-        closeBar()
-        closeCard()
+        closeOptions()
         closeConfirm()
         selected.clear()
         items = emptyList()
@@ -264,7 +252,7 @@ class ClipboardPanel(
     private fun build() {
         content.orientation = LinearLayout.VERTICAL
         content.layoutDirection = View.LAYOUT_DIRECTION_RTL
-        content.setBackgroundColor(color(ThemeSlot.KEYBOARD_BG))
+        content.setBackgroundColor(color(ThemeSlot.LETTER_KEY_BG))
         content.setPadding(dp(4), dp(2), dp(4), dp(2))
 
         val frame = FrameLayout(context)
@@ -274,19 +262,7 @@ class ClipboardPanel(
         listView.divider = null
         listView.dividerHeight = 0
 
-        // أي تمرير للقائمة يغلق الشريط (يرتبط الشريط بالمقطع المحدد في موضعه).
-        listView.setOnScrollListener(object : AbsListView.OnScrollListener {
-            override fun onScrollStateChanged(v: AbsListView?, scrollState: Int) {
-                if (scrollState != AbsListView.OnScrollListener.SCROLL_STATE_IDLE) {
-                    closeBar()
-                }
-            }
-
-            override fun onScroll(v: AbsListView?, first: Int, visible: Int, total: Int) {
-            }
-        })
-
-        emptyText = text(13f, ThemeSlot.STATUS_TEXT)
+        emptyText = text(13f, ThemeSlot.STATUS_TEXT)        emptyText = text(13f, ThemeSlot.STATUS_TEXT)
         emptyText.gravity = Gravity.CENTER
 
         frame.addView(
@@ -338,8 +314,7 @@ class ClipboardPanel(
                 manager.addVaultLockListener(vaultLockListener)
                 // أخفِ أي معاينة قديمة قبل طلب لقطة جديدة من السلطة عند إعادة الإرفاق.
                 clearPreviousClipProjection()
-                closeBar()
-                closeCard()
+                closeOptions()
                 selected.clear()
                 reload()
             }
@@ -367,13 +342,12 @@ class ClipboardPanel(
         val back = barIcon(R.drawable.ic_clip_back, "رجوع") { callbacks.onBack() }
 
         val create = barIcon(R.drawable.ic_clip_new, "مقطع جديد") {
-            closeBar()
-            closeCard()
+            closeOptions()
             callbacks.onNewClip()
         }
 
         manageButton = barIcon(R.drawable.ic_clip_manage, "إدارة") {
-            closeBar()
+            closeOptions()
             manageMode = !manageMode
             selected.clear()
             expandedId = NONE
@@ -407,8 +381,7 @@ class ClipboardPanel(
 
     /** يبدّل بين القائمة وصفحة المعلومات؛ القائمة نفسها تبقى كما هي فتعود بحالة تمريرها. */
     private fun toggleInfo() {
-        closeBar()
-        closeCard()
+        closeOptions()
         closeConfirm()
 
         infoOpen = !infoOpen
@@ -470,7 +443,7 @@ class ClipboardPanel(
         // المساحة الإضافية خارج الحصة: سطر مستقل مميز عن سطر الحصة.
         extraText = text(11f, ThemeSlot.STATUS_TEXT)
 
-        fullText = text(12f, ThemeSlot.WARNING_TEXT)
+        fullText = text(12f, ThemeSlot.STATUS_TEXT)
         fullText.visibility = View.GONE
 
         block.addView(countText)
@@ -554,6 +527,12 @@ class ClipboardPanel(
         emptyText.visibility = if (items.isEmpty() && !infoOpen) View.VISIBLE else View.GONE
     }
 
+    /** يعيد قراءة metadata بعد نتيجة PIN مع الاحتفاظ بنافذة الخيارات للمقطع نفسه. */
+    fun refreshOptionsAfterPin(clipId: Long) {
+        if (disposed || cardLayer == null || cardClipId != clipId) return
+        reload()
+    }
+
     fun reload() {
         if (disposed) return
         val token = reloadGate.next()
@@ -576,8 +555,8 @@ class ClipboardPanel(
                     listView.setSelection(0)
                 }
 
-                refreshCardState()
-                refreshBarState()
+                refreshOptionsState()
+                
             }
         }
     }
@@ -619,7 +598,14 @@ class ClipboardPanel(
 
     private fun metaLine(meta: ClipMeta): String {
         if (meta.locked) {
-            return "محتوى محمي"
+            val action = ClipRowIcons.actionLabel(meta.lastAction)
+            if (action == null || meta.lastActionAt <= 0L) return "محتوى محمي"
+            val whenText = DateUtils.getRelativeTimeSpanString(
+                meta.lastActionAt,
+                System.currentTimeMillis(),
+                DateUtils.MINUTE_IN_MILLIS
+            ).toString()
+            return "محتوى محمي · " + action + " " + whenText
         }
 
         val parts = ArrayList<String>()
@@ -711,18 +697,7 @@ class ClipboardPanel(
             column.isLongClickable = true
 
             column.setOnLongClickListener {
-                val current = items.firstOrNull { it.id == meta.id }
-                if (current != null) {
-                    if (isAccessProtected(current)) {
-                        if (supportsIndividualLock(current)) {
-                            callbacks.onUnlock(current.id)
-                        } else {
-                            showLockedClipMessage()
-                        }
-                    } else {
-                        openCard(meta.id)
-                    }
-                }
+                if (items.any { it.id == meta.id }) openOptions(meta.id)
                 true
             }
 
@@ -779,7 +754,9 @@ class ClipboardPanel(
     /** معاينة الصف 27+3+27 بقياس العرض الفعلي دون تصغير الخط (8.1 §5). */
     private fun applyPreview(target: TextView, meta: ClipMeta) {
         // تعرض المعاينة المقفلة فقط عند وجود إسقاط مفكوك من preview_blob؛ الصفوف القديمة بلا إسقاط تبقى محجوبة.
-        if (isAccessProtected(meta) && meta.charCount == 0) {
+        if (isAccessProtected(meta) &&
+            (!supportsIndividualLock(meta) || (meta.charCount == 0 && meta.preview.isEmpty()))
+        ) {
             target.text = "مقطع محمي"
             target.isSingleLine = true
             target.maxLines = 1
@@ -808,10 +785,6 @@ class ClipboardPanel(
      * التعديل/المشاركة في سطر الحداثة، وإلا خانة فارغة بالعرض نفسه (لا انزياح للنص بين الصفوف).
      */
     private fun actionSlot(meta: ClipMeta): View {
-        if (isAccessProtected(meta)) {
-            return View(context)
-        }
-
         val kind = ClipRowIcons.actionKindFor(meta, recentId) ?: return View(context)
         val b = ImageView(context)
 
@@ -822,6 +795,8 @@ class ClipboardPanel(
                 ClipRowIcons.Kind.EDIT -> R.drawable.ic_clip_edit
                 ClipRowIcons.Kind.PIN_MARK -> R.drawable.ic_clip_pin
                 ClipRowIcons.Kind.UNPIN_MARK -> R.drawable.ic_clip_pin_off
+                ClipRowIcons.Kind.LOCK -> R.drawable.ic_clip_lock
+                ClipRowIcons.Kind.UNLOCK -> R.drawable.ic_clip_unlock
                 else -> R.drawable.ic_clip_share
             }
         )
@@ -871,608 +846,234 @@ class ClipboardPanel(
     }
 
     /** زر النقاط الثلاث: يملأ الجزء الطرفي من الصف بكامل ارتفاعه (منطقة لمس مستقلة عن النص). */
-    private fun moreButton(meta: ClipMeta): TextView {
-        val b = TextView(context)
-
-        b.text = "⋮"
-        b.textSize = 22f
-        b.gravity = Gravity.CENTER
-        b.setTextColor(theme.toolStyle(ToolIds.CLIPBOARD).icon)
-        b.contentDescription = "خيارات المقطع"
-        b.isClickable = true
-
-        b.setOnClickListener {
-            if (barClipId == meta.id && barLayer != null) {
-                closeBar()
-            } else {
-                openBar(meta.id, b)
-            }
-        }
-
-        return b
-    }
-
     // ------------------------------------------------------------------
-    // شريط إجراءات النقاط الثلاث (عائم فوق المقطع المحدد)
+    // نافذة خيارات موحدة للضغط المطوّل وزر النقاط الثلاث؛ المعاينة من الإسقاط فقط.
+    // لا يقرأ هذا السطح الجسم الكامل ولا يصدر PUBLISH_TEXT.
     // ------------------------------------------------------------------
 
-    private enum class BarAction(val icon: Int, val description: String) {
-        OPEN(R.drawable.ic_clip_open, "فتح المقطع"),
-        LOCK_UNLOCK(R.drawable.ic_clip_lock, "تغيير حماية المقطع"),
-        EDIT(R.drawable.ic_clip_edit, "تعديل"),
-        SHARE(R.drawable.ic_clip_share, "مشاركة"),
-        DELETE(R.drawable.ic_clip_delete, "حذف")
-    }
-
-    private fun supportsIndividualLock(meta: ClipMeta): Boolean =
-        meta.storageState == StorageState.ACTIVE &&
-            meta.pendingKind == PendingKind.NONE &&
-            meta.formatVersion == BodyFormat.ENCRYPTED_V1
-
-    private fun barActionsFor(meta: ClipMeta): List<BarAction> =
-        if (meta.locked || supportsIndividualLock(meta)) {
-            listOf(BarAction.OPEN, BarAction.LOCK_UNLOCK, BarAction.EDIT, BarAction.SHARE, BarAction.DELETE)
-        } else {
-            BAR_ACTIONS
-        }
-
-    private fun openBar(id: Long, anchor: View) {
-        closeBar()
-        val meta = items.firstOrNull { it.id == id } ?: return
-
-        barClipId = id
-        val actions = barActionsFor(meta)
-        val protected = isAccessProtected(meta)
-        val canUnlock = supportsIndividualLock(meta) && protected
-
-        // طبقة شفافة تغطي اللوحة: أي لمسة خارج الشريط تغلقه فقط وتُستهلك، فلا تصل إلى القائمة
-        // (لا لصق عرضي ولا فتح شريط ثانٍ). شريط واحد فقط في أي وقت.
-        val layer = FrameLayout(context)
-        layer.isClickable = true
-
-        layer.setOnTouchListener { _, event ->
-            if (event.actionMasked == MotionEvent.ACTION_DOWN) {
-                closeBar()
-            }
-
-            true
-        }
-
-        val bar = LinearLayout(context)
-        bar.orientation = LinearLayout.HORIZONTAL
-        bar.layoutDirection = View.LAYOUT_DIRECTION_RTL
-        bar.background = rounded(BAR_GRAY, 22)
-        bar.setPadding(dp(4), dp(4), dp(4), dp(4))
-        bar.isClickable = true // يستهلك اللمس داخل الشريط.
-
-        for (action in actions) {
-            val button = ImageView(context)
-
-            button.setImageResource(
-                if (action == BarAction.LOCK_UNLOCK && meta.locked) {
-                    R.drawable.ic_clip_unlock
-                } else {
-                    action.icon
-                }
-            )
-            button.setColorFilter(Color.WHITE)
-            button.contentDescription = if (action == BarAction.LOCK_UNLOCK) {
-                when {
-                    protected -> "فتح قفل المقطع"
-                    meta.locked -> "المقطع محمي؛ الوصول المؤقت متاح"
-                    else -> "قفل المقطع"
-                }
-            } else {
-                action.description
-            }
-            val actionEnabled = if (action == BarAction.LOCK_UNLOCK) {
-                !meta.locked || canUnlock
-            } else {
-                !protected
-            }
-            button.isEnabled = actionEnabled
-            button.isClickable = actionEnabled
-            button.alpha = if (actionEnabled) 1f else LOCKED_ACTION_ALPHA
-            button.scaleType = ImageView.ScaleType.CENTER_INSIDE
-            button.setPadding(dp(10), dp(10), dp(10), dp(10))
-            button.setOnClickListener { onBarAction(action) }
-
-            if (action == BarAction.DELETE) {
-                barDeleteButton = button
-            }
-
-            bar.addView(button, LinearLayout.LayoutParams(dp(BAR_BUTTON_DP), dp(BAR_BUTTON_DP)))
-        }
-
-        // الموضع: فوق المقطع المحدد (وتحته إن لم يتسع فوقه)، ومحاذٍ لزر النقاط داخل حدود اللوحة.
-        val panelLoc = IntArray(2)
-        val anchorLoc = IntArray(2)
-        view.getLocationOnScreen(panelLoc)
-        anchor.getLocationOnScreen(anchorLoc)
-
-        val barWidth = dp(BAR_BUTTON_DP) * actions.size + dp(8)
-        val barHeight = dp(BAR_BUTTON_DP) + dp(8)
-
-        val maxLeft = maxOf(dp(4), view.width - barWidth - dp(4))
-        val left = (anchorLoc[0] - panelLoc[0]).coerceIn(dp(4), maxLeft)
-
-        var top = anchorLoc[1] - panelLoc[1] - barHeight - dp(2)
-
-        if (top < 0) {
-            top = anchorLoc[1] - panelLoc[1] + anchor.height + dp(2)
-        }
-
-        val params = FrameLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT,
-            ViewGroup.LayoutParams.WRAP_CONTENT
-        )
-
-        params.gravity = Gravity.TOP or Gravity.LEFT
-        params.leftMargin = left
-        params.topMargin = top
-
-        layer.addView(bar, params)
-
-        view.addView(
-            layer,
-            FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT
-            )
-        )
-
-        barLayer = layer
-    }
-
-    private fun closeBar() {
-        barLayer?.let {
-            view.removeView(it)
-        }
-
-        barLayer = null
-        barClipId = NONE
-        barDeleteButton = null
-        barDeleteArmed = false
-    }
-
-    private fun onBarAction(action: BarAction) {
-        val id = barClipId
-
-        if (id == NONE) {
-            return
-        }
-
-        val current = items.firstOrNull { it.id == id }
-        val protected = current?.let(::isAccessProtected) ?: true
-        if (current == null ||
-            (protected && action != BarAction.LOCK_UNLOCK) ||
-            (action == BarAction.LOCK_UNLOCK &&
-                (!supportsIndividualLock(current) || (current.locked && !protected)))
-        ) {
-            closeBar()
-            return
-        }
-
-        when (action) {
-            BarAction.OPEN -> {
-                closeBar()
-                openCard(id)
-            }
-
-            BarAction.EDIT -> {
-                closeBar()
-                callbacks.onEdit(id)
-            }
-
-            BarAction.SHARE -> {
-                closeBar()
-                callbacks.onShare(id)
-            }
-
-            BarAction.LOCK_UNLOCK -> {
-                closeBar()
-                if (current.locked) callbacks.onUnlock(id) else callbacks.onLock(id)
-            }
-
-            BarAction.DELETE -> deleteFromBar(id)
-        }
-    }
-
-    /** حذف بتأكيد من خطوتين كما كان في القائمة (سياسة الحذف المعتمدة نفسها). */
-    private fun deleteFromBar(id: Long) {
-        val layer = barLayer
-
-        if (barDeleteArmed) {
-            barDeleteArmed = false
-            closeBar()
-            manager.run({ it.delete(id) }) { reload() }
-            return
-        }
-
-        barDeleteArmed = true
-        barDeleteButton?.background = rounded(DANGER_COLOR, 18)
-        Toast.makeText(context, ClipEditMessages.CARD_DELETE_CONFIRM, Toast.LENGTH_SHORT).show()
-
-        main.postDelayed({
-            if (barLayer === layer && barDeleteArmed) {
-                barDeleteArmed = false
-                barDeleteButton?.background = null
-            }
-        }, CONFIRM_MS)
-    }
-
-    /** يُغلق الشريط إن اختفى مقطعه (حُذف من مكان آخر) بعد تحديث القائمة. */
-    private fun refreshBarState() {
-        val current = items.firstOrNull { it.id == barClipId }
-        if (barLayer != null && (current == null || isAccessProtected(current))) {
-            closeBar()
-        }
-    }
-
-    // ------------------------------------------------------------------
-    // بطاقة العنصر المنبثقة (ضغط مطوّل)
-    // ------------------------------------------------------------------
-
-    private enum class CardAction(val icon: Int, val description: String) {
+    private enum class OptionAction(val icon: Int, val description: String) {
         DELETE(R.drawable.ic_clip_delete, "حذف"),
         SHARE(R.drawable.ic_clip_share, "مشاركة"),
         EDIT(R.drawable.ic_clip_edit, "تعديل"),
         PIN(R.drawable.ic_clip_pin, "تثبيت"),
-        SEND(R.drawable.ic_clip_send, "إرسال")
+        SEND(R.drawable.ic_clip_send, "إرسال"),
+        LOCK_UNLOCK(R.drawable.ic_clip_lock, "قفل المقطع")
     }
 
-    private fun iconButton(
-        icon: Int,
-        description: String,
-        onClick: () -> Unit
-    ): ImageView {
-        val style = theme.toolStyle(ToolIds.CLIPBOARD)
-        val b = ImageView(context)
+    private fun supportsIndividualLock(meta: ClipMeta): Boolean =
+        ClipOptionsPolicy.supportsIndividualLock(meta)
 
-        b.setImageResource(icon)
-        b.setColorFilter(style.icon)
-        b.contentDescription = description
-        b.background = rounded(style.background)
-        b.scaleType = ImageView.ScaleType.CENTER_INSIDE
-        b.setPadding(dp(10), dp(8), dp(10), dp(8))
-        b.setOnClickListener { onClick() }
+    private fun optionAllowed(meta: ClipMeta, action: OptionAction): Boolean =
+        ClipOptionsPolicy.isAllowed(meta, ClipOptionsPolicy.Action.valueOf(action.name))
 
-        return b
+    private fun optionIcon(action: OptionAction, meta: ClipMeta): Int = when (action) {
+        OptionAction.PIN -> if (meta.pinned) R.drawable.ic_clip_pin_off else R.drawable.ic_clip_pin
+        OptionAction.LOCK_UNLOCK -> if (meta.locked) R.drawable.ic_clip_unlock else R.drawable.ic_clip_lock
+        else -> action.icon
     }
 
-    /** حوار تأكيد مستقل (8.1 §10): لا يبدأ أي حذف قبل «حذف»، و«إلغاء» أو اللمس خارجه يغلقه فقط. */
-    private fun showDeleteUnpinnedConfirm() {
-        closeBar()
-        closeConfirm()
-
-        val layer = FrameLayout(context)
-        layer.setBackgroundColor(SCRIM_COLOR)
-        layer.isClickable = true
-        layer.setOnClickListener { closeConfirm() }
-
-        val box = LinearLayout(context)
-        box.orientation = LinearLayout.VERTICAL
-        box.layoutDirection = View.LAYOUT_DIRECTION_RTL
-        box.background = rounded(color(ThemeSlot.KEYBOARD_BG), 10)
-        box.setPadding(dp(14), dp(12), dp(14), dp(10))
-        box.isClickable = true
-
-        val title = text(15f, ThemeSlot.KEY_TEXT)
-        title.text = "تأكيد الحذف"
-
-        val message = text(13f, ThemeSlot.KEY_TEXT)
-        message.text = "سيؤدي الاستمرار إلى حذف جميع المقاطع غير المثبتة من الحافظة. لن تتأثر المقاطع المثبتة."
-        message.setPadding(0, dp(8), 0, dp(10))
-
-        val buttons = LinearLayout(context)
-        buttons.orientation = LinearLayout.HORIZONTAL
-
-        val delete = button("حذف") {
-            closeConfirm()
-            selected.clear()
-            manager.deleteUnpinned { reload() }
-        }
-
-        delete.background = rounded(DANGER_COLOR)
-
-        val cancel = button("إلغاء") { closeConfirm() }
-
-        buttons.addView(delete, weighted(delete))
-        buttons.addView(cancel, weighted(cancel))
-
-        box.addView(title)
-        box.addView(message)
-        box.addView(buttons)
-
-        layer.addView(
-            box,
-            FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                Gravity.CENTER
-            ).also { it.setMargins(dp(16), 0, dp(16), 0) }
-        )
-
-        view.addView(
-            layer,
-            FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT
-            )
-        )
-
-        confirmLayer = layer
+    private fun optionDescription(action: OptionAction, meta: ClipMeta): String = when (action) {
+        OptionAction.PIN -> if (meta.pinned) "إلغاء التثبيت" else "تثبيت"
+        OptionAction.LOCK_UNLOCK -> if (meta.locked) "فتح قفل المقطع" else "قفل المقطع"
+        else -> action.description
     }
 
-    private fun closeConfirm() {
-        confirmLayer?.let { view.removeView(it) }
-        confirmLayer = null
-    }
-
-    private fun openCard(id: Long) {
-        val current = items.firstOrNull { it.id == id } ?: return
-        if (isAccessProtected(current)) {
-            closeCard()
-            showLockedClipMessage()
+    private fun applyOptionsPreview(target: TextView, meta: ClipMeta) {
+        if (meta.locked && (!supportsIndividualLock(meta) || (meta.charCount == 0 && meta.preview.isEmpty()))) {
+            target.text = "مقطع محمي"
+            target.maxLines = 2
+            target.isSingleLine = false
             return
         }
+        val panelWidth = if (view.width > 0) view.width else context.resources.displayMetrics.widthPixels
+        val available = (panelWidth - dp(36)).coerceAtLeast(dp(60)).toFloat()
+        val result = CompactPreview.build(meta.preview, meta.previewTail, meta.charCount) { candidate ->
+            target.paint.measureText(candidate) <= available
+        }
+        target.text = result.text
+        target.maxLines = 2
+        target.isSingleLine = false
+        target.ellipsize = TextUtils.TruncateAt.END
+    }
 
-        closeCard()
+    private fun optionButton(action: OptionAction, meta: ClipMeta): ImageView {
+        val style = theme.toolStyle(ToolIds.CLIPBOARD)
+        val button = ImageView(context)
+        button.setImageResource(optionIcon(action, meta))
+        button.setColorFilter(style.icon)
+        button.contentDescription = optionDescription(action, meta)
+        button.background = rounded(style.background)
+        button.scaleType = ImageView.ScaleType.CENTER_INSIDE
+        button.setPadding(dp(9), dp(7), dp(9), dp(7))
+        // يظل النقر فعالًا حتى عند خفوت الأمر لاعتراض المحاولة وعرض سبب الرفض.
+        button.isEnabled = true
+        button.isClickable = true
+        button.alpha = if (optionAllowed(meta, action)) 1f else LOCKED_ACTION_ALPHA
+        button.setOnClickListener { onOptionAction(action) }
+        optionButtons[action] = button
+        if (action == OptionAction.DELETE) cardDeleteButton = button
+        return button
+    }
+
+    private fun openOptions(id: Long) {
+        val current = items.firstOrNull { it.id == id } ?: return
+        closeOptions()
         cardClipId = id
 
         val layer = FrameLayout(context)
         layer.setBackgroundColor(SCRIM_COLOR)
-
-        // الضغط خارج البطاقة يغلقها فقط ولا ينفذ أي إجراء (ولا يصل إلى القائمة تحتها).
         layer.isClickable = true
-        layer.setOnClickListener { closeCard() }
+        layer.setOnClickListener { closeOptions() }
 
-        val card = LinearLayout(context)
-        card.orientation = LinearLayout.VERTICAL
-        card.layoutDirection = View.LAYOUT_DIRECTION_RTL
-        card.background = rounded(color(ThemeSlot.KEYBOARD_BG), 10)
-        card.setPadding(dp(8), dp(6), dp(8), dp(6))
-        card.isClickable = true // يستهلك اللمس داخلها فلا يغلقها.
+        val box = LinearLayout(context)
+        box.orientation = LinearLayout.VERTICAL
+        box.layoutDirection = View.LAYOUT_DIRECTION_RTL
+        box.background = rounded(color(ThemeSlot.LETTER_KEY_BG), 10)
+        box.setPadding(dp(10), dp(8), dp(10), dp(8))
+        box.isClickable = true
 
-        // أعلى البطاقة: زر «×».
-        val top = LinearLayout(context)
-        top.orientation = LinearLayout.HORIZONTAL
-        top.gravity = Gravity.CENTER_VERTICAL
+        val header = LinearLayout(context)
+        header.orientation = LinearLayout.HORIZONTAL
+        header.layoutDirection = View.LAYOUT_DIRECTION_RTL
+        header.gravity = Gravity.CENTER_VERTICAL
+        val title = text(14f, ThemeSlot.KEY_TEXT)
+        title.text = "خيارات المقطع"
+        header.addView(title, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        val close = iconButton(R.drawable.ic_clip_close, "إغلاق") { closeOptions() }
+        header.addView(close, LinearLayout.LayoutParams(dp(36), dp(32)))
+        box.addView(header)
 
-        val close = iconButton(R.drawable.ic_clip_close, "إغلاق") { closeCard() }
-        top.addView(close, LinearLayout.LayoutParams(dp(40), dp(32)))
+        val preview = text(14f, ThemeSlot.KEY_TEXT)
+        preview.setPadding(dp(4), dp(8), dp(4), dp(8))
+        preview.textAlignment = View.TEXT_ALIGNMENT_TEXT_START
+        preview.maxLines = 2
+        preview.isSingleLine = false
+        applyOptionsPreview(preview, current)
+        box.addView(preview)
+        cardBody = preview
 
-        card.addView(top)
-
-        // النص الكامل بعدة أسطر مع تمرير عمودي (لا مقتطف القائمة ولا اقتطاع صامت).
-        val body = text(15f, ThemeSlot.KEY_TEXT)
-        body.text = ClipEditMessages.CARD_LOADING
-        body.setPadding(dp(4), dp(4), dp(4), dp(4))
-        body.textAlignment = View.TEXT_ALIGNMENT_TEXT_START
-
-        val scroll = FlashScrollView(context)
-        scroll.addView(
-            body,
-            ViewGroup.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            )
-        )
-
-        card.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
-
-        val hint = text(11f, ThemeSlot.WARNING_TEXT)
+        val hint = text(11f, ThemeSlot.STATUS_TEXT)
         hint.visibility = View.GONE
-        card.addView(hint)
-
-        // شريط الإجراءات: حذف، مشاركة، قلم، تثبيت، إرسال (الأول عند أقصى اليمين في RTL).
-        val actions = LinearLayout(context)
-        actions.orientation = LinearLayout.HORIZONTAL
-        actions.layoutDirection = View.LAYOUT_DIRECTION_RTL
-
-        for (action in CARD_ACTIONS) {
-            val button = iconButton(action.icon, action.description) { onCardAction(action) }
-
-            if (action == CardAction.PIN) {
-                cardPinButton = button
-            }
-
-            if (action == CardAction.DELETE) {
-                cardDeleteButton = button
-            }
-
-            actions.addView(
-                button,
-                LinearLayout.LayoutParams(0, dp(44), 1f).also { it.setMargins(dp(2), dp(4), dp(2), 0) }
-            )
-        }
-
-        card.addView(actions)
-
-        layer.addView(
-            card,
-            FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT
-            ).also { it.setMargins(dp(8), dp(8), dp(8), dp(8)) }
-        )
-
-        view.addView(
-            layer,
-            FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT
-            )
-        )
-
-        cardLayer = layer
-        cardBody = body
-        cardScroll = scroll
+        box.addView(hint)
         cardHint = hint
 
-        refreshCardState()
+        val actions = LinearLayout(context)
+        actions.orientation = LinearLayout.VERTICAL
+        actions.layoutDirection = View.LAYOUT_DIRECTION_RTL
+        val ordered = ClipOptionsPolicy.ORDERED_ACTIONS.map { OptionAction.valueOf(it.name) }
+        for (rowStart in ordered.indices step 3) {
+            val row = LinearLayout(context)
+            row.orientation = LinearLayout.HORIZONTAL
+            row.layoutDirection = View.LAYOUT_DIRECTION_RTL
+            for (index in rowStart until minOf(rowStart + 3, ordered.size)) {
+                val action = ordered[index]
+                val button = optionButton(action, current)
+                row.addView(button, LinearLayout.LayoutParams(0, dp(44), 1f).also {
+                    it.setMargins(dp(2), dp(3), dp(2), dp(3))
+                })
+            }
+            actions.addView(row, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        }
+        box.addView(actions)
+
+        layer.addView(box, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            Gravity.CENTER
+        ).also { it.setMargins(dp(10), dp(8), dp(10), dp(8)) })
+        view.addView(layer, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.MATCH_PARENT
+        ))
+        cardLayer = layer
     }
 
-    private fun closeCard() {
-        // إبطال أي قراءة سابقة حتى لو احتُفظ بمرجع عابر إلى البطاقة.
+    private fun closeOptions() {
         cardTextRequest++
-        // إزالة الطبقة وحدها لا تمحو النص الذي بقي في TextView إذا احتُفظ بمرجع عابر.
         cardBody?.text = ""
         cardHint?.text = ""
-        cardLayer?.let {
-            view.removeView(it)
-        }
-
+        cardLayer?.let { view.removeView(it) }
         cardLayer = null
         cardBody = null
-        cardScroll = null
         cardHint = null
-        cardPinButton = null
         cardDeleteButton = null
+        optionButtons.clear()
         cardDeleteArmed = false
         cardClipId = NONE
     }
 
-    /** إصدار PUBLISH_TEXT قبل القراءة، ثم إعادة التحقق الذري قبل نشر النص على Main. */
-    private fun loadCardText() {
-        val id = cardClipId
-        if (id == NONE) return
-
-        val request = ++cardTextRequest
-        cardBody?.text = ""
-
-        manager.issueClipOperation(id, ClipAccessOperation.PUBLISH_TEXT) { start ->
-            if (request != cardTextRequest || cardClipId != id || cardLayer == null) return@issueClipOperation
-            val context = (start as? ClipOperationStart.Issued)?.context
-            if (context == null) {
-                cardBody?.takeIf { cardClipId == id }?.text = ""
-                return@issueClipOperation
-            }
-
-            manager.run({ it.readText(id) }) { text ->
-                val body = cardBody
-                if (request != cardTextRequest || body == null || cardLayer == null || cardClipId != id) {
-                    return@run
-                }
-                try {
-                    manager.withAuthorizedEffect(context, id, ClipAccessOperation.PUBLISH_TEXT) {
-                        if (request == cardTextRequest && cardBody === body && cardClipId == id) {
-                            body.text = text ?: ClipMessages.CLIP_MISSING
-                        }
-                    }
-                    if (cardBody === body && cardClipId == id && request == cardTextRequest) {
-                        flashScrollBarWhenMeasured()
-                    }
-                } catch (_: ClipAccessDeniedException) {
-                    if (request == cardTextRequest && cardBody === body) body.text = ""
-                }
-            }
-        }
-    }
-
-    /**
-     * بعد اكتمال تخطيط النص: إن كان أطول من مساحة العرض (maxScrollY > 0 بالقياس الفعلي) يُظهر مؤشر
-     * التمرير الأصلي ثانية واحدة (1000ms) ثم يختفي؛ وإلا لا يظهر. لا مقبض مخصص، والتمرير يبقى متاحًا.
-     * البطاقة نص للقراءة فقط (لا مؤشر كتابة فيها): لا يتحرك شيء تلقائيًا ولا يظهر مؤشر.
-     */
-    private fun flashScrollBarWhenMeasured() {
-        val scroll = cardScroll ?: return
-        val body = cardBody ?: return
-        val clipId = cardClipId
-
-        scroll.viewTreeObserver.addOnGlobalLayoutListener(object : ViewTreeObserver.OnGlobalLayoutListener {
-            override fun onGlobalLayout() {
-                val observer = scroll.viewTreeObserver
-
-                if (observer.isAlive) {
-                    observer.removeOnGlobalLayoutListener(this)
-                }
-
-                if (cardClipId != clipId || cardScroll !== scroll || scroll.height <= 0) {
-                    return
-                }
-
-                val viewport = ScrollMath.viewportHeight(scroll.height, scroll.paddingTop, scroll.paddingBottom)
-
-                if (ScrollMath.isScrollable(ScrollMath.maxScrollY(body.height, viewport))) {
-                    scroll.flashScrollBar(SCROLLBAR_FLASH_MS)
-                }
-            }
-        })
-
-        // التخطيط قد لا يتغير (نص بنفس الارتفاع): نضمن تمريرة قياس واحدة على الأقل.
-        scroll.requestLayout()
-    }
-
-    private fun refreshCardState() {
-        if (cardLayer == null) {
-            return
-        }
-
+    private fun refreshOptionsState() {
+        val layer = cardLayer ?: return
         val current = items.firstOrNull { it.id == cardClipId }
-        if (current == null || isAccessProtected(current)) {
-            closeCard()
+        if (current == null) {
+            closeOptions()
             return
         }
-
-        cardPinButton?.background = rounded(
-            if (current.pinned) color(ThemeSlot.POPUP_HIGHLIGHT) else theme.toolStyle(ToolIds.CLIPBOARD).background
-        )
-
-        cardPinButton?.contentDescription = if (current.pinned) "إلغاء التثبيت" else "تثبيت"
-        loadCardText()
+        cardBody?.let { applyOptionsPreview(it, current) }
+        for ((action, button) in optionButtons) {
+            button.setImageResource(optionIcon(action, current))
+            button.contentDescription = optionDescription(action, current)
+            button.alpha = if (optionAllowed(current, action)) 1f else LOCKED_ACTION_ALPHA
+        }
+        if (layer.parent !== view) closeOptions()
     }
 
-    private fun onCardAction(action: CardAction) {
+    private fun showOptionDenial(meta: ClipMeta, action: OptionAction) {
+        cardHint?.text = when {
+            meta.locked && action != OptionAction.LOCK_UNLOCK && action != OptionAction.PIN ->
+                "المقطع محمي، ألغ قفله ثم حاول مجددًا"
+            action == OptionAction.LOCK_UNLOCK -> "لا يمكن تغيير حماية هذا المقطع"
+            else -> "هذا الإجراء غير متاح لهذا المقطع"
+        }
+        cardHint?.visibility = View.VISIBLE
+    }
+
+    private fun onOptionAction(action: OptionAction) {
         val id = cardClipId
         val current = items.firstOrNull { it.id == id }
-
-        if (id == NONE || current == null || isAccessProtected(current)) {
-            closeCard()
+        if (id == NONE || current == null) {
+            closeOptions()
+            return
+        }
+        if (!optionAllowed(current, action)) {
+            showOptionDenial(current, action)
             return
         }
 
         when (action) {
-            CardAction.DELETE -> deleteFromCard(id)
-
-            CardAction.SHARE -> {
-                closeCard()
+            OptionAction.DELETE -> deleteFromOptions(id)
+            OptionAction.SHARE -> {
+                closeOptions()
                 callbacks.onShare(id)
             }
-
-            CardAction.EDIT -> {
-                closeCard()
+            OptionAction.EDIT -> {
+                closeOptions()
                 callbacks.onEdit(id)
             }
-
-            CardAction.PIN -> {
-                manager.run({ it.setPinned(id, !current.pinned) }) { reload() }
-            }
-
-            CardAction.SEND -> {
-                // مسار اللصق القائم نفسه (InputConnection الخدمة، مع رمز الإدخال عند الضغط).
-                closeCard()
+            OptionAction.PIN -> manager.run({ it.setPinned(id, !current.pinned) }) { reload() }
+            OptionAction.SEND -> {
+                closeOptions()
                 callbacks.onPaste(id)
+            }
+            OptionAction.LOCK_UNLOCK -> {
+                // يحتفظ بسياق الخيارات خلف لوحة PIN الحصرية، ثم يعود إليه بعد النجاح أو الإلغاء.
+                if (current.locked) callbacks.onUnlock(id) else callbacks.onLock(id)
             }
         }
     }
 
-    /** حذف بتأكيد من خطوتين كما في القائمة (سياسة الحذف المعتمدة). */
-    private fun deleteFromCard(id: Long) {
+    private fun deleteFromOptions(id: Long) {
         val layer = cardLayer
-
         if (cardDeleteArmed) {
             cardDeleteArmed = false
-            closeCard()
+            closeOptions()
             manager.run({ it.delete(id) }) { reload() }
             return
         }
-
         cardDeleteArmed = true
         cardDeleteButton?.background = rounded(DANGER_COLOR)
-        cardHint?.text = ClipEditMessages.CARD_DELETE_CONFIRM
+        cardHint?.text = "اضغط حذف مرة أخرى للتأكيد"
         cardHint?.visibility = View.VISIBLE
-
         main.postDelayed({
             if (cardLayer === layer && cardDeleteArmed) {
                 cardDeleteArmed = false
@@ -1482,34 +1083,26 @@ class ClipboardPanel(
         }, CONFIRM_MS)
     }
 
-    companion object {
-        /** ترتيب أزرار الشريط (الأول عند أقصى اليمين في RTL): فتح، تعديل، مشاركة، حذف. */
-        private val BAR_ACTIONS = listOf(
-            BarAction.OPEN,
-            BarAction.EDIT,
-            BarAction.SHARE,
-            BarAction.DELETE
-        )
+    private fun iconButton(icon: Int, description: String, onClick: () -> Unit): ImageView {
+        val button = ImageView(context)
+        button.setImageResource(icon)
+        button.setColorFilter(theme.toolStyle(ToolIds.CLIPBOARD).icon)
+        button.contentDescription = description
+        button.background = rounded(theme.toolStyle(ToolIds.CLIPBOARD).background)
+        button.scaleType = ImageView.ScaleType.CENTER_INSIDE
+        button.setPadding(dp(8), dp(6), dp(8), dp(6))
+        button.setOnClickListener { onClick() }
+        return button
+    }
 
-        private const val BAR_GRAY = 0xE6424242.toInt()
-        private const val BAR_BUTTON_DP = 44
+    companion object {
         private const val PIN_WIDTH_DP = 36
         private const val ACTION_SLOT_DP = 32
-        private const val SCROLLBAR_FLASH_MS = 1000
         private const val BOTTOM_BAR_DP = 48
         private const val ROW_MIN_DP = 44
         private const val MORE_WIDTH_DP = 48
         private const val UNPINNED_ALPHA = 0.45f
         private const val LOCKED_ACTION_ALPHA = 0.32f
-
-        /** ترتيب أزرار البطاقة (الأول عند أقصى اليمين في الاتجاه RTL). */
-        private val CARD_ACTIONS = listOf(
-            CardAction.DELETE,
-            CardAction.SHARE,
-            CardAction.EDIT,
-            CardAction.PIN,
-            CardAction.SEND
-        )
 
         private const val SCRIM_COLOR = 0x99000000.toInt()
         private const val NONE = -1L
@@ -1518,12 +1111,3 @@ class ClipboardPanel(
     }
 }
 
-/** ScrollView يُظهر مؤشر التمرير الأصلي لمدة محددة ثم يخفيه (awakenScrollBars محمية في View). */
-private class FlashScrollView(context: Context) : ScrollView(context) {
-
-    fun flashScrollBar(durationMs: Int) {
-        isVerticalScrollBarEnabled = true
-        isScrollbarFadingEnabled = true
-        awakenScrollBars(durationMs)
-    }
-}

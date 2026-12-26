@@ -6,7 +6,7 @@ package com.arabicsmart.keyboard.clip
  */
 object ClipRowIcons {
 
-    enum class Kind { PIN_ON, PIN_OFF, COPY, PASTE, EDIT, SHARE, PIN_MARK, UNPIN_MARK }
+    enum class Kind { PIN_ON, PIN_OFF, COPY, PASTE, EDIT, SHARE, PIN_MARK, UNPIN_MARK, LOCK, UNLOCK }
 
     /**
      * في سطر الحداثة (id == recentId) تحل أيقونة آخر إجراء محل الدبوس تمامًا ولو كان المقطع
@@ -27,7 +27,7 @@ object ClipRowIcons {
 
     /**
      * أيقونة خانة «آخر إجراء» (يمين النص دائمًا، 8.1-ب): علامة التثبيت/إلغاء التثبيت تظهر عند حاملها
-     * أينما كان، وإجراءات النسخ واللصق والتعديل والمشاركة تظهر في سطر الحداثة فقط؛ وإلا null (خانة فارغة).
+     * أينما كان؛ وLOCK/UNLOCK وبقية إجراءات المحتوى تظهر في سطر الحداثة فقط.
      */
     fun actionKindFor(meta: ClipMeta, recentId: Long?): Kind? {
         when (meta.lastAction) {
@@ -41,6 +41,8 @@ object ClipRowIcons {
                 ClipAction.PASTE -> return Kind.PASTE
                 ClipAction.EDIT -> return Kind.EDIT
                 ClipAction.SHARE -> return Kind.SHARE
+                ClipAction.LOCK -> return Kind.LOCK
+                ClipAction.UNLOCK -> return Kind.UNLOCK
             }
         }
 
@@ -58,6 +60,8 @@ object ClipRowIcons {
         ClipAction.SHARE -> "مشاركة"
         ClipAction.PIN -> "تثبيت"
         ClipAction.UNPIN_RECENT, ClipAction.UNPIN_OLD -> "إلغاء تثبيت"
+        ClipAction.LOCK -> "قفل"
+        ClipAction.UNLOCK -> "فتح قفل"
         else -> null
     }
 }
