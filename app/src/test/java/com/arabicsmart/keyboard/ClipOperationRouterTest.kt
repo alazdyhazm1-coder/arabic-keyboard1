@@ -263,6 +263,40 @@ class ClipOperationRouterTest {
         throw IllegalStateException()
     }
 
+    private fun assertFailedUnlockPreservesLockedSnapshot(
+        f: Fixture,
+        id: Long,
+        beforeMeta: com.arabicsmart.keyboard.clip.ClipMeta,
+        beforeSecure: com.arabicsmart.keyboard.clip.SecureRow,
+        oldBodyBytes: ByteArray,
+        oldBodyFiles: Set<String>
+    ) {
+        assertTrue("the pre-transition snapshot is an individually locked ACTIVE row", beforeMeta.locked)
+        assertEquals(beforeMeta, f.storage.get(id))
+        val afterSecure = f.storage.readSecure(id)!!
+        try {
+            assertArrayEquals(beforeSecure.fileId!!, afterSecure.fileId!!)
+            assertArrayEquals(beforeSecure.metaBlob!!, afterSecure.metaBlob!!)
+            assertArrayEquals(beforeSecure.dekWrap!!, afterSecure.dekWrap!!)
+            assertArrayEquals(beforeSecure.previewBlob!!, afterSecure.previewBlob!!)
+        } finally {
+            afterSecure.fileId?.fill(0)
+            afterSecure.metaBlob?.fill(0)
+            afterSecure.dekWrap?.fill(0)
+            afterSecure.previewBlob?.fill(0)
+        }
+        val oldBody = File(f.root, "enc/" + beforeMeta.bodyFile)
+        assertTrue("failed unlock must preserve the original body file", oldBody.isFile)
+        val actualBodyBytes = oldBody.readBytes()
+        try {
+            assertArrayEquals(oldBodyBytes, actualBodyBytes)
+        } finally {
+            actualBodyBytes.fill(0)
+        }
+        assertEquals(oldBodyFiles, f.encFiles().map { it.name }.toSet())
+        assertTrue(f.tmpFiles().isEmpty())
+    }
+
     private fun issued(result: ClipOperationStart): ClipOperationStart.Issued {
         assertTrue("expected ClipOperationStart.Issued but was $result", result is ClipOperationStart.Issued)
         return result as ClipOperationStart.Issued
@@ -778,33 +812,55 @@ class ClipOperationRouterTest {
     }
 
     @Test
-    fun emergencySessionCloseBetweenContextAndPinCallbackRejectsGrant() {
+    fun emergencySessionCloseBetweenContextAndPinCallbackRejectsUnlockWithoutChangingTheLockedClip() {
         val f = Fixture()
         f.start()
         val id = saved(f.router.saveFromEditor("session race"))
         assertTrue(f.router.lockClip(id, "123456".toCharArray()))
+        val beforeMeta = f.storage.get(id)!!
+        val beforeSecure = f.storage.readSecure(id)!!
+        val oldBodyBytes = File(f.root, "enc/" + beforeMeta.bodyFile).readBytes()
+        val oldBodyFiles = f.encFiles().map { it.name }.toSet()
         val pin = "123456".toCharArray()
         f.gate.beforePinProofCallback = { session.close() }
-        assertEquals(
-            ClipAccessDeniedException.Reason.NO_SESSION,
-            denied { f.router.unlockClip(id, pin) }
-        )
-        assertTrue(pin.all { it == '\u0000' })
+        try {
+            assertFalse(f.router.unlockClip(id, pin))
+            assertTrue(pin.all { it == '\u0000' })
+            assertFailedUnlockPreservesLockedSnapshot(f, id, beforeMeta, beforeSecure, oldBodyBytes, oldBodyFiles)
+        } finally {
+            pin.fill('\u0000')
+            beforeSecure.fileId?.fill(0)
+            beforeSecure.metaBlob?.fill(0)
+            beforeSecure.dekWrap?.fill(0)
+            beforeSecure.previewBlob?.fill(0)
+            oldBodyBytes.fill(0)
+        }
     }
 
     @Test
-    fun replacedVaultSessionAfterUnlockContextCaptureRejectsGrant() {
+    fun replacedVaultSessionAfterUnlockContextCaptureRejectsUnlockWithoutChangingTheLockedClip() {
         val f = Fixture()
         f.start()
         val id = saved(f.router.saveFromEditor("session replacement"))
         assertTrue(f.router.lockClip(id, "123456".toCharArray()))
+        val beforeMeta = f.storage.get(id)!!
+        val beforeSecure = f.storage.readSecure(id)!!
+        val oldBodyBytes = File(f.root, "enc/" + beforeMeta.bodyFile).readBytes()
+        val oldBodyFiles = f.encFiles().map { it.name }.toSet()
         val pin = "123456".toCharArray()
         f.gate.beforePinProofCallback = { f.gate.current = newSession() }
-        assertEquals(
-            ClipAccessDeniedException.Reason.NO_SESSION,
-            denied { f.router.unlockClip(id, pin) }
-        )
-        assertTrue(pin.all { it == '\u0000' })
+        try {
+            assertFalse(f.router.unlockClip(id, pin))
+            assertTrue(pin.all { it == '\u0000' })
+            assertFailedUnlockPreservesLockedSnapshot(f, id, beforeMeta, beforeSecure, oldBodyBytes, oldBodyFiles)
+        } finally {
+            pin.fill('\u0000')
+            beforeSecure.fileId?.fill(0)
+            beforeSecure.metaBlob?.fill(0)
+            beforeSecure.dekWrap?.fill(0)
+            beforeSecure.previewBlob?.fill(0)
+            oldBodyBytes.fill(0)
+        }
     }
 
     @Test

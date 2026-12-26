@@ -416,8 +416,10 @@ class ClipAccessAuthorityTest {
     fun migrationGenerationChangeDoesNotCloseTheOwnersVmkKeys() {
         val storage = MemorySecureStorage()
         val id = storage.insert(NewRow(1L, 1L, 1, 1, 1L, "legacy-hash", "legacy", "legacy.txt"))
-        val authority = ClipAccessAuthority({ 1_000L }, null, storage)
+        val guard = FakeVaultGuard()
         val ownerSession = session()
+        guard.install(ownerSession)
+        val authority = ClipAccessAuthority({ 1_000L }, guard, storage)
         val keys = authority.keysForNew(id, ownerSession, null)
         val fileKey = ByteArray(32) { (it + 1).toByte() }
         val aad = "migration-key".toByteArray()

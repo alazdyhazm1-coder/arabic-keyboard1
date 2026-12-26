@@ -366,7 +366,9 @@ internal class ClipOperationRouter(
         val current = storage.get(id) ?: return false
         if (current.storageState == StorageState.ACTIVE && current.locked) {
             return try {
-                legacy.setPinnedLockedMetadata(id, pinned, gate.session())
+                secure.withLockedMetadataAccess(id, gate.session()) {
+                    legacy.setPinnedLockedMetadata(id, pinned)
+                }
             } catch (_: ClipAccessDeniedException) {
                 false
             }

@@ -733,8 +733,9 @@ class SecureClipRepositoryTest {
     fun aClosedSessionIsRefusedAndAnOpenSourceStopsReading() {
         val f = Fixture()
         val own = newSession()
-        val id = saved(f.secure().createClip("x".repeat(40_000), own))
-        val source = f.secure().openBody(id, own)!!
+        val (repository, _) = guardedSecure(f, own)
+        val id = saved(repository.createClip("x".repeat(40_000), own))
+        val source = repository.openBody(id, own)!!
 
         source.read(0L, ByteArray(10), 0, 10)
 
@@ -742,8 +743,8 @@ class SecureClipRepositoryTest {
 
         failsIo { source.read(20_000L, ByteArray(10), 0, 10) }
         source.close()
-        assertEquals(ClipAccessDeniedException.Reason.NO_SESSION, denied { f.secure().readText(id, own) })
-        assertEquals(SecureClipView.Status.HIDDEN_NO_SESSION, f.secure().list(own).single().status)
+        assertEquals(ClipAccessDeniedException.Reason.NO_SESSION, denied { repository.readText(id, own) })
+        assertEquals(SecureClipView.Status.HIDDEN_NO_SESSION, repository.list(own).single().status)
     }
 
     // ---------------- القفل الفردي والتفويض المركزي (D2-A) ----------------

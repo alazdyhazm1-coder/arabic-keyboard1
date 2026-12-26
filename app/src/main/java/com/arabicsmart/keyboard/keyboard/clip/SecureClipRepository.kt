@@ -161,6 +161,13 @@ class SecureClipRepository(
     internal fun beginUnlockContext(clipId: Long, session: VaultSession?): ClipUnlockContext? =
         authority.issueUnlockContext(clipId, session)
 
+    /** حراسة metadata-only للمقطع ACTIVE المقفل؛ لا تمنح قراءة الجسم أو مفاتيح DEK. */
+    internal fun <T> withLockedMetadataAccess(
+        clipId: Long,
+        session: VaultSession?,
+        block: () -> T
+    ): T = authority.withLockedMetadataAccess(clipId, session, block)
+
     /**
      * فتح دائم: يفك DEK بعد إثبات PIN، ثم يعيد تشفير الجسم والبيانات الوصفية تحت VMK
      * ويعتمد تبديل الصف (body/fileId/meta/preview/locked/dek_wrap/UNLOCK) ذريًا.

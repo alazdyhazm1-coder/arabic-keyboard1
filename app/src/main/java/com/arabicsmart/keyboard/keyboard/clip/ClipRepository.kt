@@ -318,7 +318,7 @@ class ClipRepository(
      * المقطع أو كان النوع غير صالح أو فشلت العملية.
      */
     fun recordAction(id: Long, action: Int): Boolean {
-        if (!ClipAction.isValid(action)) {
+        if (!ClipAction.isRecordable(action)) {
             return false
         }
 
@@ -472,25 +472,19 @@ class ClipRepository(
             false
         }
 
-    /** تثبيت metadata-only لمقطع ACTIVE مقفل، تحت تذكرة جلسة عامة لا تفتح DEK أو الجسم. */
-    fun setPinnedLockedMetadata(id: Long, pinned: Boolean, session: com.arabicsmart.keyboard.vault.VaultSession?): Boolean {
-        val currentAuthority = authority ?: return false
-        return try {
-            currentAuthority.withLockedMetadataAccess(id, session) {
-                withStorageMutation { changed ->
-                    val before = storage.get(id) ?: return@withStorageMutation false
-                    if (before.storageState != StorageState.ACTIVE || !before.locked) {
-                        return@withStorageMutation false
-                    }
-                    val result = applyPinChange(id, pinned, allowLocked = true)
-                    if (result && before.pinned != pinned) changed(id)
-                    result
+    /** تحديث metadata-only لمقطع ACTIVE مقفل؛ يتولى SecureClipRepository حراسة الجلسة قبل الاستدعاء. */
+    fun setPinnedLockedMetadata(id: Long, pinned: Boolean): Boolean =
+        try {
+            storage.inTransaction {
+                val before = storage.getIncludingHidden(id) ?: return@inTransaction false
+                if (before.storageState != StorageState.ACTIVE || !before.locked) {
+                    return@inTransaction false
                 }
+                applyPinChange(id, pinned, allowLocked = true)
             }
         } catch (_: Exception) {
             false
         }
-    }
 
     private fun applyPinChange(id: Long, pinned: Boolean, allowLocked: Boolean = false): Boolean {
         val all = storage.all()

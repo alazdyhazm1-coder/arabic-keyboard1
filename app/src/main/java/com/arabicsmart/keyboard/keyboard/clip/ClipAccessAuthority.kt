@@ -308,14 +308,19 @@ class ClipAccessAuthority internal constructor(
 
     /** يتحقق دون فتح مفاتيح؛ لا يسمح أبدًا بعملية جسم عادية على مقطع locked. */
     fun requireAccess(meta: ClipMeta, session: VaultSession? = null) {
-        if (meta.storageState != StorageState.LEGACY_PLAINTEXT &&
-            meta.storageState != StorageState.ACTIVE
-        ) throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NOT_READY)
-        if (meta.locked) {
-            throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NO_GRANT, "locked clip requires PIN unlock")
-        }
-        if (meta.storageState == StorageState.ACTIVE) {
-            captureCurrent(session ?: throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NO_SESSION))
+        when (meta.storageState) {
+            StorageState.ACTIVE -> {
+                captureCurrent(session ?: throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NO_SESSION))
+                if (meta.locked) {
+                    throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NO_GRANT, "locked clip requires PIN unlock")
+                }
+            }
+            StorageState.LEGACY_PLAINTEXT -> {
+                if (meta.locked) {
+                    throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NO_GRANT, "locked legacy clip is unavailable")
+                }
+            }
+            else -> throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NOT_READY)
         }
     }
 
@@ -364,16 +369,48 @@ class ClipAccessAuthority internal constructor(
     private fun vaultKeys(clipId: Long, session: VaultSession?): ClipKeys {
         val current = session ?: throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NO_SESSION)
         val token = captureCurrent(current)
-        try {
-            return trackedKeys(
-                clipId,
-                current.keyWrapper(),
-                current.purposeKey(KeyPurpose.METADATA),
-                current.purposeKey(KeyPurpose.CONTENT_HASH),
-                { current.isOpen && vaultGuard?.matches(token) == true }
-            )
+        val sessionIsValid = { current.isOpen && vaultGuard?.matches(token) == true }
+        val rawWrapper = try {
+            current.keyWrapper()
         } catch (error: VaultException) {
             throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NO_SESSION, "vault session closed")
+        }
+        var ownerKeys: ClipKeys? = null
+        val wrapper = RevocableSessionKeyWrapper(
+            this,
+            rawWrapper,
+            { sessionIsValid() && ownerKeys?.isValid() == true }
+        ) { operation ->
+            (vaultGuard ?: throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NO_SESSION))
+                .withCurrent(token, requireOpenSession = true, block = operation)
+        }
+        var metaKey: ByteArray? = null
+        var hashKey: ByteArray? = null
+        try {
+            metaKey = current.purposeKey(KeyPurpose.METADATA)
+            hashKey = current.purposeKey(KeyPurpose.CONTENT_HASH)
+            val keys = trackedKeys(
+                clipId,
+                wrapper,
+                metaKey!!,
+                hashKey!!,
+                sessionIsValid,
+                { wrapper.close() }
+            )
+            ownerKeys = keys
+            metaKey = null
+            hashKey = null
+            return keys
+        } catch (error: VaultException) {
+            metaKey?.fill(0)
+            hashKey?.fill(0)
+            wrapper.close()
+            throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NO_SESSION, "vault session closed")
+        } catch (error: Exception) {
+            metaKey?.fill(0)
+            hashKey?.fill(0)
+            wrapper.close()
+            throw error
         }
     }
 
@@ -396,6 +433,41 @@ class ClipAccessAuthority internal constructor(
             wrapper.wipe()
             dek.fill(0)
             throw error
+        }
+    }
+}
+
+/**
+ * غلاف قابل للسحب لمفتاح VMK الخاص بالمقطع. لا يملك مادة VMK ولا يغلق الغلاف الأصلي؛
+ * لكنه يجعل كل wrap/unwrap والإغلاق متسلسلة تحت قفل ClipAccessAuthority نفسه.
+ */
+private class RevocableSessionKeyWrapper(
+    private val authorityLock: Any,
+    private val delegate: KeyWrapper,
+    private val sessionIsValid: () -> Boolean,
+    private val withOpenSession: (() -> ByteArray) -> ByteArray
+) : KeyWrapper, Closeable {
+    private var revoked = false
+
+    private fun checkUsable() {
+        if (revoked || !sessionIsValid()) throw CryptoException("access revoked")
+    }
+
+    override fun wrap(fileKey: ByteArray, aad: ByteArray): ByteArray =
+        synchronized(authorityLock) {
+            checkUsable()
+            withOpenSession { delegate.wrap(fileKey, aad) }
+        }
+
+    override fun unwrap(wrapped: ByteArray, aad: ByteArray): ByteArray =
+        synchronized(authorityLock) {
+            checkUsable()
+            withOpenSession { delegate.unwrap(wrapped, aad) }
+        }
+
+    override fun close() {
+        synchronized(authorityLock) {
+            revoked = true
         }
     }
 }

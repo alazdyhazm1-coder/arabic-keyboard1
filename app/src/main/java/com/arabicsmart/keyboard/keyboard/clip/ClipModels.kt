@@ -58,8 +58,11 @@ object ClipAction {
     const val LOCK = 8
     const val UNLOCK = 9
 
-    /** الأنواع التي يسجلها النسخ/اللصق/التعديل/المشاركة عبر ClipRepository.recordAction. */
-    fun isValid(action: Int): Boolean = action in COPY..SHARE || action == LOCK || action == UNLOCK
+    /** قيم last_action المعروفة والمسموح ببقائها في التخزين، بما فيها PIN وLOCK وUNLOCK. */
+    fun isValid(action: Int): Boolean = action in NONE..UNLOCK
+
+    /** الإجراءات التي يجوز تسجيلها عبر ClipRepository.recordAction بعد عملية مستقلة. */
+    fun isRecordable(action: Int): Boolean = action in COPY..SHARE
 
     fun isPinFamily(action: Int): Boolean = action == PIN || action == UNPIN_RECENT || action == UNPIN_OLD
 
