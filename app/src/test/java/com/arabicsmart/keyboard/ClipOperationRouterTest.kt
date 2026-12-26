@@ -219,7 +219,7 @@ class ClipOperationRouterTest {
     private inner class Fixture(hook: StepHook = StepHook.NONE) {
         val root: File = tmp.newFolder()
         var now: Long = System.currentTimeMillis()
-        val storage = MemorySecureStorage()
+        val storage = PreviewMemorySecureStorage()
         val bodies = ClipBodyFiles(root)
         val enc = EncryptedBodyFiles(root)
         val gate = FakeGate()
@@ -512,8 +512,8 @@ class ClipOperationRouterTest {
         assertEquals(before.updatedAt, after.updatedAt)
         assertEquals(before.pinned, after.pinned)
         assertEquals(before.pinPos, after.pinPos)
-        assertEquals(before.lastAction, after.lastAction)
-        assertEquals(before.lastActionAt, after.lastActionAt)
+        assertEquals(ClipAction.LOCK, after.lastAction)
+        assertTrue("locking must record a newer recency stamp", after.lastActionAt > before.lastActionAt)
         assertTrue(f.recovery.present)
         assertEquals(1, f.recovery.createCalls)
         assertEquals(1, f.gate.pinProofCalls)
@@ -551,210 +551,189 @@ class ClipOperationRouterTest {
     }
 
     @Test
-    fun unlockSuccessIssuesTemporaryGrantAndPreservesAllStoredFields() {
+    fun pinningLockedActiveClipChangesOnlyMetadataAndNeverGrantsBodyAccess() {
         val f = Fixture()
         f.start()
-        val text = "temporary unlock only"
-        val id = saved(f.router.saveFromEditor(text))
+        val id = saved(f.router.saveFromEditor("metadata-only pin"))
         assertTrue(f.router.lockClip(id, "123456".toCharArray()))
         val before = f.storage.get(id)!!
-        val oldSecure = f.storage.readSecure(id)!!
-        val oldFileId = oldSecure.fileId!!.copyOf()
-        val oldMeta = oldSecure.metaBlob!!.copyOf()
-        val oldWrap = oldSecure.dekWrap!!.copyOf()
-        val recoveryCalls = f.recovery.createCalls
-        val pin = "123456".toCharArray()
-        assertTrue(f.router.unlockClip(id, pin))
-        assertEquals(text, f.router.readText(id))
-        assertEquals(before, f.storage.get(id))
-        val currentSecure = f.storage.readSecure(id)!!
-        assertTrue(f.storage.get(id)!!.locked)
-        assertArrayEquals(oldFileId, currentSecure.fileId!!)
-        assertArrayEquals(oldMeta, currentSecure.metaBlob!!)
-        assertArrayEquals(oldWrap, currentSecure.dekWrap!!)
-        assertTrue(pin.all { it == '\u0000' })
-        assertEquals(recoveryCalls, f.recovery.createCalls)
-        oldFileId.fill(0); oldMeta.fill(0); oldWrap.fill(0)
-        oldSecure.fileId?.fill(0); oldSecure.metaBlob?.fill(0); oldSecure.dekWrap?.fill(0)
-        currentSecure.fileId?.fill(0); currentSecure.metaBlob?.fill(0); currentSecure.dekWrap?.fill(0)
-    }
+        val beforeSecure = f.storage.readSecure(id)!!
+        val oldFileId = beforeSecure.fileId!!.copyOf()
+        val oldMetaBlob = beforeSecure.metaBlob!!.copyOf()
+        val oldWrap = beforeSecure.dekWrap!!.copyOf()
+        val oldPreview = beforeSecure.previewBlob!!.copyOf()
 
-
-    @Test
-    fun lockedActiveClipRemainsSanitizedInSnapshotAndShowsPreviewOnlyAfterTemporaryUnlock() {
-        val f = Fixture()
-        f.start()
-        val text = "protected snapshot preview"
-        val id = saved(f.router.saveFromEditor(text))
-
-        assertTrue(f.router.lockClip(id, "123456".toCharArray()))
-        val lockedRow = f.storage.get(id)!!
-        assertEquals(StorageState.ACTIVE, lockedRow.storageState)
-        assertTrue(lockedRow.locked)
-
-        val hidden = f.router.snapshot().items.firstOrNull { it.id == id }
-        assertNotNull(hidden)
-        assertTrue(hidden!!.locked)
-        assertEquals("", hidden.preview)
-        assertEquals("", hidden.previewTail)
-        assertEquals(0, hidden.lineCount)
-        assertEquals(0, hidden.charCount)
-        assertEquals(0L, hidden.byteCount)
-
-        val secureBefore = f.storage.readSecure(id)!!
-        val oldFileId = secureBefore.fileId!!.copyOf()
-        val oldMetaBlob = secureBefore.metaBlob!!.copyOf()
-        val oldDekWrap = secureBefore.dekWrap!!.copyOf()
-        val pin = "123456".toCharArray()
         try {
-            assertTrue(f.router.unlockClip(id, pin))
-            val visible = f.router.snapshot().items.first { it.id == id }
-            assertTrue(visible.locked)
-            assertEquals(text, visible.preview)
-            val grantExpiry = Math.addExact(f.now, ClipAccessAuthority.DEFAULT_GRANT_TTL_MILLIS)
-            assertEquals(grantExpiry, visible.temporaryAccessExpiresAtElapsedRealtime)
-            assertTrue(visible.hasTemporaryAccessAt(f.now))
-            assertFalse(visible.isAccessProtectedAt(f.now))
-            assertTrue(visible.isAccessProtectedAt(grantExpiry))
-            assertEquals(lockedRow, f.storage.get(id))
-            val secureAfter = f.storage.readSecure(id)!!
-            assertArrayEquals(oldFileId, secureAfter.fileId!!)
-            assertArrayEquals(oldMetaBlob, secureAfter.metaBlob!!)
-            assertArrayEquals(oldDekWrap, secureAfter.dekWrap!!)
-            secureAfter.fileId?.fill(0)
-            secureAfter.metaBlob?.fill(0)
-            secureAfter.dekWrap?.fill(0)
+            assertTrue(f.router.setPinned(id, true))
+            val pinned = f.storage.get(id)!!
+            val pinnedSecure = f.storage.readSecure(id)!!
+            assertTrue(pinned.locked)
+            assertTrue(pinned.pinned)
+            assertEquals(before.bodyFile, pinned.bodyFile)
+            assertTrue(oldFileId.contentEquals(pinnedSecure.fileId))
+            assertTrue(oldMetaBlob.contentEquals(pinnedSecure.metaBlob))
+            assertTrue(oldWrap.contentEquals(pinnedSecure.dekWrap))
+            assertTrue(oldPreview.contentEquals(pinnedSecure.previewBlob))
+            assertEquals(
+                ClipAccessDeniedException.Reason.NO_GRANT,
+                denied { f.router.readText(id) }
+            )
+
+            assertTrue(f.router.setPinned(id, false))
+            assertFalse(f.storage.get(id)!!.pinned)
+            assertTrue(f.storage.get(id)!!.locked)
+            assertEquals(
+                ClipAccessDeniedException.Reason.NO_GRANT,
+                denied { f.router.readText(id) }
+            )
+            pinnedSecure.fileId?.fill(0); pinnedSecure.metaBlob?.fill(0)
+            pinnedSecure.dekWrap?.fill(0); pinnedSecure.previewBlob?.fill(0)
         } finally {
-            pin.fill('\u0000')
-            oldFileId.fill(0)
-            oldMetaBlob.fill(0)
-            oldDekWrap.fill(0)
-            secureBefore.fileId?.fill(0)
-            secureBefore.metaBlob?.fill(0)
-            secureBefore.dekWrap?.fill(0)
+            oldFileId.fill(0); oldMetaBlob.fill(0); oldWrap.fill(0); oldPreview.fill(0)
+            beforeSecure.fileId?.fill(0); beforeSecure.metaBlob?.fill(0)
+            beforeSecure.dekWrap?.fill(0); beforeSecure.previewBlob?.fill(0)
         }
     }
 
     @Test
-    fun temporaryGrantUsesTheAuthorityDeadlineAndExpiresWithoutRenewalOrStalePublication() {
+    fun unlockSuccessPermanentlyReencryptsBodyAndMetadataUnderVmk() {
         val f = Fixture()
         f.start()
-        val text = "temporary grant expiry boundary"
+        val text = "durable unlock"
         val id = saved(f.router.saveFromEditor(text))
         assertTrue(f.router.lockClip(id, "123456".toCharArray()))
         val lockedRow = f.storage.get(id)!!
+        val oldSecure = f.storage.readSecure(id)!!
+        val oldFileId = oldSecure.fileId!!.copyOf()
+        val oldMeta = oldSecure.metaBlob!!.copyOf()
+        val oldWrap = oldSecure.dekWrap!!.copyOf()
+        val oldBody = lockedRow.bodyFile
+        val recoveryCalls = f.recovery.createCalls
         val pin = "123456".toCharArray()
-        assertTrue(f.router.unlockClip(id, pin))
-        assertTrue(pin.all { it == '\u0000' })
-
-        val expectedDeadline = Math.addExact(f.now, ClipAccessAuthority.DEFAULT_GRANT_TTL_MILLIS)
-        val visible = f.router.snapshot().items.first { it.id == id }
-        assertTrue(visible.locked)
-        assertEquals(text, visible.preview)
-        assertEquals(expectedDeadline, visible.temporaryAccessExpiresAtElapsedRealtime)
-        val oldTicket = issued(f.router.beginAuthorizedOperation(id, ClipAccessOperation.PUBLISH_TEXT))
-
-        // القراءة وفتح metadata عدة مرات لا تمددان الموعد الأصلي للمنحة.
-        f.now = Math.addExact(f.now, 60_000L)
-        assertEquals(text, f.router.readText(id))
-        assertEquals(expectedDeadline, f.router.meta(id)!!.temporaryAccessExpiresAtElapsedRealtime)
-        assertEquals(expectedDeadline, f.router.snapshot().items.first { it.id == id }
-            .temporaryAccessExpiresAtElapsedRealtime)
-
-        // الحد الفاصل حصري: now == expiresAt يسحب المنحة ويحجب المعاينة.
-        f.now = expectedDeadline
-        assertFalse(f.authority.hasGrant(id))
-        val hidden = f.router.snapshot().items.first { it.id == id }
-        assertTrue(hidden.locked)
-        assertEquals("", hidden.preview)
-        assertEquals("", hidden.previewTail)
-        assertEquals(0, hidden.lineCount)
-        assertNull(hidden.temporaryAccessExpiresAtElapsedRealtime)
-        assertEquals(
-            ClipAccessDeniedException.Reason.NO_GRANT,
-            denied { f.router.readText(id) }
-        )
-
-        var published = false
-        assertEquals(
-            ClipAccessDeniedException.Reason.NO_GRANT,
-            denied {
-                f.router.withAuthorizedEffect(oldTicket.context, id, ClipAccessOperation.PUBLISH_TEXT) {
-                    published = true
-                }
-            }
-        )
-        assertFalse(published)
-        assertEquals(lockedRow, f.storage.get(id))
+        try {
+            assertTrue(f.router.unlockClip(id, pin))
+            assertTrue(pin.all { it == '\u0000' })
+            val unlocked = f.storage.get(id)!!
+            val currentSecure = f.storage.readSecure(id)!!
+            assertFalse(unlocked.locked)
+            assertEquals(ClipAction.UNLOCK, unlocked.lastAction)
+            assertNotEquals(oldBody, unlocked.bodyFile)
+            assertEquals(text, f.router.readText(id))
+            assertFalse(oldFileId.contentEquals(currentSecure.fileId!!))
+            assertFalse(oldMeta.contentEquals(currentSecure.metaBlob!!))
+            assertNull(currentSecure.dekWrap)
+            assertNotNull(currentSecure.previewBlob)
+            assertEquals(recoveryCalls, f.recovery.createCalls)
+            val snapshot = f.router.snapshot().items.first { it.id == id }
+            assertFalse(snapshot.locked)
+            assertEquals(text, snapshot.preview)
+            currentSecure.fileId?.fill(0)
+            currentSecure.metaBlob?.fill(0)
+            currentSecure.previewBlob?.fill(0)
+        } finally {
+            pin.fill('\u0000')
+            oldFileId.fill(0); oldMeta.fill(0); oldWrap.fill(0)
+            oldSecure.fileId?.fill(0); oldSecure.metaBlob?.fill(0)
+            oldSecure.dekWrap?.fill(0); oldSecure.previewBlob?.fill(0)
+        }
     }
 
     @Test
-    fun explicitGrantRevocationHidesPreviewAndRejectsAnAlreadyIssuedPublicationTicket() {
+    fun lockedActiveClipShowsEncryptedPreviewButBodyRemainsDeniedUntilPermanentUnlock() {
         val f = Fixture()
         f.start()
-        val text = "revoked grant must not publish"
+        val text = "protected snapshot preview"
         val id = saved(f.router.saveFromEditor(text))
         assertTrue(f.router.lockClip(id, "123456".toCharArray()))
-        val lockedRow = f.storage.get(id)!!
-        assertTrue(f.router.unlockClip(id, "123456".toCharArray()))
 
-        val before = f.router.snapshot().items.first { it.id == id }
-        assertEquals(text, before.preview)
-        assertTrue(before.locked)
-        val ticket = issued(f.router.beginAuthorizedOperation(id, ClipAccessOperation.PUBLISH_TEXT))
-
-        f.authority.revoke(id)
-
-        assertFalse(f.authority.hasGrant(id))
-        val hidden = f.router.snapshot().items.first { it.id == id }
-        assertTrue(hidden.locked)
-        assertEquals("", hidden.preview)
-        assertEquals("", hidden.previewTail)
-        assertNull(hidden.temporaryAccessExpiresAtElapsedRealtime)
+        val locked = f.router.snapshot().items.first { it.id == id }
+        assertTrue(locked.locked)
+        assertEquals(text, locked.preview)
+        assertEquals(0, locked.lineCount)
+        assertEquals(text.codePointCount(0, text.length), locked.charCount)
+        assertEquals(0L, locked.byteCount)
         assertEquals(
             ClipAccessDeniedException.Reason.NO_GRANT,
             denied { f.router.readText(id) }
         )
+        val deniedStart = f.router.beginAuthorizedOperation(id, ClipAccessOperation.PUBLISH_TEXT)
+        assertTrue(deniedStart is ClipOperationStart.Denied)
 
-        var published = false
-        assertEquals(
-            ClipAccessDeniedException.Reason.NO_GRANT,
-            denied {
-                f.router.withAuthorizedEffect(ticket.context, id, ClipAccessOperation.PUBLISH_TEXT) {
-                    published = true
-                }
-            }
-        )
-        assertFalse(published)
-        assertEquals(lockedRow, f.storage.get(id))
+        val beforeSecure = f.storage.readSecure(id)!!
+        val oldFileId = beforeSecure.fileId!!.copyOf()
+        val pin = "123456".toCharArray()
+        try {
+            assertTrue(f.router.unlockClip(id, pin))
+            assertTrue(pin.all { it == '\u0000' })
+            val current = f.storage.get(id)!!
+            val afterSecure = f.storage.readSecure(id)!!
+            assertFalse(current.locked)
+            assertFalse(oldFileId.contentEquals(afterSecure.fileId!!))
+            assertNull(afterSecure.dekWrap)
+            assertEquals(text, f.router.readText(id))
+            afterSecure.fileId?.fill(0); afterSecure.metaBlob?.fill(0)
+            afterSecure.previewBlob?.fill(0)
+        } finally {
+            pin.fill('\u0000')
+            oldFileId.fill(0)
+            beforeSecure.fileId?.fill(0); beforeSecure.metaBlob?.fill(0)
+            beforeSecure.dekWrap?.fill(0); beforeSecure.previewBlob?.fill(0)
+        }
     }
 
     @Test
-    fun changingLockedClipContentRevokesItsGrantAndRejectsThePriorTicket() {
+    fun previewProjectionNeverGrantsBodyAccessAndIsHiddenWhenVaultSessionCloses() {
         val f = Fixture()
         f.start()
-        val id = saved(f.router.saveFromEditor("before protected edit"))
+        val text = "preview projection is not a body grant"
+        val id = saved(f.router.saveFromEditor(text))
         assertTrue(f.router.lockClip(id, "123456".toCharArray()))
-        assertTrue(f.router.unlockClip(id, "123456".toCharArray()))
-        val ticket = issued(f.router.beginAuthorizedOperation(id, ClipAccessOperation.PUBLISH_TEXT))
-
-        assertEquals(UpdateResult.Updated(id), f.router.updateText(id, "after protected edit"))
-
-        assertFalse(f.authority.hasGrant(id))
-        val row = f.storage.get(id)!!
-        assertTrue(row.locked)
+        assertEquals(text, f.router.snapshot().items.first { it.id == id }.preview)
+        assertEquals(
+            ClipAccessDeniedException.Reason.NO_GRANT,
+            denied { f.router.readText(id) }
+        )
+        f.gate.current = null
         val hidden = f.router.snapshot().items.first { it.id == id }
         assertTrue(hidden.locked)
         assertEquals("", hidden.preview)
-        assertNull(hidden.temporaryAccessExpiresAtElapsedRealtime)
+        assertEquals(
+            ClipAccessDeniedException.Reason.NO_SESSION,
+            denied { f.router.readText(id) }
+        )
+    }
+
+    @Test
+    fun lockAndUnlockInvalidateOldPublicationTicketsAndOnlyFreshUnlockedTicketsPublish() {
+        val f = Fixture()
+        f.start()
+        val id = saved(f.router.saveFromEditor("ticket invalidation"))
+        val oldTicket = issued(f.router.beginAuthorizedOperation(id, ClipAccessOperation.PUBLISH_TEXT))
+        assertTrue(f.router.lockClip(id, "123456".toCharArray()))
+        var oldPublished = false
         assertEquals(
             ClipAccessDeniedException.Reason.NOT_READY,
-            denied { f.router.withAuthorizedEffect(ticket.context, id, ClipAccessOperation.PUBLISH_TEXT) { Unit } }
+            denied {
+                f.router.withAuthorizedEffect(oldTicket.context, id, ClipAccessOperation.PUBLISH_TEXT) {
+                    oldPublished = true
+                }
+            }
         )
+        assertFalse(oldPublished)
         assertEquals(
             ClipAccessDeniedException.Reason.NO_GRANT,
             denied { f.router.readText(id) }
         )
+
+        assertTrue(f.router.unlockClip(id, "123456".toCharArray()))
+        assertFalse(f.storage.get(id)!!.locked)
+        assertEquals("ticket invalidation", f.router.readText(id))
+        val fresh = issued(f.router.beginAuthorizedOperation(id, ClipAccessOperation.PUBLISH_TEXT))
+        var freshPublished = false
+        f.router.withAuthorizedEffect(fresh.context, id, ClipAccessOperation.PUBLISH_TEXT) {
+            freshPublished = true
+        }
+        assertTrue(freshPublished)
     }
 
     @Test
@@ -775,7 +754,6 @@ class ClipOperationRouterTest {
         }
         assertEquals(before, f.storage.get(id))
         assertArrayEquals(oldWrap, f.storage.readSecure(id)!!.dekWrap!!)
-        assertFalse(f.authority.hasGrant(id))
         assertTrue(pin.all { it == '\u0000' })
         oldSecure.fileId?.fill(0); oldSecure.metaBlob?.fill(0); oldSecure.dekWrap?.fill(0)
         oldWrap.fill(0)
@@ -797,7 +775,6 @@ class ClipOperationRouterTest {
         assertFalse(f.router.unlockClip(id, missingPin))
         assertEquals(2, f.gate.pinProofCalls)
         assertTrue(missingPin.all { it == '\u0000' })
-        assertFalse(f.authority.hasGrant(id))
     }
 
     @Test
@@ -812,7 +789,6 @@ class ClipOperationRouterTest {
             ClipAccessDeniedException.Reason.NO_SESSION,
             denied { f.router.unlockClip(id, pin) }
         )
-        assertFalse(f.authority.hasGrant(id))
         assertTrue(pin.all { it == '\u0000' })
     }
 
@@ -828,24 +804,21 @@ class ClipOperationRouterTest {
             ClipAccessDeniedException.Reason.NO_SESSION,
             denied { f.router.unlockClip(id, pin) }
         )
-        assertFalse(f.authority.hasGrant(id))
         assertTrue(pin.all { it == '\u0000' })
     }
 
     @Test
-    fun secondUnlockReplacesGrantAndClosesPreviousClipKeys() {
+    fun permanentLockTransitionClosesPreviouslyIssuedVmkClipKeys() {
         val f = Fixture()
         f.start()
-        val id = saved(f.router.saveFromEditor("replace grant"))
-        assertTrue(f.router.lockClip(id, "123456".toCharArray()))
-        assertTrue(f.router.unlockClip(id, "123456".toCharArray()))
+        val id = saved(f.router.saveFromEditor("key revocation on permanent lock"))
         val oldKeys = f.authority.openKeys(f.storage.get(id)!!, session)
         assertTrue(oldKeys.isValid())
-        assertTrue(f.router.unlockClip(id, "123456".toCharArray()))
+        assertTrue(f.router.lockClip(id, "123456".toCharArray()))
         assertFalse(oldKeys.isValid())
         try {
             oldKeys.wrapper.wrap(ByteArray(32) { 1 }, "aad".toByteArray())
-            fail("replacement must wipe keys issued by previous grant")
+            fail("permanent lock must close existing VMK keys for this clip")
         } catch (_: Exception) {
             // expected
         }

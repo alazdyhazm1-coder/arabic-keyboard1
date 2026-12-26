@@ -3,6 +3,7 @@ package com.arabicsmart.keyboard
 import com.arabicsmart.keyboard.clip.UnicodeText
 import com.arabicsmart.keyboard.clip.NewRow
 import com.arabicsmart.keyboard.clip.ClipLimits
+import com.arabicsmart.keyboard.clip.ClipMeta
 import com.arabicsmart.keyboard.clip.BodyFormat
 import com.arabicsmart.keyboard.clip.ClipAccessAuthority
 import com.arabicsmart.keyboard.vault.VaultSessionAccessToken
@@ -97,6 +98,93 @@ private class FakeClipVaultAccessGuard : ClipVaultAccessGuard {
     }
 }
 
+
+/** ذاكرة اختبارية تحتفظ بعمود إسقاط المعاينة المشفر وتنفّذ عمليات انتقاله الذرية. */
+internal class PreviewMemorySecureStorage(
+    private val backing: MemorySecureStorage = MemorySecureStorage()
+) : com.arabicsmart.keyboard.clip.ClipStorage by backing,
+    com.arabicsmart.keyboard.clip.SecureRowStorage by backing,
+    com.arabicsmart.keyboard.clip.ClipMigrationMaintenance by backing {
+
+    private val previews = HashMap<Long, ByteArray>()
+
+    override fun readSecure(id: Long): com.arabicsmart.keyboard.clip.SecureRow? {
+        val row = backing.readSecure(id) ?: return null
+        return com.arabicsmart.keyboard.clip.SecureRow(row.fileId, row.metaBlob, row.dekWrap, previews[id]?.copyOf())
+    }
+
+    override fun activateCreateWithPreview(
+        id: Long, metaBlob: ByteArray, dekWrap: ByteArray?, previewBlob: ByteArray
+    ): Boolean {
+        val ok = backing.activateCreate(id, metaBlob, dekWrap)
+        if (ok) previews[id] = previewBlob.copyOf()
+        return ok
+    }
+
+    override fun activateMigrationWithPreview(id: Long, metaBlob: ByteArray, previewBlob: ByteArray): Boolean {
+        val ok = backing.activateMigration(id, metaBlob)
+        if (ok) previews[id] = previewBlob.copyOf()
+        return ok
+    }
+
+    override fun replaceActiveContentWithPreview(
+        id: Long, expectedBodyFile: String, newBodyFile: String, newFileId: ByteArray,
+        metaBlob: ByteArray, previewBlob: ByteArray
+    ): Boolean {
+        val ok = backing.replaceActiveContent(id, expectedBodyFile, newBodyFile, newFileId, metaBlob)
+        if (ok) previews[id] = previewBlob.copyOf()
+        return ok
+    }
+
+    override fun replaceActiveContentAndLockWithPreview(
+        id: Long, expectedBodyFile: String, expectedFileId: ByteArray, newBodyFile: String,
+        newFileId: ByteArray, metaBlob: ByteArray, dekWrap: ByteArray,
+        previewBlob: ByteArray, actionAt: Long
+    ): Boolean {
+        val ok = backing.replaceActiveContentAndLock(id, expectedBodyFile, expectedFileId, newBodyFile, newFileId, metaBlob, dekWrap)
+        if (ok) {
+            previews[id] = previewBlob.copyOf()
+            backing.recordAction(id, com.arabicsmart.keyboard.clip.ClipAction.LOCK, actionAt)
+        }
+        return ok
+    }
+
+    override fun replaceActiveContentAndUnlock(
+        id: Long, expectedBodyFile: String, expectedFileId: ByteArray, newBodyFile: String,
+        newFileId: ByteArray, metaBlob: ByteArray, previewBlob: ByteArray, actionAt: Long
+    ): Boolean {
+        val before = backing.getIncludingHidden(id) ?: return false
+        val secure = backing.readSecure(id) ?: return false
+        try {
+            if (!before.locked || before.bodyFile != expectedBodyFile ||
+                secure.fileId?.contentEquals(expectedFileId) != true || secure.dekWrap == null
+            ) return false
+            val ok = backing.replaceActiveContent(id, expectedBodyFile, newBodyFile, newFileId, metaBlob)
+            if (ok && backing.setLockedAndWrap(id, false, null)) {
+                previews[id] = previewBlob.copyOf()
+                backing.recordAction(id, com.arabicsmart.keyboard.clip.ClipAction.UNLOCK, actionAt)
+                return true
+            }
+            return false
+        } finally {
+            secure.fileId?.fill(0)
+            secure.metaBlob?.fill(0)
+            secure.dekWrap?.fill(0)
+            secure.previewBlob?.fill(0)
+        }
+    }
+
+    override fun updatePreviewBlob(id: Long, expectedFileId: ByteArray, previewBlob: ByteArray): Boolean {
+        val meta = backing.getIncludingHidden(id) ?: return false
+        val secure = backing.readSecure(id) ?: return false
+        if (meta.storageState != com.arabicsmart.keyboard.clip.StorageState.ACTIVE || meta.locked ||
+            secure.fileId?.contentEquals(expectedFileId) != true || previews.containsKey(id)
+        ) return false
+        previews[id] = previewBlob.copyOf()
+        return true
+    }
+}
+
 class SecureClipRepositoryTest {
 
     @get:Rule
@@ -117,17 +205,13 @@ class SecureClipRepositoryTest {
     private inner class Fixture {
         val root: File = tmp.newFolder()
         var now: Long = System.currentTimeMillis()
-        val storage = MemorySecureStorage()
+        val storage = PreviewMemorySecureStorage()
         val legacyBodies = ClipBodyFiles(root)
         val enc = EncryptedBodyFiles(root)
         val guard = FakeClipVaultAccessGuard().also { it.current = session }
         val authority = ClipAccessAuthority({ now }, guard, storage)
 
-        fun grantLocked(id: Long, dek: ByteArray) {
-            val context = authority.issueUnlockContext(id, session)
-                ?: throw AssertionError("locked row did not produce an unlock context")
-            authority.grantLocked(context, id, dek)
-        }
+
         private val hasher = ClipHasher(ByteArray(32) { 3 })
         val legacyRepo = ClipRepository(storage, legacyBodies, { hasher.hash(it) }, { now }, authority, enc)
 
@@ -199,6 +283,99 @@ class SecureClipRepositoryTest {
         return repository to authority
     }
 
+    private data class UnlockFixture(
+        val repository: SecureClipRepository,
+        val authority: ClipAccessAuthority,
+        val id: Long,
+        val pinWrapKey: ByteArray
+    )
+
+    private data class UnlockFailureSnapshot(
+        val meta: ClipMeta,
+        val fileId: ByteArray?,
+        val metaBlob: ByteArray?,
+        val dekWrap: ByteArray?,
+        val previewBlob: ByteArray?,
+        val bodyDigest: ByteArray,
+        val finalFiles: Set<String>
+    )
+
+    private fun lockedFixtureForUnlock(f: Fixture, live: VaultSession, text: String): UnlockFixture {
+        val (repository, authority) = guardedSecure(f, live)
+        val id = saved(repository.createClip(text, live))
+        val editTicket = repository.beginAuthorizedOperation(
+            id, ClipAccessOperation.EDIT, live
+        ) as ClipOperationStart.Issued
+        val dek = key32()
+        val pinWrapKey = key32()
+        val wrap = ClipDekEnvelope.create(
+            dek,
+            pinWrapKey,
+            KeyPairGenerator.getInstance("RSA").apply { initialize(2048) }.generateKeyPair().public,
+            live.vaultId,
+            id
+        )
+        try {
+            assertTrue(repository.lockActiveClip(id, live, editTicket.context, LockMaterial(dek, wrap)))
+        } finally {
+            dek.fill(0)
+            wrap.fill(0)
+        }
+        return UnlockFixture(repository, authority, id, pinWrapKey)
+    }
+
+    private fun snapshotUnlockFailure(f: Fixture, id: Long): UnlockFailureSnapshot {
+        val meta = f.storage.get(id)!!.copy()
+        val row = f.storage.readSecure(id)!!
+        val snapshot = UnlockFailureSnapshot(
+            meta = meta,
+            fileId = row.fileId?.copyOf(),
+            metaBlob = row.metaBlob?.copyOf(),
+            dekWrap = row.dekWrap?.copyOf(),
+            previewBlob = row.previewBlob?.copyOf(),
+            bodyDigest = java.security.MessageDigest.getInstance("SHA-256")
+                .digest(File(f.root, "enc/${meta.bodyFile}").readBytes()),
+            finalFiles = f.encFiles().map { it.name }.toSet()
+        )
+        row.fileId?.fill(0)
+        row.metaBlob?.fill(0)
+        row.dekWrap?.fill(0)
+        row.previewBlob?.fill(0)
+        return snapshot
+    }
+
+    private fun assertUnlockFailureSnapshot(f: Fixture, id: Long, expected: UnlockFailureSnapshot) {
+        assertEquals("complete ClipMeta row changed", expected.meta, f.storage.get(id))
+        val row = f.storage.readSecure(id)!!
+        fun sameBytes(left: ByteArray?, right: ByteArray?): Boolean =
+            if (left == null) right == null else right != null && left.contentEquals(right)
+        try {
+            assertTrue("file_id changed", sameBytes(expected.fileId, row.fileId))
+            assertTrue("meta_blob changed", sameBytes(expected.metaBlob, row.metaBlob))
+            assertTrue("dek_wrap changed", sameBytes(expected.dekWrap, row.dekWrap))
+            assertTrue("preview_blob changed", sameBytes(expected.previewBlob, row.previewBlob))
+        } finally {
+            row.fileId?.fill(0)
+            row.metaBlob?.fill(0)
+            row.dekWrap?.fill(0)
+            row.previewBlob?.fill(0)
+        }
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+            .digest(File(f.root, "enc/${expected.meta.bodyFile}").readBytes())
+        assertTrue("old body bytes changed", expected.bodyDigest.contentEquals(digest))
+        assertEquals("new final body files remain", expected.finalFiles, f.encFiles().map { it.name }.toSet())
+        assertTrue("temporary body files remain", f.tmpFiles().isEmpty())
+        assertTrue("old body disappeared", f.enc.exists(expected.meta.bodyFile))
+    }
+
+    private fun wipeUnlockFailureSnapshot(snapshot: UnlockFailureSnapshot) {
+        snapshot.fileId?.fill(0)
+        snapshot.metaBlob?.fill(0)
+        snapshot.dekWrap?.fill(0)
+        snapshot.previewBlob?.fill(0)
+        snapshot.bodyDigest.fill(0)
+    }
+
     private fun validDekWrap(dek: ByteArray, activeSession: VaultSession, clipId: Long): ByteArray {
         val pair = KeyPairGenerator.getInstance("RSA").apply { initialize(2048) }.generateKeyPair()
         val pinWrapKey = key32()
@@ -206,6 +383,54 @@ class SecureClipRepositoryTest {
             ClipDekEnvelope.create(dek, pinWrapKey, pair.public, activeSession.vaultId, clipId)
         } finally {
             pinWrapKey.fill(0)
+        }
+    }
+
+    @Test
+    fun unlockFailuresAtPreCommitFileStepsPreserveTheWholeLockedRowAndNeverGrantAccess() {
+        val f = Fixture()
+        val live = newSession()
+        val prepared = lockedFixtureForUnlock(f, live, "unit unlock failure snapshot")
+        val snapshot = snapshotUnlockFailure(f, prepared.id)
+        val points = listOf(
+            SecurePoints.UNLOCK_AFTER_TEMP_WRITE,
+            SecurePoints.UNLOCK_AFTER_COMMIT,
+            SecurePoints.UNLOCK_AFTER_VERIFY
+        )
+
+        try {
+            for (point in points) {
+                val repository = SecureClipRepository(
+                    f.storage, f.storage, f.legacyBodies, f.enc, prepared.authority,
+                    { ClipHasher(ByteArray(32) { 3 }).hash(it) }, { f.now }, random,
+                    StepHook { reached ->
+                        if (reached == point) throw IllegalStateException("injected $point")
+                    }
+                )
+                val context = repository.beginUnlockContext(prepared.id, live)
+                    ?: fail("unlock context missing at $point")
+                val vaultId = live.vaultId.copyOf()
+                try {
+                    assertFalse(
+                        "failure at $point must leave the clip locked",
+                        repository.unlockClip(prepared.id, context, live, vaultId, prepared.pinWrapKey)
+                    )
+                } finally {
+                    vaultId.fill(0)
+                }
+
+                assertUnlockFailureSnapshot(f, prepared.id, snapshot)
+                try {
+                    repository.readText(prepared.id, live)
+                    fail("failed unlock must not authorize a body read")
+                } catch (error: ClipAccessDeniedException) {
+                    assertEquals(ClipAccessDeniedException.Reason.NO_GRANT, error.reason)
+                }
+            }
+        } finally {
+            prepared.pinWrapKey.fill(0)
+            wipeUnlockFailureSnapshot(snapshot)
+            live.close()
         }
     }
 
@@ -504,151 +729,6 @@ class SecureClipRepositoryTest {
     private fun lockMaterial(dek: ByteArray) = LockMaterial(dek, ByteArray(60) { 9 })
 
     @Test
-    fun vmkAloneCannotOpenALockedClipAndTheListHidesIt() {
-        val f = Fixture()
-        val dek = key32()
-        val id = saved(f.secure().createClip("locked MARKER-L", session, lockMaterial(dek)))
-        val meta = f.storage.get(id)!!
-
-        assertTrue(meta.locked)
-        assertEquals(ClipAccessDeniedException.Reason.NO_GRANT, denied { f.secure().readText(id, session) })
-        assertEquals(ClipAccessDeniedException.Reason.NO_GRANT, denied { f.secure().openBody(id, session) })
-
-        val view = f.secure().list(session).single()
-
-        assertEquals(SecureClipView.Status.HIDDEN_LOCKED, view.status)
-        assertNull(view.content)
-
-        // مفتاح غرض البيانات الوصفية من VMK لا يفك بيانات المقطع المقفل.
-        val secure = f.storage.readSecure(id)!!
-
-        failsIo { ClipMetaCodec.open(secure.metaBlob!!, session.purposeKey(KeyPurpose.METADATA), id, secure.fileId!!) }
-        assertFalse(anyFileContains(f.root, "MARKER-L"))
-    }
-
-    @Test
-    fun aGrantIsScopedToItsClipAndOtherLockedClipsStayClosed() {
-        val f = Fixture()
-        val dekA = key32()
-        val dekB = key32()
-        val a = saved(f.secure().createClip("locked A", session, lockMaterial(dekA)))
-        val b = saved(f.secure().createClip("locked B", session, lockMaterial(dekB)))
-
-        f.grantLocked(a, dekA)
-
-        assertEquals("locked A", f.secure().readText(a, session))
-        assertEquals(ClipAccessDeniedException.Reason.NO_GRANT, denied { f.secure().readText(b, session) })
-
-        val statuses = f.secure().list(session).associate { it.meta.id to it.status }
-
-        assertEquals(SecureClipView.Status.VISIBLE, statuses[a])
-        assertEquals(SecureClipView.Status.HIDDEN_LOCKED, statuses[b])
-
-        // DEK مقطع آخر لا يفتح هذا المقطع حتى لو مُنح باسمه.
-        f.grantLocked(b, dekA)
-
-        failsIo { f.secure().readText(b, session) }
-    }
-
-    @Test
-    fun aGrantExpiresIsRevokedAndRevokedForAllOnGlobalLock() {
-        val f = Fixture()
-        val dek = key32()
-        val id = saved(f.secure().createClip("short lived", session, lockMaterial(dek)))
-
-        f.grantLocked(id, dek)
-        assertEquals("short lived", f.secure().readText(id, session))
-
-        f.now += ClipAccessAuthority.DEFAULT_GRANT_TTL_MILLIS
-
-        assertFalse(f.authority.hasGrant(id))
-        denied { f.secure().readText(id, session) }
-
-        f.grantLocked(id, dek)
-        f.authority.revoke(id)
-        denied { f.secure().readText(id, session) }
-
-        f.grantLocked(id, dek)
-        f.authority.revokeAll()
-        denied { f.secure().readText(id, session) }
-    }
-
-    @Test
-    fun revokingTheGrantStopsAnAlreadyOpenSource() {
-        val f = Fixture()
-        val dek = key32()
-        val id = saved(f.secure().createClip("y".repeat(40_000), session, lockMaterial(dek)))
-
-        f.grantLocked(id, dek)
-
-        val source = f.secure().openBody(id, session)!!
-
-        source.read(0L, ByteArray(10), 0, 10)
-        f.authority.revoke(id)
-
-        failsIo { source.read(20_000L, ByteArray(10), 0, 10) }
-        source.close()
-    }
-
-    @Test
-    fun deletionNeverBypassesLockedClipsIndividuallyOrInBulk() {
-        val f = Fixture()
-        val dek = key32()
-        val normal = saved(f.secure().createClip("normal", session))
-        val locked = saved(f.secure().createClip("locked", session, lockMaterial(dek)))
-        val repo = f.secure()
-
-        assertEquals(ClipAccessDeniedException.Reason.NO_GRANT, denied { repo.delete(locked) })
-
-        val report: DeleteReport = repo.deleteUnpinned(session)
-
-        assertEquals(listOf(normal), report.deleted)
-        assertEquals(1, report.skippedLocked)
-        assertNotNull(f.storage.get(locked))
-        assertEquals(1, f.encFiles().size)
-
-        f.grantLocked(locked, dek)
-        repo.delete(locked)
-
-        assertNull(f.storage.get(locked))
-        assertTrue(f.encFiles().isEmpty())
-    }
-
-    @Test
-    fun theLegacyRepositoryAlsoRefusesEveryOperationOnLockedClipsWithoutAGrant() {
-        val f = Fixture()
-        val dek = key32()
-        val normal = saved(f.secure().createClip("normal", session))
-        val locked = saved(f.secure().createClip("locked", session, lockMaterial(dek)))
-        val repo = f.legacyRepo
-
-        assertFalse(repo.setPinned(locked, true))
-        assertFalse(repo.recordAction(locked, ClipAction.COPY))
-        assertEquals(UpdateResult.Failed, repo.updateText(locked, "changed"))
-        assertNull(repo.readText(locked))
-        assertNull(repo.openBody(locked))
-
-        repo.delete(locked)
-
-        assertNotNull(f.storage.get(locked))
-
-        val bulk = repo.deleteManyReport(listOf(normal, locked))
-
-        assertEquals(listOf(normal), bulk.deleted)
-        assertEquals(1, bulk.skippedLocked)
-
-        repo.clearAll()
-
-        assertNotNull(f.storage.get(locked))
-        assertEquals(1, f.encFiles().size)
-
-        f.grantLocked(locked, dek)
-
-        assertTrue(repo.setPinned(locked, true))
-        assertTrue(repo.recordAction(locked, ClipAction.COPY))
-    }
-
-    @Test
     fun anEncryptedClipIsNeverReadOrRewrittenThroughTheLegacyPath() {
         val f = Fixture()
         val id = saved(f.secure().createClip("encrypted body", session))
@@ -657,37 +737,6 @@ class SecureClipRepositoryTest {
         assertNull(f.legacyRepo.openBody(id))
         assertEquals(UpdateResult.Failed, f.legacyRepo.updateText(id, "x"))
         assertEquals("encrypted body", f.secure().readText(id, session))
-    }
-
-    @Test
-    fun aGrantWithoutSessionOrSessionWithoutGrantNeverSubstitutesForTheOther() {
-        val f = Fixture()
-        val dek = key32()
-        val normal = saved(f.secure().createClip("normal", session))
-        val locked = saved(f.secure().createClip("locked", session, lockMaterial(dek)))
-
-        f.grantLocked(locked, dek)
-
-        // التصريح لا يفتح مقطعًا غير مقفل، ولا يعوّض غياب الجلسة له.
-        assertEquals(ClipAccessDeniedException.Reason.NO_SESSION, denied { f.secure().readText(normal, null) })
-        // المقطع المقفل لا يحتاج جلسة VMK (مفتاحه DEK) لكنه يحتاج تصريحًا.
-        assertEquals("locked", f.secure().readText(locked, null))
-    }
-
-    @Test
-    fun grantValidationRejectsBadMaterialAndUsesCentralDefaultLifetime() {
-        val f = Fixture()
-        val dek = key32()
-        val id = saved(f.secure().createClip("grant validation", session, lockMaterial(dek)))
-        val context = f.authority.issueUnlockContext(id, session)!!
-        try {
-            f.authority.grantLocked(context, id, ByteArray(16))
-            fail("expected IllegalArgumentException")
-        } catch (e: IllegalArgumentException) {
-            // DEK length is rejected before the grant is installed.
-        }
-        assertEquals(300_000L, ClipAccessAuthority.DEFAULT_GRANT_TTL_MILLIS)
-        assertFalse(f.authority.hasGrant(id))
     }
 
     @Test
@@ -727,8 +776,9 @@ class SecureClipRepositoryTest {
         assertEquals(before.updatedAt, after.updatedAt)
         assertEquals(before.pinned, after.pinned)
         assertEquals(before.pinPos, after.pinPos)
-        assertEquals(before.lastAction, after.lastAction)
-        assertEquals(before.lastActionAt, after.lastActionAt)
+        assertEquals(ClipAction.LOCK, after.lastAction)
+        assertEquals(ClipOrdering.nextActionStamp(7_777L, f.now), after.lastActionAt)
+        assertNotNull(newSecure.previewBlob)
         assertNotEquals(oldBody, after.bodyFile)
         assertNotEquals(before.fileIdHex, after.fileIdHex)
         assertTrue(wrap.contentEquals(newSecure.dekWrap))
@@ -767,9 +817,12 @@ class SecureClipRepositoryTest {
 
         oldSecure.fileId?.fill(0)
         oldSecure.metaBlob?.fill(0)
+        oldSecure.dekWrap?.fill(0)
+        oldSecure.previewBlob?.fill(0)
         newSecure.fileId?.fill(0)
         newSecure.metaBlob?.fill(0)
         newSecure.dekWrap?.fill(0)
+        newSecure.previewBlob?.fill(0)
         dek.fill(0)
         wrap.fill(0)
         live.close()

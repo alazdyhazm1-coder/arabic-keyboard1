@@ -51,7 +51,7 @@ class ClipVaultLifecycleBindingTest {
     }
 
     @Test
-    fun lockingRevokesEveryClipGrantAndUsesOnlyTheStateCallbackForRefresh() {
+    fun lockingRevokesTrackedClipKeysAndUsesOnlyTheStateCallbackForRefresh() {
         val session = VaultSession(ByteArray(32) { 3 }, ByteArray(16) { 4 })
         val guard = TestVaultGuard(session)
         val meta = ClipMeta(
@@ -59,14 +59,13 @@ class ClipVaultLifecycleBindingTest {
             storageState = StorageState.ACTIVE,
             pendingKind = PendingKind.NONE,
             formatVersion = BodyFormat.ENCRYPTED_V1,
-            locked = true
+            locked = false
         )
         val authority = ClipAccessAuthority({ 1_000L }, guard) { id ->
             meta.takeIf { it.id == id }
         }
-        val dek = ByteArray(32) { it.toByte() }
-        val context = authority.issueUnlockContext(meta.id, session)!!
-        authority.grantLocked(context, meta.id, dek)
+        val keys = authority.openKeys(meta, session)
+        assertTrue(keys.isValid())
 
         var lockListener: (() -> Unit)? = null
         var stateListener: (() -> Unit)? = null
@@ -79,22 +78,19 @@ class ClipVaultLifecycleBindingTest {
             authority = authority,
             onVaultLocked = {
                 lockNotifications++
-                assertFalse(authority.hasGrant(41L))
+                assertFalse(keys.isValid())
             },
-            onStateChanged = {
-                refreshes++
-                if (refreshes == 1) assertFalse(authority.hasGrant(41L))
-            }
+            onStateChanged = { refreshes++ }
         ).attach()
 
-        assertTrue(authority.hasGrant(41L))
         lockListener!!.invoke()
-
-        assertFalse(authority.hasGrant(41L))
+        assertFalse(keys.isValid())
         assertEquals(1, lockNotifications)
         assertEquals(0, refreshes)
         stateListener!!.invoke()
         assertEquals(1, refreshes)
-        assertTrue(dek.any { it != 0.toByte() })
+        session.close()
     }
+
+
 }

@@ -1,7 +1,7 @@
 package com.arabicsmart.keyboard.clip
 
 /** حقول ثنائية خاصة بالصف المشفر (لا تُحمَّل مع [ClipMeta] كي لا تدخل مقارنات data class). */
-class SecureRow(val fileId: ByteArray?, val metaBlob: ByteArray?, val dekWrap: ByteArray?)
+class SecureRow(val fileId: ByteArray?, val metaBlob: ByteArray?, val dekWrap: ByteArray?, val previewBlob: ByteArray? = null)
 
 /**
  * عمليات مخطط الإصدار 3 فوق [ClipStorage]. كل عملية قصيرة (تُستدعى داخل معاملة قصيرة من المستدعي،
@@ -21,11 +21,19 @@ interface SecureRowStorage {
     /** PENDING/إنشاء ← ACTIVE: يكتب البيانات الوصفية المشفرة (وغلاف DEK للمقفل). */
     fun activateCreate(id: Long, metaBlob: ByteArray, dekWrap: ByteArray?): Boolean
 
+    /** اعتماد الإنشاء مع إسقاط المعاينة المشفر في المعاملة نفسها. */
+    fun activateCreateWithPreview(id: Long, metaBlob: ByteArray, dekWrap: ByteArray?, previewBlob: ByteArray): Boolean =
+        activateCreate(id, metaBlob, dekWrap)
+
     /** LEGACY ← PENDING/ترحيل: يسجّل المصدر القديم والوجهة المقصودة ومعرّف الملف. المصدر يبقى معروضًا. */
     fun beginMigration(id: Long, fileId: ByteArray, srcName: String, destName: String): Boolean
 
     /** PENDING/ترحيل ← ACTIVE: body_file = الوجهة، التنسيق مشفر، الأعمدة الصريحة تُفرَّغ. */
     fun activateMigration(id: Long, metaBlob: ByteArray): Boolean
+
+    /** اعتماد الترحيل مع إسقاط المعاينة المشفر في المعاملة نفسها. */
+    fun activateMigrationWithPreview(id: Long, metaBlob: ByteArray, previewBlob: ByteArray): Boolean =
+        activateMigration(id, metaBlob)
 
     /** PENDING/ترحيل ← LEGACY (إجهاض آمن): الأعمدة الصريحة وbody_file القديم لم تُمس. */
     fun abortMigration(id: Long): Boolean
@@ -49,6 +57,11 @@ interface SecureRowStorage {
         metaBlob: ByteArray
     ): Boolean = false
 
+    fun replaceActiveContentWithPreview(
+        id: Long, expectedBodyFile: String, newBodyFile: String, newFileId: ByteArray,
+        metaBlob: ByteArray, previewBlob: ByteArray
+    ): Boolean = replaceActiveContent(id, expectedBodyFile, newBodyFile, newFileId, metaBlob)
+
     /** انتقال ACTIVE غير المقفل إلى ACTIVE مقفل بتبديل مشروط واحد. */
     fun replaceActiveContentAndLock(
         id: Long,
@@ -59,4 +72,21 @@ interface SecureRowStorage {
         metaBlob: ByteArray,
         dekWrap: ByteArray
     ): Boolean = false
+
+    fun replaceActiveContentAndLockWithPreview(
+        id: Long, expectedBodyFile: String, expectedFileId: ByteArray, newBodyFile: String,
+        newFileId: ByteArray, metaBlob: ByteArray, dekWrap: ByteArray, previewBlob: ByteArray,
+        actionAt: Long
+    ): Boolean = replaceActiveContentAndLock(
+        id, expectedBodyFile, expectedFileId, newBodyFile, newFileId, metaBlob, dekWrap
+    )
+
+    /** ACTIVE مقفل ← ACTIVE مفتوح: تبديل الجسم والبيانات وإسقاط المعاينة ومسح الغلاف ذريًا. */
+    fun replaceActiveContentAndUnlock(
+        id: Long, expectedBodyFile: String, expectedFileId: ByteArray, newBodyFile: String,
+        newFileId: ByteArray, metaBlob: ByteArray, previewBlob: ByteArray, actionAt: Long
+    ): Boolean = false
+
+    /** ترقية إسقاط معاينة لصف v4 مفتوح دون الوصول إلى DEK. */
+    fun updatePreviewBlob(id: Long, expectedFileId: ByteArray, previewBlob: ByteArray): Boolean = false
 }

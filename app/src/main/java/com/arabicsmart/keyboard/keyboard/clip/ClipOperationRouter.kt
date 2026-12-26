@@ -257,7 +257,7 @@ internal class ClipOperationRouter(
             is SecureUpdateResult.Failed -> UpdateResult.Failed
         }
 
-    /** فتح مؤقت لمقطع ACTIVE مقفل عبر إثبات PIN، بلا تغيير دائم في الصف. */
+    /** فتح دائم لمقطع ACTIVE مقفل: إعادة تشفيره من DEK إلى VMK بعد إثبات PIN. */
     override fun unlockClip(id: Long, pin: CharArray): Boolean {
         try {
             val session = gate.session()
@@ -272,7 +272,7 @@ internal class ClipOperationRouter(
                     if (!MessageDigest.isEqual(vaultId, expectedVaultId)) {
                         throw VaultException(VaultError.ENVELOPE_CORRUPT, "PIN proof belongs to a different vault")
                     }
-                    secure.unlockClip(id, context, vaultId, pinWrapKey)
+                    secure.unlockClip(id, context, session, vaultId, pinWrapKey)
                 }
             } finally {
                 expectedVaultId.fill(0)
@@ -362,8 +362,17 @@ internal class ClipOperationRouter(
     override fun recordAction(id: Long, action: Int): Boolean =
         organizable(id) { legacy.recordAction(id, action) }
 
-    override fun setPinned(id: Long, pinned: Boolean): Boolean =
-        organizable(id) { legacy.setPinned(id, pinned) }
+    override fun setPinned(id: Long, pinned: Boolean): Boolean {
+        val current = storage.get(id) ?: return false
+        if (current.storageState == StorageState.ACTIVE && current.locked) {
+            return try {
+                legacy.setPinnedLockedMetadata(id, pinned, gate.session())
+            } catch (_: ClipAccessDeniedException) {
+                false
+            }
+        }
+        return organizable(id) { legacy.setPinned(id, pinned) }
+    }
 
     // ---------------- الحذف ----------------
 

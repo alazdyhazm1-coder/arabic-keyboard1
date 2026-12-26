@@ -26,26 +26,13 @@ data class ClipMeta(
     val formatVersion: Int = BodyFormat.LEGACY_UTF8,
     /** معرّف الملف المشفر (16 بايتًا) بصيغة hex، أو null. */
     val fileIdHex: String? = null,
-    /** مقطع مقفل فرديًا (محتواه ومعاينته لا يُفكّان بـVMK وحده). */
+    /** مقطع مقفل فرديًا؛ الجسم والبيانات الوصفية تحت DEK، وإسقاط المعاينة مستقل بمفتاح مشتق من VMK لغرض منفصل. */
     val locked: Boolean = false,
     /** مصدر الترحيل القديم لعملية ترحيل معلقة. */
     val pendingSource: String? = null,
     /** الوجهة المشفرة المقصودة لعملية معلقة. */
     val pendingDest: String? = null,
-    /**
-     * موعد انتهاء منحة الوصول الفردية وفق SystemClock.elapsedRealtime.
-     * إسقاط مؤقت للواجهة فقط؛ لا يدخل في مخطط SQLite ولا البيانات الوصفية المحفوظة.
-     */
-    val temporaryAccessExpiresAtElapsedRealtime: Long? = null
-) {
-    /** منحة حية للمقطع نفسه؛ تقارن بساعة السلطة ولا تُجدد عبر القراءة. */
-    fun hasTemporaryAccessAt(nowElapsedRealtime: Long): Boolean =
-        locked && temporaryAccessExpiresAtElapsedRealtime?.let { nowElapsedRealtime < it } == true
-
-    /** حالة الحماية الفعلية لهذا السجل في لحظة العرض. */
-    fun isAccessProtectedAt(nowElapsedRealtime: Long): Boolean =
-        locked && !hasTemporaryAccessAt(nowElapsedRealtime)
-}
+)
 
 /** أنواع آخر إجراء (قيم مخزّنة في العمود last_action؛ لا تُغيَّر أرقامها). */
 object ClipAction {
@@ -67,15 +54,19 @@ object ClipAction {
     /** إلغاء تثبيت مقطع أقدم: أول موضع بعد المثبتات ودبوس مشطوب، ولا يدخل سطر الحداثة. */
     const val UNPIN_OLD = 7
 
+    /** أحداث الحماية الدائمة؛ قيم جديدة دون المساس بالقيم المخزنة 0–7. */
+    const val LOCK = 8
+    const val UNLOCK = 9
+
     /** الأنواع التي يسجلها النسخ/اللصق/التعديل/المشاركة عبر ClipRepository.recordAction. */
-    fun isValid(action: Int): Boolean = action in COPY..SHARE
+    fun isValid(action: Int): Boolean = action in COPY..SHARE || action == LOCK || action == UNLOCK
 
     fun isPinFamily(action: Int): Boolean = action == PIN || action == UNPIN_RECENT || action == UNPIN_OLD
 
     /** هل يصلح هذا النوع لأن يكون صاحب سطر الحداثة؟ (إلغاء تثبيت مقطع أقدم لا يصلح.) */
     fun isRecencyEligible(action: Int): Boolean =
         action == COPY || action == PASTE || action == EDIT || action == SHARE ||
-            action == PIN || action == UNPIN_RECENT
+            action == PIN || action == UNPIN_RECENT || action == LOCK || action == UNLOCK
 }
 
 /** صف جديد يُدرج في القاعدة بعد وجود ملف نصه النهائي. */

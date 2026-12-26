@@ -6,7 +6,6 @@ import android.content.Context
 import android.content.Intent
 import android.os.Handler
 import android.os.Looper
-import android.os.SystemClock
 import android.graphics.drawable.GradientDrawable
 import android.text.Selection
 import android.text.Spannable
@@ -54,8 +53,7 @@ class ClipViewerPanel(
         class Ready(
             val index: ClipLineIndex,
             val metaLines: Int,
-            val metaBytes: Long,
-            val temporaryAccessExpiresAtElapsedRealtime: Long?
+            val metaBytes: Long
         ) : OpenOutcome()
         object TooManyLines : OpenOutcome()
         object Missing : OpenOutcome()
@@ -77,8 +75,6 @@ class ClipViewerPanel(
 
     private var restoreState: ViewerState? = restore
     private var disposed = false
-    private var temporaryAccessExpiresAtElapsedRealtime: Long? = null
-    private var grantExpiryRunnable: Runnable? = null
     private val changeListener: () -> Unit = {
         if (!disposed) revalidateAccessOnResume()
     }
@@ -144,12 +140,10 @@ class ClipViewerPanel(
         }
 
         disposed = true
-        clearGrantExpiryTimer()
         manager.removeVaultLockListener(vaultLockListener)
         manager.removeChangeListener(changeListener)
         viewGate.cancelAll()
         actionGate.cancelAll()
-        temporaryAccessExpiresAtElapsedRealtime = null
         currentText = ""
         currentBatch = null
         index = null
@@ -166,69 +160,17 @@ class ClipViewerPanel(
         }
     }
 
-    /** إعادة التحقق من التذكرة نفسها عند عودة العارض أو تغير بيانات المقطع. */
+    /** إعادة التحقق من تذكرة النشر نفسها عند عودة العارض أو تغير بيانات المقطع. */
     fun revalidateAccessOnResume() {
         if (disposed) return
-        val deadline = temporaryAccessExpiresAtElapsedRealtime
-        if (deadline != null && SystemClock.elapsedRealtime() >= deadline) {
-            expireTemporaryAccess()
-            return
-        }
         val context = indexContext ?: return
         try {
             manager.withAuthorizedEffect(context, clipId, ClipAccessOperation.PUBLISH_TEXT) { Unit }
         } catch (_: ClipAccessDeniedException) {
-            val now = SystemClock.elapsedRealtime()
             clearProtectedContent()
-            say(
-                when {
-                    deadline != null && now >= deadline ->
-                        "انتهت صلاحية الوصول المؤقت للمقطع. أعد إدخال PIN لفتحه."
-                    deadline != null ->
-                        "أُبطل الوصول المؤقت إلى هذا المقطع. أعد إدخال PIN لفتحه."
-                    else -> ViewerMessages.READ_FAILED
-                },
-                true
-            )
+            say(ViewerMessages.READ_FAILED, true)
             refreshChrome()
         }
-    }
-
-    private fun clearGrantExpiryTimer() {
-        grantExpiryRunnable?.let(main::removeCallbacks)
-        grantExpiryRunnable = null
-    }
-
-    private fun scheduleGrantExpiryTimer() {
-        clearGrantExpiryTimer()
-        val deadline = temporaryAccessExpiresAtElapsedRealtime ?: return
-        val now = SystemClock.elapsedRealtime()
-        if (now >= deadline) {
-            expireTemporaryAccess()
-            return
-        }
-        val task = Runnable {
-            grantExpiryRunnable = null
-            if (disposed) return@Runnable
-            if (SystemClock.elapsedRealtime() >= deadline) {
-                expireTemporaryAccess()
-            } else {
-                scheduleGrantExpiryTimer()
-            }
-        }
-        grantExpiryRunnable = task
-        main.postDelayed(task, deadline - now)
-    }
-
-    private fun expireTemporaryAccess() {
-        if (disposed) return
-        viewGate.cancelAll()
-        actionGate.cancelAll()
-        loading = false
-        restoreState = null
-        clearProtectedContent()
-        say("انتهت صلاحية الوصول المؤقت للمقطع. أعد إدخال PIN لفتحه.", true)
-        refreshChrome()
     }
 
     /** حالة العارض للعودة من المشاركة (ذاكرة فقط، بلا نص). */
@@ -449,8 +391,7 @@ class ClipViewerPanel(
                     OpenOutcome.Ready(
                         result.index,
                         meta.lineCount,
-                        meta.byteCount,
-                        meta.temporaryAccessExpiresAtElapsedRealtime
+                        meta.byteCount
                     )
 
                 is IndexResult.TooManyLines -> OpenOutcome.TooManyLines
@@ -498,31 +439,16 @@ class ClipViewerPanel(
         when (outcome) {
             is OpenOutcome.Ready -> {
                 try {
-                    val deadline = outcome.temporaryAccessExpiresAtElapsedRealtime
-                    if (deadline != null && SystemClock.elapsedRealtime() >= deadline) {
-                        expireTemporaryAccess()
-                        return
-                    }
                     manager.withAuthorizedEffect(context, clipId, ClipAccessOperation.PUBLISH_TEXT) {
-                        if (deadline != null && SystemClock.elapsedRealtime() >= deadline) {
-                            throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NO_GRANT)
-                        }
                         index = outcome.index
                         indexContext = context
-                        temporaryAccessExpiresAtElapsedRealtime = deadline
-                        val metadataNotice = ViewerMessages.metadataNotice(
+                        fixedNotice = ViewerMessages.metadataNotice(
                             outcome.index.lineCount,
                             outcome.metaLines,
                             outcome.index.length,
                             outcome.metaBytes
                         )
-                        fixedNotice = if (deadline != null) {
-                            "$metadataNotice\nالمقطع محمي في التخزين؛ الوصول المؤقت متاح حتى انتهاء المهلة."
-                        } else {
-                            metadataNotice
-                        }
                     }
-                    scheduleGrantExpiryTimer()
                     // لا نصدر تذكرة أو نُجدول callback أثناء قفل السلطة.
                     beginFirstBatch(outcome.index, context)
                 } catch (_: ClipAccessDeniedException) {
@@ -548,11 +474,9 @@ class ClipViewerPanel(
     }
 
     private fun clearProtectedContent() {
-        clearGrantExpiryTimer()
         viewGate.cancelAll()
         actionGate.cancelAll()
         loading = false
-        temporaryAccessExpiresAtElapsedRealtime = null
         index = null
         indexContext = null
         currentBatch = null

@@ -40,8 +40,15 @@ object SecurePoints {
     const val LOCK_AFTER_VERIFY = "lock_after_verify"
     const val LOCK_AFTER_META = "lock_after_meta"
     const val LOCK_AFTER_SWAP = "lock_after_swap"
+    const val UNLOCK_AFTER_TEMP_WRITE = "unlock_after_temp_write"
+    const val UNLOCK_AFTER_COMMIT = "unlock_after_commit"
+    const val UNLOCK_AFTER_VERIFY = "unlock_after_verify"
+    const val UNLOCK_AFTER_SWAP = "unlock_after_swap"
     val LOCK_POINTS = listOf(
         LOCK_AFTER_TEMP_WRITE, LOCK_AFTER_COMMIT, LOCK_AFTER_VERIFY, LOCK_AFTER_META, LOCK_AFTER_SWAP
+    )
+    val UNLOCK_POINTS = listOf(
+        UNLOCK_AFTER_TEMP_WRITE, UNLOCK_AFTER_COMMIT, UNLOCK_AFTER_VERIFY, UNLOCK_AFTER_SWAP
     )
 
     val UPDATE_POINTS = listOf(UPD_AFTER_TEMP_WRITE, UPD_AFTER_COMMIT, UPD_AFTER_VERIFY, UPD_AFTER_SWAP)
@@ -125,6 +132,9 @@ class SecureClipRepository(
     private fun <T> withStorageMutation(block: ((Long) -> Unit) -> T): T =
         authority.withStorageMutation(block)
 
+    private fun <T> withStorageMutationAndRevoke(block: ((Long) -> Unit) -> T): T =
+        authority.withStorageMutationAndRevoke(block)
+
     /** إصدار السياق الأصلي قبل بدء أي قراءة للمحتوى المحمي. */
     internal fun beginAuthorizedOperation(
         clipId: Long,
@@ -151,38 +161,210 @@ class SecureClipRepository(
     internal fun beginUnlockContext(clipId: Long, session: VaultSession?): ClipUnlockContext? =
         authority.issueUnlockContext(clipId, session)
 
-    /** فك DEK واعتماد المنحة في الذاكرة؛ لا توجد أي كتابة إلى التخزين. */
+    /**
+     * فتح دائم: يفك DEK بعد إثبات PIN، ثم يعيد تشفير الجسم والبيانات الوصفية تحت VMK
+     * ويعتمد تبديل الصف (body/fileId/meta/preview/locked/dek_wrap/UNLOCK) ذريًا.
+     * لا تُنشأ منحة DEK ولا يتغير الأصل عند أي فشل قبل الالتزام.
+     */
     internal fun unlockClip(
         clipId: Long,
         context: ClipUnlockContext,
+        session: VaultSession,
         vaultId: ByteArray,
         pinWrapKey: ByteArray
     ): Boolean {
-        val meta = storage.getIncludingHidden(clipId) ?: return false
-        if (meta.storageState != StorageState.ACTIVE ||
-            meta.pendingKind != PendingKind.NONE ||
-            meta.formatVersion != BodyFormat.ENCRYPTED_V1 ||
-            !meta.locked
+        val actualVaultId = session.vaultId.copyOf()
+        try {
+            if (!session.isOpen || !java.security.MessageDigest.isEqual(actualVaultId, vaultId)) return false
+        } finally {
+            actualVaultId.fill(0)
+        }
+        val initial = storage.getIncludingHidden(clipId) ?: return false
+        if (initial.storageState != StorageState.ACTIVE ||
+            initial.pendingKind != PendingKind.NONE ||
+            initial.formatVersion != BodyFormat.ENCRYPTED_V1 ||
+            !initial.locked
         ) return false
 
-        val secureRow = rows.readSecure(clipId) ?: return false
-        val envelope = secureRow.dekWrap ?: run {
-            secureRow.fileId?.fill(0)
-            secureRow.metaBlob?.fill(0)
+        val oldRow = rows.readSecure(clipId) ?: return false
+
+        // readSecure returns caller-owned buffers. Copy every value before keeping a
+        // pre-transition snapshot so later mutations/zeroization cannot change the
+        // bytes against which the commit boundary is validated.
+        val oldFileId = oldRow.fileId?.copyOf()
+        val oldMetaBlob = oldRow.metaBlob?.copyOf()
+        val oldWrap = oldRow.dekWrap?.copyOf()
+        val oldPreviewBlob = oldRow.previewBlob?.copyOf()
+        oldRow.fileId?.fill(0)
+        oldRow.metaBlob?.fill(0)
+        oldRow.dekWrap?.fill(0)
+        oldRow.previewBlob?.fill(0)
+
+        if (oldFileId == null || oldMetaBlob == null || oldWrap == null) {
+            oldFileId?.fill(0)
+            oldMetaBlob?.fill(0)
+            oldWrap?.fill(0)
+            oldPreviewBlob?.fill(0)
             return false
         }
+        if (oldFileId.size != 16 || initial.fileIdHex != fileIdHex(oldFileId)) {
+            oldFileId.fill(0)
+            oldMetaBlob.fill(0)
+            oldWrap.fill(0)
+            oldPreviewBlob?.fill(0)
+            return false
+        }
+
         var dek: ByteArray? = null
+        var plainBytes: ByteArray? = null
+        var newBlob: ByteArray? = null
+        var newPreviewBlob: ByteArray? = null
+        var newFileId: ByteArray? = null
+        val newBodyFile = enc.newFileName()
+        var swapped = false
+
         try {
-            dek = ClipDekEnvelope.openForPin(envelope, pinWrapKey, vaultId, clipId)
-            authority.grantLocked(context, clipId, dek)
-            return true
+            dek = ClipDekEnvelope.openForPin(oldWrap, pinWrapKey, vaultId, clipId)
+            val dekKeys = authority.keysForNew(clipId, null, dek)
+            dekKeys.use { oldKeys ->
+                val oldPlain = ClipMetaCodec.open(oldMetaBlob, oldKeys.metaKey, clipId, oldFileId)
+                val oldHeader = enc.peekHeader(initial.bodyFile) ?: return false
+                if (oldHeader.clipId != clipId ||
+                    oldHeader.fileIdHex != fileIdHex(oldFileId) ||
+                    !oldHeader.sizeConsistent
+                ) return false
+
+                val original = enc.open(initial.bodyFile, clipId, oldKeys.wrapper).use { source ->
+                    if (source.length < 0L ||
+                        source.length > ClipLimits.MAX_CODE_POINTS.toLong() * 4L ||
+                        source.length > Int.MAX_VALUE.toLong()
+                    ) return false
+                    ClipStreams.readRange(source, 0L, source.length) { false } ?: return false
+                }
+                plainBytes = original
+                val text = Utf8.decodeStrict(original, 0, original.size)
+                val roundTripBytes = text.toByteArray(Charsets.UTF_8)
+                val roundTripValid = try {
+                    roundTripBytes.contentEquals(original)
+                } finally {
+                    roundTripBytes.fill(0)
+                }
+                if (!roundTripValid) return false
+                val stats = ClipLimits.statsOf(text)
+                val oldHash = SecureContentHasher.hash(oldKeys.hashKey, text)
+                val expected = metaOf(text, stats, oldHash)
+                if (oldHash != oldPlain.contentHash ||
+                    stats.lines != oldPlain.lineCount ||
+                    stats.codePoints != oldPlain.charCount ||
+                    stats.bytes != oldPlain.byteCount ||
+                    expected.preview != oldPlain.preview ||
+                    expected.previewTail != oldPlain.previewTail
+                ) return false
+
+                val freshId = randomBytes(16)
+                if (freshId.contentEquals(oldFileId)) freshId[0] = (freshId[0].toInt() xor 1).toByte()
+                newFileId = freshId
+                val vmkKeys = authority.keysForNew(clipId, session, null)
+                vmkKeys.use { fresh ->
+                    enc.writeTemp(newBodyFile, clipId, freshId, original, fresh.wrapper)
+                    hook.at(SecurePoints.UNLOCK_AFTER_TEMP_WRITE)
+                    enc.commit(newBodyFile)
+                    hook.at(SecurePoints.UNLOCK_AFTER_COMMIT)
+                    verifyFile(newBodyFile, clipId, fresh.wrapper, original)
+                    hook.at(SecurePoints.UNLOCK_AFTER_VERIFY)
+
+                    val newHash = SecureContentHasher.hash(fresh.hashKey, text)
+                    val unlockedPlain = metaOf(text, stats, newHash)
+                    val sealedMeta = ClipMetaCodec.seal(unlockedPlain, fresh.metaKey, clipId, freshId, random)
+                    newBlob = sealedMeta
+                    val reopened = ClipMetaCodec.open(sealedMeta, fresh.metaKey, clipId, freshId)
+                    if (reopened.preview != unlockedPlain.preview ||
+                        reopened.previewTail != unlockedPlain.previewTail ||
+                        reopened.lineCount != unlockedPlain.lineCount ||
+                        reopened.charCount != unlockedPlain.charCount ||
+                        reopened.byteCount != unlockedPlain.byteCount ||
+                        reopened.contentHash != unlockedPlain.contentHash
+                    ) throw CryptoException("unlocked metadata verification failed")
+
+                    val projection = ClipPreviewProjection(
+                        unlockedPlain.preview,
+                        unlockedPlain.previewTail ?: "",
+                        unlockedPlain.charCount
+                    )
+                    val sealedPreview = ClipPreviewProjectionCodec.seal(projection, session, clipId, freshId, random)
+                    newPreviewBlob = sealedPreview
+                    val openedPreview = ClipPreviewProjectionCodec.open(sealedPreview, session, clipId, freshId)
+                    if (openedPreview != projection) throw CryptoException("unlocked preview verification failed")
+
+                    val committed = authority.withUnlockEffect(context, clipId, session) {
+                        withStorageMutationAndRevoke { changed ->
+                            val current = storage.getIncludingHidden(clipId)
+                            val secureNow = rows.readSecure(clipId)
+                            try {
+                                if (current == null || current != initial ||
+                                    current.storageState != StorageState.ACTIVE ||
+                                    current.pendingKind != PendingKind.NONE ||
+                                    !current.locked ||
+                                    current.bodyFile != initial.bodyFile ||
+                                    secureNow == null ||
+                                    secureNow.fileId?.contentEquals(oldFileId) != true ||
+                                    secureNow.metaBlob?.contentEquals(oldMetaBlob) != true ||
+                                    secureNow.dekWrap?.contentEquals(oldWrap) != true ||
+                                    !sameNullableBytes(secureNow.previewBlob, oldPreviewBlob)
+                                ) {
+                                    false
+                                } else {
+                                    val actionAt = ClipOrdering.nextActionStamp(storage.maxActionAt(), clock())
+                                    rows.replaceActiveContentAndUnlock(
+                                        clipId, initial.bodyFile, oldFileId, newBodyFile,
+                                        freshId, sealedMeta, sealedPreview, actionAt
+                                    ).also { if (it) changed(clipId) }
+                                }
+                            } finally {
+                                secureNow?.fileId?.fill(0)
+                                secureNow?.metaBlob?.fill(0)
+                                secureNow?.dekWrap?.fill(0)
+                                secureNow?.previewBlob?.fill(0)
+                            }
+                        }
+                    }
+                    if (!committed) throw IllegalStateException("locked row changed before unlock commit")
+                    swapped = true
+                    hook.at(SecurePoints.UNLOCK_AFTER_SWAP)
+                }
+            }
+        } catch (_: ClipAccessDeniedException) {
+            if (!swapped) {
+                ClipReconcileExecutor.quietly { enc.deleteTemp(newBodyFile) }
+                ClipReconcileExecutor.quietly { enc.delete(newBodyFile) }
+                return false
+            }
+        } catch (_: Exception) {
+            if (!swapped) {
+                ClipReconcileExecutor.quietly { enc.deleteTemp(newBodyFile) }
+                ClipReconcileExecutor.quietly { enc.delete(newBodyFile) }
+                return false
+            }
         } finally {
             dek?.fill(0)
-            envelope.fill(0)
-            secureRow.fileId?.fill(0)
-            secureRow.metaBlob?.fill(0)
+            plainBytes?.fill(0)
+            oldFileId.fill(0)
+            oldMetaBlob.fill(0)
+            oldWrap.fill(0)
+            oldPreviewBlob?.fill(0)
+            newBlob?.fill(0)
+            newPreviewBlob?.fill(0)
+            newFileId?.fill(0)
         }
+
+        if (!swapped) return false
+        ClipReconcileExecutor.quietly { enc.delete(initial.bodyFile) }
+        return true
     }
+
+    private fun sameNullableBytes(left: ByteArray?, right: ByteArray?): Boolean =
+        if (left == null || right == null) left == null && right == null else left.contentEquals(right)
+
 
     private fun fileIdHex(fileId: ByteArray): String = buildString(fileId.size * 2) {
         for (byte in fileId) append((byte.toInt() and 0xff).toString(16).padStart(2, '0'))
@@ -254,6 +436,9 @@ class SecureClipRepository(
         val dest = enc.newFileName()
         var id = -1L
         var activated = false
+        var bodyBytes: ByteArray? = null
+        var sealedMetaBlob: ByteArray? = null
+        var sealedPreviewBlob: ByteArray? = null
 
         try {
             id = withStorageMutation { changed ->
@@ -262,6 +447,7 @@ class SecureClipRepository(
             hook.at(SecurePoints.AFTER_RESERVE)
 
             val bytes = text.toByteArray(Charsets.UTF_8)
+            bodyBytes = bytes
 
             enc.writeTemp(dest, id, fileId, bytes, k.wrapper)
             hook.at(SecurePoints.AFTER_TEMP_WRITE)
@@ -273,13 +459,20 @@ class SecureClipRepository(
             hook.at(SecurePoints.AFTER_VERIFY)
 
             if (!k.isValid()) {
-                throw ClipAccessDeniedException(
-                    if (lock != null) ClipAccessDeniedException.Reason.NO_GRANT
-                    else ClipAccessDeniedException.Reason.NO_SESSION
-                )
+                throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NO_SESSION)
             }
 
-            val blob = ClipMetaCodec.seal(metaOf(text, stats, hash), k.metaKey, id, fileId, random)
+            val plainMeta = metaOf(text, stats, hash)
+            val blob = ClipMetaCodec.seal(plainMeta, k.metaKey, id, fileId, random)
+            sealedMetaBlob = blob
+            val previewSession = session ?: throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NO_SESSION)
+            val previewBlob = authority.withCurrentSession(previewSession) {
+                ClipPreviewProjectionCodec.seal(
+                    ClipPreviewProjection(plainMeta.preview, plainMeta.previewTail ?: "", plainMeta.charCount),
+                    previewSession, id, fileId, random
+                )
+            }
+            sealedPreviewBlob = previewBlob
             hook.at(SecurePoints.AFTER_META)
 
             val ok = withStorageMutation { changed ->
@@ -292,17 +485,11 @@ class SecureClipRepository(
                     false
                 } else {
                     val activate = {
-                        rows.activateCreate(id, blob, lock?.dekWrap).also { didActivate ->
+                        rows.activateCreateWithPreview(id, blob, lock?.dekWrap, previewBlob).also { didActivate ->
                             if (didActivate) changed(id)
                         }
                     }
-                    if (lock == null) {
-                        val current = session
-                            ?: throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NO_SESSION)
-                        current.withOpen(activate)
-                    } else {
-                        activate()
-                    }
+                    authority.withCurrentSession(previewSession, activate)
                 }
             }
 
@@ -344,6 +531,11 @@ class SecureClipRepository(
             }
 
             return SecureSaveResult.Saved(id)
+        } finally {
+            bodyBytes?.fill(0)
+            sealedMetaBlob?.fill(0)
+            sealedPreviewBlob?.fill(0)
+            fileId.fill(0)
         }
     }
 
@@ -445,7 +637,15 @@ class SecureClipRepository(
         enc.open(meta.bodyFile, meta.id, keys.wrapper).use { source ->
             val bytes = ClipStreams.readRange(source, 0L, source.length) { false }
 
-            if (bytes == null) null else String(bytes, Charsets.UTF_8)
+            if (bytes == null) {
+                null
+            } else {
+                try {
+                    String(bytes, Charsets.UTF_8)
+                } finally {
+                    bytes.fill(0)
+                }
+            }
         }
     } catch (e: Exception) {
         null
@@ -464,45 +664,91 @@ class SecureClipRepository(
     private fun viewOf(meta: ClipMeta, session: VaultSession?): SecureClipView {
         if (meta.storageState != StorageState.ACTIVE) {
             val legacy = ClipMetaPlain(meta.preview, meta.previewTail, meta.lineCount, meta.charCount, meta.byteCount, "")
-
             return SecureClipView(meta, if (meta.locked) null else legacy, if (meta.locked) hiddenStatus(meta) else VISIBLE)
         }
 
+        val current = session ?: return SecureClipView(meta, null, hiddenStatus(meta))
         return try {
-            authority.withAccess(meta, session) {
-                val keys = authority.openKeys(meta, session)
-                keys.use { k ->
-                    val secure = rows.readSecure(meta.id)
-                    val blob = secure?.metaBlob
-                    val fileId = secure?.fileId
-
-                    if (blob == null || fileId == null) {
-                        SecureClipView(meta, null, SecureClipView.Status.UNREADABLE)
+            authority.withCurrentSession(current) {
+                val secure = rows.readSecure(meta.id)
+                    ?: return@withCurrentSession SecureClipView(meta, null, SecureClipView.Status.UNREADABLE)
+                val fileId = secure.fileId ?: run {
+                    secure.metaBlob?.fill(0)
+                    secure.dekWrap?.fill(0)
+                    secure.previewBlob?.fill(0)
+                    return@withCurrentSession SecureClipView(meta, null, SecureClipView.Status.UNREADABLE)
+                }
+                val previewBlob = secure.previewBlob
+                try {
+                    val projection = if (previewBlob != null) {
+                        ClipPreviewProjectionCodec.open(previewBlob, current, meta.id, fileId)
+                    } else if (meta.locked) {
+                        // ترقية v4 لا تفتح DEK؛ المقاطع المقفلة القديمة تبقى بلا معاينة حتى PIN.
+                        return@withCurrentSession SecureClipView(meta, null, SecureClipView.Status.HIDDEN_LOCKED)
                     } else {
+                        val metadataBlob = secure.metaBlob
+                            ?: return@withCurrentSession SecureClipView(meta, null, SecureClipView.Status.UNREADABLE)
+                        val keys = authority.openKeys(meta, current)
+                        val plain = keys.use { ClipMetaCodec.open(metadataBlob, it.metaKey, meta.id, fileId) }
+                        val created = ClipPreviewProjection(plain.preview, plain.previewTail ?: "", plain.charCount)
+                        val sealed = ClipPreviewProjectionCodec.seal(created, current, meta.id, fileId, random)
                         try {
-                            // تحقّق من المنحة وموعدها قبل فك معاينة المقطع المقفل.
-                            val grantExpiry = if (meta.locked) {
-                                authority.temporaryGrantExpiresAt(meta.id)
-                            } else {
-                                null
+                            val stored = withStorageMutation {
+                                rows.updatePreviewBlob(meta.id, fileId, sealed)
                             }
-                            if (meta.locked && grantExpiry == null) {
-                                SecureClipView(meta, null, SecureClipView.Status.HIDDEN_LOCKED)
+                            if (!stored) {
+                                val latest = rows.readSecure(meta.id)
+                                try {
+                                    if (latest?.fileId?.contentEquals(fileId) != true) {
+                                        throw CryptoException("clip changed while preview projection was backfilled")
+                                    }
+                                    val latestBlob = latest.previewBlob
+                                        ?: throw CryptoException("preview projection was not persisted")
+                                    ClipPreviewProjectionCodec.open(latestBlob, current, meta.id, fileId)
+                                } finally {
+                                    latest?.fileId?.fill(0)
+                                    latest?.metaBlob?.fill(0)
+                                    latest?.dekWrap?.fill(0)
+                                    latest?.previewBlob?.fill(0)
+                                }
                             } else {
-                                val plain = ClipMetaCodec.open(blob, k.metaKey, meta.id, fileId)
-                                SecureClipView(
-                                    meta.copy(temporaryAccessExpiresAtElapsedRealtime = grantExpiry),
-                                    plain,
-                                    VISIBLE
-                                )
+                                created
                             }
-                        } catch (e: CryptoException) {
-                            SecureClipView(meta, null, SecureClipView.Status.UNREADABLE)
+                        } finally {
+                            sealed.fill(0)
                         }
                     }
+
+                    if (meta.locked) {
+                        val previewOnly = ClipMetaPlain(
+                            projection.preview, projection.previewTail, 0,
+                            projection.charCount, 0L, ""
+                        )
+                        SecureClipView(meta, previewOnly, VISIBLE)
+                    } else {
+                        val metadataBlob = secure.metaBlob
+                            ?: return@withCurrentSession SecureClipView(meta, null, SecureClipView.Status.UNREADABLE)
+                        val keys = authority.openKeys(meta, current)
+                        val plain = keys.use { ClipMetaCodec.open(metadataBlob, it.metaKey, meta.id, fileId) }
+                        if (projection.preview != plain.preview ||
+                            projection.previewTail != (plain.previewTail ?: "") ||
+                            projection.charCount != plain.charCount
+                        ) {
+                            SecureClipView(meta, null, SecureClipView.Status.UNREADABLE)
+                        } else {
+                            SecureClipView(meta, plain, VISIBLE)
+                        }
+                    }
+                } catch (_: CryptoException) {
+                    SecureClipView(meta, null, SecureClipView.Status.UNREADABLE)
+                } finally {
+                    fileId.fill(0)
+                    secure.metaBlob?.fill(0)
+                    secure.dekWrap?.fill(0)
+                    secure.previewBlob?.fill(0)
                 }
             }
-        } catch (e: ClipAccessDeniedException) {
+        } catch (_: ClipAccessDeniedException) {
             SecureClipView(meta, null, hiddenStatus(meta))
         }
     }
@@ -521,7 +767,11 @@ class SecureClipRepository(
             val length = it.length
             val bytes = ClipStreams.readRange(it, 0L, length) { false } ?: throw IOException("unreadable")
 
-            return String(bytes, Charsets.UTF_8)
+            return try {
+                String(bytes, Charsets.UTF_8)
+            } finally {
+                bytes.fill(0)
+            }
         }
     }
 
@@ -553,7 +803,7 @@ class SecureClipRepository(
     fun deleteMany(ids: Collection<Long>, session: VaultSession? = null): DeleteReport {
         val deleted = ArrayList<ClipMeta>()
         var skipped = 0
-        withStorageMutation { changed ->
+        withStorageMutationAndRevoke { changed ->
             val current = ids.distinct().mapNotNull { storage.get(it) }
             val allowed = current.filter { authority.isAllowed(it, session) }
             skipped = current.size - allowed.size
@@ -597,7 +847,7 @@ class SecureClipRepository(
     fun clearAll(session: VaultSession? = null): DeleteReport {
         val deleted = ArrayList<ClipMeta>()
         var skipped = 0
-        withStorageMutation { changed ->
+        withStorageMutationAndRevoke { changed ->
             for (snapshot in storage.all()) {
                 val row = storage.get(snapshot.id) ?: continue
                 if (row.storageState == StorageState.PENDING) continue
@@ -714,6 +964,8 @@ class SecureClipRepository(
         val fileId = randomBytes(16)
         val dest = enc.newFileName()
         var swapped = false
+        var updatedBlob: ByteArray? = null
+        var updatedPreviewBlob: ByteArray? = null
 
         try {
             enc.writeTemp(dest, id, fileId, bytes, k.wrapper)
@@ -732,7 +984,15 @@ class SecureClipRepository(
                 )
             }
 
-            val blob = ClipMetaCodec.seal(metaOf(text, stats, hash), k.metaKey, id, fileId, random)
+            val updatedPlain = metaOf(text, stats, hash)
+            val blob = ClipMetaCodec.seal(updatedPlain, k.metaKey, id, fileId, random)
+            updatedBlob = blob
+            val previewSession = session ?: throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NO_SESSION)
+            val previewBlob = ClipPreviewProjectionCodec.seal(
+                ClipPreviewProjection(updatedPlain.preview, updatedPlain.previewTail ?: "", updatedPlain.charCount),
+                previewSession, id, fileId, random
+            )
+            updatedPreviewBlob = previewBlob
             val ok = withStorageMutation { changed ->
                 val currentRow = storage.get(id)
                 if (currentRow == null ||
@@ -743,7 +1003,9 @@ class SecureClipRepository(
                     false
                 } else {
                     authority.withAccess(currentRow, session) {
-                        rows.replaceActiveContent(id, currentRow.bodyFile, dest, fileId, blob).also { replaced ->
+                        rows.replaceActiveContentWithPreview(
+                            id, currentRow.bodyFile, dest, fileId, blob, previewBlob
+                        ).also { replaced ->
                             if (replaced) changed(id)
                         }
                     }
@@ -751,8 +1013,12 @@ class SecureClipRepository(
             }
 
             if (!ok) {
+                previewBlob.fill(0)
+                blob.fill(0)
                 throw IllegalStateException("replacement rejected")
             }
+            previewBlob.fill(0)
+            blob.fill(0)
 
             swapped = true
             hook.at(SecurePoints.UPD_AFTER_SWAP)
@@ -770,11 +1036,15 @@ class SecureClipRepository(
                     SecureUpdateResult.Failed
                 }
             }
+        } finally {
+            bytes.fill(0)
+            fileId.fill(0)
+            updatedBlob?.fill(0)
+            updatedPreviewBlob?.fill(0)
         }
 
         // الجسم القديم لا يُحذف إلا بعد اعتماد الجديد؛ فشل حذفه تعالجه المصالحة (ملف يتيم).
         ClipReconcileExecutor.quietly { enc.delete(meta.bodyFile) }
-
         return SecureUpdateResult.Updated(id, true)
     }
 
@@ -815,6 +1085,7 @@ class SecureClipRepository(
             oldFileId.fill(0)
             oldBlob.fill(0)
             oldRow.dekWrap?.fill(0)
+            oldRow.previewBlob?.fill(0)
             return false
         }
 
@@ -840,11 +1111,13 @@ class SecureClipRepository(
             oldFileId.fill(0)
             oldBlob.fill(0)
             oldRow.dekWrap?.fill(0)
+            oldRow.previewBlob?.fill(0)
             return false
         }
 
         var plainBytes: ByteArray? = null
         var newBlob: ByteArray? = null
+        var newPreviewBlob: ByteArray? = null
         var newFileId: ByteArray? = null
         val newBodyFile = enc.newFileName()
         var swapped = false
@@ -882,7 +1155,13 @@ class SecureClipRepository(
                 } catch (_: Exception) {
                     return false
                 }
-                if (!text.toByteArray(Charsets.UTF_8).contentEquals(originalBytes)) return false
+                val roundTripBytes = text.toByteArray(Charsets.UTF_8)
+                val roundTripValid = try {
+                    roundTripBytes.contentEquals(originalBytes)
+                } finally {
+                    roundTripBytes.fill(0)
+                }
+                if (!roundTripValid) return false
 
                 val stats = ClipLimits.statsOf(text)
                 val oldHash = SecureContentHasher.hash(old.hashKey, text)
@@ -909,6 +1188,14 @@ class SecureClipRepository(
                 freshKeys.use { fresh ->
                     val newHash = SecureContentHasher.hash(fresh.hashKey, text)
                     val newPlain = metaOf(text, stats, newHash)
+                    val previewProjection = ClipPreviewProjection(
+                        newPlain.preview, newPlain.previewTail ?: "", newPlain.charCount
+                    )
+                    val sealedPreview = ClipPreviewProjectionCodec.seal(previewProjection, session, id, freshFileId, random)
+                    newPreviewBlob = sealedPreview
+                    if (ClipPreviewProjectionCodec.open(sealedPreview, session, id, freshFileId) != previewProjection) {
+                        throw CryptoException("locked preview verification failed")
+                    }
 
                     enc.writeTemp(newBodyFile, id, freshFileId, originalBytes, fresh.wrapper)
                     hook.at(SecurePoints.LOCK_AFTER_TEMP_WRITE)
@@ -943,7 +1230,7 @@ class SecureClipRepository(
                         throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NO_SESSION)
                     }
 
-                    val committed = withStorageMutation { changed ->
+                    val committed = withStorageMutationAndRevoke { changed ->
                         val current = storage.getIncludingHidden(id)
                         val secureNow = rows.readSecure(id)
                         try {
@@ -961,14 +1248,17 @@ class SecureClipRepository(
                                 false
                             } else {
                                 context.withAuthorizedEffect(authority, id, ClipAccessOperation.EDIT) {
-                                    rows.replaceActiveContentAndLock(
+                                    val actionAt = ClipOrdering.nextActionStamp(storage.maxActionAt(), clock())
+                                    rows.replaceActiveContentAndLockWithPreview(
                                         id,
                                         initial.bodyFile,
                                         oldFileId,
                                         newBodyFile,
                                         freshFileId,
                                         sealedMeta,
-                                        material.dekWrap
+                                        material.dekWrap,
+                                        sealedPreview,
+                                        actionAt
                                     ).also { replaced ->
                                         if (replaced) changed(id)
                                     }
@@ -978,6 +1268,7 @@ class SecureClipRepository(
                             secureNow?.fileId?.fill(0)
                             secureNow?.metaBlob?.fill(0)
                             secureNow?.dekWrap?.fill(0)
+                            secureNow?.previewBlob?.fill(0)
                         }
                     }
                     if (!committed) throw IllegalStateException("active row changed before lock commit")
@@ -1002,7 +1293,9 @@ class SecureClipRepository(
             oldFileId.fill(0)
             oldBlob.fill(0)
             oldRow.dekWrap?.fill(0)
+            oldRow.previewBlob?.fill(0)
             newBlob?.fill(0)
+            newPreviewBlob?.fill(0)
             newFileId?.fill(0)
         }
 
@@ -1190,10 +1483,18 @@ class SecureClipRepository(
                     }
 
                     val hash = SecureContentHasher.hash(k.hashKey, text)
-                    val blob = ClipMetaCodec.seal(metaOf(text, stats, hash), k.metaKey, id, fileId, random)
+                    val migratedPlain = metaOf(text, stats, hash)
+                    val blob = ClipMetaCodec.seal(migratedPlain, k.metaKey, id, fileId, random)
+                    val previewBlob = ClipPreviewProjectionCodec.seal(
+                        ClipPreviewProjection(migratedPlain.preview, migratedPlain.previewTail ?: "", migratedPlain.charCount),
+                        session ?: throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NO_SESSION),
+                        id, fileId, random
+                    )
                     val current = session
                         ?: throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NO_SESSION)
-                    val ok = withStorageMutation { changed ->
+                    val ok = try {
+                        authority.withCurrentSession(current) {
+                        withStorageMutation { changed ->
                         if (!matchesPending(
                                 storage.getIncludingHidden(id), PendingKind.MIGRATE,
                                 dest, fileId, sourceName, locked = false
@@ -1201,17 +1502,25 @@ class SecureClipRepository(
                         ) {
                             false
                         } else {
-                            current.withOpen {
-                                rows.activateMigration(id, blob).also { activated ->
-                                    if (activated) changed(id)
-                                }
+                            rows.activateMigrationWithPreview(id, blob, previewBlob).also { activated ->
+                                if (activated) changed(id)
                             }
                         }
+                        }
+                    }
+                    } catch (error: Exception) {
+                        previewBlob.fill(0)
+                        blob.fill(0)
+                        throw error
                     }
 
                     if (!ok) {
+                        previewBlob.fill(0)
+                        blob.fill(0)
                         throw IllegalStateException("activation rejected")
                     }
+                    previewBlob.fill(0)
+                    blob.fill(0)
 
                     activated = true
                     hook.at(SecurePoints.MIG_AFTER_ACTIVATE)
@@ -1525,36 +1834,43 @@ class SecureClipRepository(
             }
 
             val stats = ClipLimits.statsOf(text)
-            val blob = ClipMetaCodec.seal(
-                metaOf(text, stats, SecureContentHasher.hash(k.hashKey, text)),
-                k.metaKey,
-                id,
-                fileId,
-                random
-            )
+            val plainMeta = metaOf(text, stats, SecureContentHasher.hash(k.hashKey, text))
+            val blob = ClipMetaCodec.seal(plainMeta, k.metaKey, id, fileId, random)
             val current = session ?: return false
-
-            withStorageMutation { changed ->
-                val kind = if (migrate) PendingKind.MIGRATE else PendingKind.CREATE
-                val pending = storage.getIncludingHidden(id)
-                if (pending == null ||
-                    pending.storageState != StorageState.PENDING ||
-                    pending.pendingKind != kind ||
-                    pending.bodyFile != expected.bodyFile ||
-                    pending.pendingDest != expected.pendingDest ||
-                    pending.pendingSource != expected.pendingSource ||
-                    pending.fileIdHex != expected.fileIdHex ||
-                    pending.locked != expected.locked ||
-                    pending.fileIdHex != fileIdHex(fileId)
-                ) {
-                    false
-                } else {
-                    current.withOpen {
-                        val didActivate = if (migrate) rows.activateMigration(id, blob) else rows.activateCreate(id, blob, null)
-                        if (didActivate) changed(id)
-                        didActivate
+            val previewBlob = ClipPreviewProjectionCodec.seal(
+                ClipPreviewProjection(plainMeta.preview, plainMeta.previewTail ?: "", plainMeta.charCount),
+                current, id, fileId, random
+            )
+            try {
+                authority.withCurrentSession(current) {
+                    withStorageMutation { changed ->
+                        val kind = if (migrate) PendingKind.MIGRATE else PendingKind.CREATE
+                        val pending = storage.getIncludingHidden(id)
+                        if (pending == null ||
+                            pending.storageState != StorageState.PENDING ||
+                            pending.pendingKind != kind ||
+                            pending.bodyFile != expected.bodyFile ||
+                            pending.pendingDest != expected.pendingDest ||
+                            pending.pendingSource != expected.pendingSource ||
+                            pending.fileIdHex != expected.fileIdHex ||
+                            pending.locked != expected.locked ||
+                            pending.fileIdHex != fileIdHex(fileId)
+                        ) {
+                            false
+                        } else {
+                            val didActivate = if (migrate) {
+                                rows.activateMigrationWithPreview(id, blob, previewBlob)
+                            } else {
+                                rows.activateCreateWithPreview(id, blob, null, previewBlob)
+                            }
+                            if (didActivate) changed(id)
+                            didActivate
+                        }
                     }
                 }
+            } finally {
+                blob.fill(0)
+                previewBlob.fill(0)
             }
         } catch (e: Exception) {
             false

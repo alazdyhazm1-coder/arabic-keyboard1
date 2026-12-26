@@ -2,10 +2,16 @@ package com.arabicsmart.keyboard
 
 import com.arabicsmart.keyboard.clip.ClipByteSource
 import com.arabicsmart.keyboard.clip.ClipPreview
+import com.arabicsmart.keyboard.clip.ClipPreviewProjection
+import com.arabicsmart.keyboard.clip.ClipPreviewProjectionCodec
+import com.arabicsmart.keyboard.crypto.CryptoException
+import com.arabicsmart.keyboard.vault.VaultSession
 import com.arabicsmart.keyboard.clip.UnicodeText
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Test
 
 private class TailBytesSource(private val data: ByteArray) : ClipByteSource {
@@ -37,6 +43,84 @@ class ClipPreviewTailTest {
             n++
         }
         return n
+    }
+
+    private fun previewSession(vaultId: ByteArray = ByteArray(16) { (it + 1).toByte() }) =
+        VaultSession(ByteArray(32) { (it * 3 + 9).toByte() }, vaultId.copyOf())
+
+    private fun expectCryptoFailure(block: () -> Unit) {
+        try {
+            block()
+            fail("expected preview authentication failure")
+        } catch (_: CryptoException) {
+            // Expected: AAD or ciphertext did not match the stored projection.
+        }
+    }
+
+    @Test
+    fun encryptedPreviewProjectionRoundTripsWithoutModifyingTheSessionVaultId() {
+        val session = previewSession()
+        val vaultIdBefore = session.vaultId.copyOf()
+        val fileId = ByteArray(16) { (it + 20).toByte() }
+        val projection = ClipPreviewProjection("معاينة مستقلة", "النهاية", 14)
+        val blob = ClipPreviewProjectionCodec.seal(projection, session, 41L, fileId)
+
+        try {
+            val encodedPreview = projection.preview.toByteArray(Charsets.UTF_8)
+            try {
+                assertFalse(containsBytes(blob, encodedPreview))
+            } finally {
+                encodedPreview.fill(0)
+            }
+            assertEquals(projection, ClipPreviewProjectionCodec.open(blob, session, 41L, fileId))
+            assertArrayEquals(vaultIdBefore, session.vaultId)
+        } finally {
+            blob.fill(0)
+            fileId.fill(0)
+            vaultIdBefore.fill(0)
+            session.close()
+        }
+    }
+
+    @Test
+    fun previewProjectionAuthenticationBindsVaultClipAndFileIdentity() {
+        val session = previewSession()
+        val otherVault = previewSession(ByteArray(16) { (it + 2).toByte() })
+        val fileId = ByteArray(16) { (it + 30).toByte() }
+        val otherFileId = fileId.copyOf().also { it[0] = (it[0].toInt() xor 1).toByte() }
+        val blob = ClipPreviewProjectionCodec.seal(
+            ClipPreviewProjection("bound preview", "tail", 13), session, 77L, fileId
+        )
+
+        try {
+            expectCryptoFailure { ClipPreviewProjectionCodec.open(blob, session, 78L, fileId) }
+            expectCryptoFailure { ClipPreviewProjectionCodec.open(blob, session, 77L, otherFileId) }
+            expectCryptoFailure { ClipPreviewProjectionCodec.open(blob, otherVault, 77L, fileId) }
+        } finally {
+            blob.fill(0)
+            fileId.fill(0)
+            otherFileId.fill(0)
+            session.close()
+            otherVault.close()
+        }
+    }
+
+    @Test
+    fun previewProjectionRejectsCiphertextTampering() {
+        val session = previewSession()
+        val fileId = ByteArray(16) { (it + 40).toByte() }
+        val blob = ClipPreviewProjectionCodec.seal(
+            ClipPreviewProjection("tamper check", "", 12), session, 9L, fileId
+        )
+        blob[blob.lastIndex] = (blob.last().toInt() xor 0x40).toByte()
+
+        try {
+            expectCryptoFailure { ClipPreviewProjectionCodec.open(blob, session, 9L, fileId) }
+        } finally {
+            blob.fill(0)
+            fileId.fill(0)
+            session.close()
+        }
     }
 
     @Test

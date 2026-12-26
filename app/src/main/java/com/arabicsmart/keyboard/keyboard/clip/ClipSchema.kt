@@ -13,7 +13,8 @@ object ClipSchema {
     const val VERSION_2 = 2
     const val VERSION_3 = 3
     const val VERSION_4 = 4
-    const val CURRENT_VERSION = VERSION_4
+    const val VERSION_5 = 5
+    const val CURRENT_VERSION = VERSION_5
 
     /** مخطط R11 الحرفي (الإصدار 1). يُستخدم في اختبارات الترقية لإنشاء قاعدة قديمة. */
     const val CREATE_TABLE_V1 =
@@ -86,7 +87,8 @@ object ClipSchema {
             ", locked INTEGER NOT NULL DEFAULT 0" +
             ", dek_wrap BLOB NULL" +
             ", pending_src TEXT NULL" +
-            ", pending_dest TEXT NULL)"
+            ", pending_dest TEXT NULL" +
+            ", preview_blob BLOB NULL)"
 
     const val CREATE_STATE_INDEX = "CREATE INDEX idx_clips_state ON clips(storage_state)"
 
@@ -111,4 +113,9 @@ object ClipSchema {
     )
 
     val CREATE_ROTATION_TABLES: List<String> = UPGRADE_3_TO_4
+
+    /** v5 يضيف إسقاط معاينة مستقلًا مشفرًا؛ لا يفك أي صف موجود أو أي غلاف DEK. */
+    val UPGRADE_4_TO_5: List<String> = listOf(
+        "ALTER TABLE clips ADD COLUMN preview_blob BLOB NULL"
+    )
 }

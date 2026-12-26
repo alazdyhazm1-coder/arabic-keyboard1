@@ -17,6 +17,7 @@ import com.arabicsmart.keyboard.vault.VaultSession
 import com.arabicsmart.keyboard.vault.VaultSessionAccessToken
 import java.io.File
 import java.security.SecureRandom
+import java.security.KeyPairGenerator
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
@@ -32,8 +33,8 @@ import org.junit.Test
 import org.junit.runner.RunWith
 
 /**
- * 8.2-B1 — اختبارات SQLite الفعلية على Android (API 29 وAPI 30 في CI): إنشاء المخطط 4، الترقية 3→4 مع حفظ سجلات تدوير DEK
- * (وسلسلة 1→2→3→4)، الاحتفاظ بكل الصفوف والقيم، التراجع الذري عند الفشل، الاستئناف، انتقالات PENDING/ACTIVE،
+ * 8.2-B1 — اختبارات SQLite الفعلية على Android (API 29 وAPI 30 في CI): إنشاء المخطط 5، الترقية 4→5 بإضافة إسقاط معاينة فقط، وسلسلة الترقية السابقة حتى v5
+ * (وسلسلة 1→2→3→4→5)، الاحتفاظ بكل الصفوف والقيم، التراجع الذري عند الفشل، الاستئناف، انتقالات PENDING/ACTIVE،
  * إخفاء PENDING، وعدم ظهور البيانات الحساسة صراحةً في ملف القاعدة لمقطع مشفر جديد.
  * لا تعتمد على Python ولا على التخزين الوهمي.
  */
@@ -160,6 +161,21 @@ class SqliteSecureStorageInstrumentedTest {
         }
     }
 
+    /** يبني قاعدة الإصدار 4 كما كانت قبل إضافة الإسقاط المشفر المستقل. */
+    private fun createV4(file: File) {
+        createV3(file)
+        SQLiteDatabase.openOrCreateDatabase(file, null).use { db ->
+            db.beginTransaction()
+            try {
+                for (statement in ClipSchema.UPGRADE_3_TO_4) db.execSQL(statement)
+                db.version = ClipSchema.VERSION_4
+                db.setTransactionSuccessful()
+            } finally {
+                db.endTransaction()
+            }
+        }
+    }
+
     /** يفتح الاتصالين بعد حاجز واحد؛ أي استثناء من أي خيط يعاد رميه في خيط الاختبار. */
     private fun openTwoConcurrently(file: File): List<SqliteClipStorage> {
         val ready = CountDownLatch(2)
@@ -243,14 +259,14 @@ class SqliteSecureStorageInstrumentedTest {
     // ---------------- إنشاء وترقية ----------------
 
     @Test
-    fun aNewDatabaseIsCreatedDirectlyAtVersion4WithAllColumnsAndRotationTables() {
+    fun aNewDatabaseIsCreatedDirectlyAtVersion5WithAllColumnsAndRotationTables() {
         val file = File(dir(), "clips.db")
 
         SqliteClipStorage(file)
 
-        assertEquals(4, version(file))
-        assertTrue(columns(file).containsAll(v3Columns))
-        assertTrue(columns(file).containsAll(setOf("content_hash", "preview", "preview_tail", "line_count")))
+        assertEquals(5, version(file))
+        assertTrue(columns(file).containsAll(v3Columns + "preview_blob"))
+        assertTrue(columns(file).containsAll(setOf("content_hash", "preview", "preview_tail", "line_count", "preview_blob")) )
         raw(file).use { db ->
             val names = db.rawQuery(
                 "SELECT name FROM sqlite_master WHERE type = 'table'",
@@ -266,7 +282,7 @@ class SqliteSecureStorageInstrumentedTest {
     }
 
     @Test
-    fun upgradingVersion2ThroughVersion4KeepsEveryRowAndValue() {
+    fun upgradingVersion2ThroughVersion5KeepsEveryRowAndValue() {
         val file = File(dir(), "clips.db")
 
         createV2(file)
@@ -275,9 +291,15 @@ class SqliteSecureStorageInstrumentedTest {
 
         val storage = SqliteClipStorage(file)
 
-        assertEquals(4, version(file))
+        assertEquals(5, version(file))
         assertTrue(columns(file).containsAll(v3Columns))
         assertV2RowsPreserved(storage)
+        raw(file).use { db ->
+            db.rawQuery("SELECT COUNT(*) FROM clips WHERE preview_blob IS NOT NULL", null).use { c ->
+                assertTrue(c.moveToFirst())
+                assertEquals(0, c.getInt(0))
+            }
+        }
 
         // الأعمدة القديمة لم تُحذف.
         raw(file).use { db ->
@@ -292,7 +314,7 @@ class SqliteSecureStorageInstrumentedTest {
     }
 
     @Test
-    fun theChainFromVersion1UpgradesThroughVersion4WithoutLosingRows() {
+    fun theChainFromVersion1UpgradesThroughVersion5WithoutLosingRows() {
         val file = File(dir(), "clips.db")
         val db = SQLiteDatabase.openOrCreateDatabase(file, null)
 
@@ -321,7 +343,7 @@ class SqliteSecureStorageInstrumentedTest {
         val storage = SqliteClipStorage(file)
         val m = storage.all().single()
 
-        assertEquals(4, version(file))
+        assertEquals(5, version(file))
         assertEquals("قديم جدًا", m.preview)
         assertEquals("c9.txt", m.bodyFile)
         assertEquals(StorageState.LEGACY_PLAINTEXT, m.storageState)
@@ -381,21 +403,78 @@ class SqliteSecureStorageInstrumentedTest {
 
         val storage = SqliteClipStorage(file)
 
-        assertEquals(4, version(file))
+        assertEquals(5, version(file))
         assertV2RowsPreserved(storage)
     }
 
     @Test
-    fun openingAnAlreadyUpgradedVersion4DatabaseAgainIsAHarmlessNoOp() {
+    fun migratingVersion4KeepsLockedDekAndLeavesPreviewProjectionNull() {
+        val file = File(dir(), "locked-v4.db")
+        createV4(file)
+        val fileId = ByteArray(16) { (it + 3).toByte() }
+        val metaBlob = ByteArray(48) { (it + 7).toByte() }
+        val dekWrap = ByteArray(528) { (it + 11).toByte() }
+        val values = ContentValues().apply {
+            put("created_at", 1_000L)
+            put("updated_at", 1_100L)
+            put("pinned", 0)
+            put("pin_pos", 0)
+            put("line_count", 0)
+            put("char_count", 0)
+            put("byte_count", 0L)
+            put("content_hash", "")
+            put("preview", "")
+            put("body_file", "locked-v4.enc")
+            put("last_action", ClipAction.LOCK)
+            put("last_action_at", 1_101L)
+            put("preview_tail", "")
+            put("storage_state", StorageState.ACTIVE)
+            put("pending_kind", PendingKind.NONE)
+            put("format_version", BodyFormat.ENCRYPTED_V1)
+            put("file_id", fileId)
+            put("meta_blob", metaBlob)
+            put("locked", 1)
+            put("dek_wrap", dekWrap)
+        }
+        val id = raw(file).use { it.insertOrThrow("clips", null, values) }
+
+        val storage = SqliteClipStorage(file)
+        assertEquals(ClipSchema.VERSION_5, version(file))
+        val meta = storage.get(id)!!
+        val secure = storage.readSecure(id)!!
+        assertEquals(StorageState.ACTIVE, meta.storageState)
+        assertTrue(meta.locked)
+        assertEquals("locked-v4.enc", meta.bodyFile)
+        assertNull(secure.previewBlob)
+        assertTrue(fileId.contentEquals(secure.fileId))
+        assertTrue(metaBlob.contentEquals(secure.metaBlob))
+        assertTrue(dekWrap.contentEquals(secure.dekWrap))
+        assertEquals(ClipAction.LOCK, meta.lastAction)
+        assertEquals(1_101L, meta.lastActionAt)
+
+        secure.fileId?.fill(0)
+        secure.metaBlob?.fill(0)
+        secure.dekWrap?.fill(0)
+        fileId.fill(0)
+        metaBlob.fill(0)
+        dekWrap.fill(0)
+    }
+
+    @Test
+    fun openingAnAlreadyUpgradedVersion4DatabaseAddsPreviewColumnAndThenIsAHarmlessNoOp() {
         val file = File(dir(), "clips.db")
+        createV4(file)
+        assertEquals(ClipSchema.VERSION_4, version(file))
+        assertFalse(columns(file).contains("preview_blob"))
 
-        createV2(file)
+        val upgraded = SqliteClipStorage(file)
+        assertEquals(ClipSchema.VERSION_5, version(file))
+        assertTrue(columns(file).contains("preview_blob"))
+        assertTrue(upgraded.all().isEmpty())
+
         SqliteClipStorage(file)
-
-        val again = SqliteClipStorage(file)
-
-        assertEquals(4, version(file))
-        assertV2RowsPreserved(again)
+        assertEquals(ClipSchema.VERSION_5, version(file))
+        assertTrue(columns(file).contains("preview_blob"))
     }
 
     @Test
@@ -406,7 +485,7 @@ class SqliteSecureStorageInstrumentedTest {
 
         val opened = openTwoConcurrently(file)
 
-        assertEquals(ClipSchema.VERSION_4, version(file))
+        assertEquals(ClipSchema.VERSION_5, version(file))
         assertTrue(tableNames(file).containsAll(setOf(
             "clip_dek_rotation",
             "clip_dek_rotation_items"
@@ -625,7 +704,7 @@ class SqliteSecureStorageInstrumentedTest {
     }
 
     @Test
-    fun activeContentAndLockAreReplacedTogetherAndAllOrderingFieldsRemainUnchanged() {
+    fun activeContentAndLockAreReplacedTogetherAndLockRecencyIsRecorded() {
         val file = File(dir(), "lock-atomic.db")
         val storage = SqliteClipStorage(file)
         val oldFileId = ByteArray(16) { (it + 1).toByte() }
@@ -648,10 +727,13 @@ class SqliteSecureStorageInstrumentedTest {
         val newFileId = ByteArray(16) { (it + 33).toByte() }
         val newMetaBlob = ByteArray(64) { 9 }
         val newWrap = ByteArray(528) { 7 }
+        val newPreviewBlob = ByteArray(73) { 8 }
+        val lockAt = 9_009L
 
         assertTrue(
-            storage.replaceActiveContentAndLock(
-                id, "old-body.enc", oldFileId, "new-body.enc", newFileId, newMetaBlob, newWrap
+            storage.replaceActiveContentAndLockWithPreview(
+                id, "old-body.enc", oldFileId, "new-body.enc", newFileId,
+                newMetaBlob, newWrap, newPreviewBlob, lockAt
             )
         )
 
@@ -665,9 +747,10 @@ class SqliteSecureStorageInstrumentedTest {
         assertEquals(before.updatedAt, after.updatedAt)
         assertEquals(before.pinned, after.pinned)
         assertEquals(before.pinPos, after.pinPos)
-        assertEquals(before.lastAction, after.lastAction)
-        assertEquals(before.lastActionAt, after.lastActionAt)
+        assertEquals(ClipAction.LOCK, after.lastAction)
+        assertEquals(lockAt, after.lastActionAt)
         assertTrue(newFileId.contentEquals(secure.fileId))
+        assertTrue(newPreviewBlob.contentEquals(secure.previewBlob))
         assertTrue(newMetaBlob.contentEquals(secure.metaBlob))
         assertTrue(newWrap.contentEquals(secure.dekWrap))
         raw(file).use { db ->
@@ -693,6 +776,59 @@ class SqliteSecureStorageInstrumentedTest {
         secure.fileId?.fill(0)
         secure.metaBlob?.fill(0)
         secure.dekWrap?.fill(0)
+        secure.previewBlob?.fill(0)
+        newPreviewBlob.fill(0)
+    }
+
+    @Test
+    fun activeUnlockTransitionAtomicallyClearsDekWrapAndWritesPreviewAndRecency() {
+        val file = File(dir(), "unlock-atomic.db")
+        val storage = SqliteClipStorage(file)
+        val oldFileId = ByteArray(16) { (it + 1).toByte() }
+        val id = storage.reserveCreate(11L, oldFileId, "locked-body.enc", false)
+        val oldMeta = ByteArray(48) { 4 }
+        assertTrue(storage.activateCreate(id, oldMeta, null))
+        val lockedFileId = ByteArray(16) { (it + 33).toByte() }
+        val lockedMeta = ByteArray(52) { 5 }
+        val wrap = ByteArray(528) { 6 }
+        val lockedPreview = ByteArray(65) { 7 }
+        assertTrue(
+            storage.replaceActiveContentAndLockWithPreview(
+                id, "locked-body.enc", oldFileId, "dek-body.enc", lockedFileId,
+                lockedMeta, wrap, lockedPreview, 30L
+            )
+        )
+
+        val oldUnlockPreview = ByteArray(61) { 8 }
+        val newVmkFileId = ByteArray(16) { (it + 77).toByte() }
+        val unlockedMeta = ByteArray(56) { 9 }
+        val newPreview = ByteArray(69) { 10 }
+        assertTrue(
+            storage.replaceActiveContentAndUnlock(
+                id, "dek-body.enc", lockedFileId, "vmk-body.enc",
+                newVmkFileId, unlockedMeta, newPreview, 40L
+            )
+        )
+        val meta = storage.getIncludingHidden(id)!!
+        val secure = storage.readSecure(id)!!
+        assertFalse(meta.locked)
+        assertEquals("vmk-body.enc", meta.bodyFile)
+        assertEquals(ClipAction.UNLOCK, meta.lastAction)
+        assertEquals(40L, meta.lastActionAt)
+        assertTrue(newVmkFileId.contentEquals(secure.fileId))
+        assertTrue(unlockedMeta.contentEquals(secure.metaBlob))
+        assertNull(secure.dekWrap)
+        assertTrue(newPreview.contentEquals(secure.previewBlob))
+        assertFalse(storage.replaceActiveContentAndUnlock(
+            id, "dek-body.enc", lockedFileId, "stale.enc",
+            oldFileId, oldMeta, oldUnlockPreview, 50L
+        ))
+        secure.fileId?.fill(0)
+        secure.metaBlob?.fill(0)
+        secure.previewBlob?.fill(0)
+        oldFileId.fill(0); lockedFileId.fill(0); newVmkFileId.fill(0)
+        oldMeta.fill(0); lockedMeta.fill(0); unlockedMeta.fill(0)
+        wrap.fill(0); lockedPreview.fill(0); oldUnlockPreview.fill(0); newPreview.fill(0)
     }
 
     @Test
@@ -782,8 +918,9 @@ class SqliteSecureStorageInstrumentedTest {
         try {
             storage.inTransaction {
                 assertTrue(
-                    storage.replaceActiveContentAndLock(
-                        id, "rollback-old.enc", oldFileId, "rollback-new.enc", newFileId, newBlob, wrap
+                    storage.replaceActiveContentAndLockWithPreview(
+                        id, "rollback-old.enc", oldFileId, "rollback-new.enc", newFileId,
+                        newBlob, wrap, ByteArray(70) { 8 }, 90L
                     )
                 )
                 throw IllegalStateException("force outer rollback")
@@ -820,7 +957,7 @@ class SqliteSecureStorageInstrumentedTest {
         100_000
     ).setup("123456".toCharArray(), SoftDevice())
 
-    private class Env(root: File, val session: VaultSession, val random: SecureRandom) {
+    private class Env(val root: File, val session: VaultSession, val random: SecureRandom) {
         var now = System.currentTimeMillis()
         val dbFile = File(root, "clips.db")
         val storage = SqliteClipStorage(dbFile)
@@ -863,6 +1000,129 @@ class SqliteSecureStorageInstrumentedTest {
         fun secure(hook: StepHook = StepHook.NONE) = SecureClipRepository(
             storage, storage, legacyBodies, enc, authority, { hasher.hash(it) }, { now }, random, hook
         )
+    }
+
+    private data class PreparedUnlock(val id: Long, val pinWrapKey: ByteArray)
+
+    private data class UnlockSnapshot(
+        val meta: ClipMeta,
+        val secure: SecureRow,
+        val bodyDigest: ByteArray,
+        val finalFiles: Set<String>
+    )
+
+    private fun prepareLockedClip(env: Env, text: String): PreparedUnlock {
+        val repository = env.secure()
+        val saved = repository.createClip(text, env.session)
+        assertTrue("clip creation must succeed before lock", saved is SecureSaveResult.Saved)
+        val id = (saved as SecureSaveResult.Saved).id
+        val ticket = repository.beginAuthorizedOperation(
+            id, ClipAccessOperation.EDIT, env.session
+        ) as ClipOperationStart.Issued
+
+        val dek = ByteArray(32).also { random.nextBytes(it) }
+        val pinWrapKey = ByteArray(32).also { random.nextBytes(it) }
+        val wrap = ClipDekEnvelope.create(
+            dek,
+            pinWrapKey,
+            KeyPairGenerator.getInstance("RSA").apply { initialize(2048) }.generateKeyPair().public,
+            env.session.vaultId,
+            id
+        )
+        try {
+            assertTrue(
+                "the setup lock transition must succeed",
+                repository.lockActiveClip(id, env.session, ticket.context, LockMaterial(dek, wrap))
+            )
+        } finally {
+            dek.fill(0)
+            wrap.fill(0)
+        }
+        return PreparedUnlock(id, pinWrapKey)
+    }
+
+    private fun bodyDigest(root: File, bodyFile: String): ByteArray {
+        val file = File(File(root, "enc"), bodyFile)
+        check(file.isFile) { "expected body file to exist: $bodyFile" }
+        return java.security.MessageDigest.getInstance("SHA-256").digest(file.readBytes())
+    }
+
+    private fun finalBodyNames(root: File): Set<String> =
+        File(root, "enc").listFiles()?.filter { it.isFile }?.map { it.name }?.toSet() ?: emptySet()
+
+    private fun copySecureRow(row: SecureRow): SecureRow =
+        SecureRow(
+            row.fileId?.copyOf(),
+            row.metaBlob?.copyOf(),
+            row.dekWrap?.copyOf(),
+            row.previewBlob?.copyOf()
+        )
+
+    private fun wipeSecureRow(row: SecureRow) {
+        row.fileId?.fill(0)
+        row.metaBlob?.fill(0)
+        row.dekWrap?.fill(0)
+        row.previewBlob?.fill(0)
+    }
+
+    private fun snapshotUnlockState(env: Env, id: Long): UnlockSnapshot {
+        val meta = env.storage.get(id)!!.copy()
+        val rawSecure = env.storage.readSecure(id)!!
+        val secure = copySecureRow(rawSecure)
+        wipeSecureRow(rawSecure)
+        return UnlockSnapshot(
+            meta,
+            secure,
+            bodyDigest(env.root, meta.bodyFile),
+            finalBodyNames(env.root)
+        )
+    }
+
+    private fun assertSecureRowEquals(expected: SecureRow, actual: SecureRow) {
+        fun same(left: ByteArray?, right: ByteArray?): Boolean =
+            if (left == null) right == null else right != null && left.contentEquals(right)
+        assertTrue("file_id changed", same(expected.fileId, actual.fileId))
+        assertTrue("meta_blob changed", same(expected.metaBlob, actual.metaBlob))
+        assertTrue("dek_wrap changed", same(expected.dekWrap, actual.dekWrap))
+        assertTrue("preview_blob changed", same(expected.previewBlob, actual.previewBlob))
+    }
+
+    private fun assertUnlockStateUnchanged(env: Env, id: Long, expected: UnlockSnapshot) {
+        assertEquals("the complete ClipMeta row must remain unchanged", expected.meta, env.storage.get(id))
+        val actual = env.storage.readSecure(id)!!
+        try {
+            assertSecureRowEquals(expected.secure, actual)
+        } finally {
+            wipeSecureRow(actual)
+        }
+        assertTrue(
+            "the original encrypted body bytes must remain unchanged",
+            expected.bodyDigest.contentEquals(bodyDigest(env.root, expected.meta.bodyFile))
+        )
+        assertEquals("no new final body file may remain", expected.finalFiles, finalBodyNames(env.root))
+        assertTrue(
+            "temporary body files must be removed",
+            File(env.root, "enc_tmp").listFiles().isNullOrEmpty()
+        )
+    }
+
+    private fun assertUnlockBodyAccessDenied(
+        repository: SecureClipRepository,
+        id: Long,
+        session: VaultSession,
+        expectedReason: ClipAccessDeniedException.Reason
+    ) {
+        try {
+            repository.readText(id, session)
+            fail("a failed unlock must not grant body access")
+        } catch (error: ClipAccessDeniedException) {
+            assertEquals(expectedReason, error.reason)
+        }
+    }
+
+    private fun wipeUnlockSnapshot(snapshot: UnlockSnapshot) {
+        wipeSecureRow(snapshot.secure)
+        snapshot.bodyDigest.fill(0)
     }
 
     private fun dbBytes(file: File): ByteArray {
@@ -978,30 +1238,244 @@ class SqliteSecureStorageInstrumentedTest {
     }
 
     @Test
-    fun aLockedClipOnRealSqliteIsDeniedWithoutAGrantAndReadableWithOne() {
+    fun aLockedClipOnRealSqliteShowsOnlyEncryptedPreviewAndNeverGrantsBodyRead() {
         val root = dir()
         val env = Env(root, session(root), random)
         val dek = ByteArray(32).also { random.nextBytes(it) }
-        val id = (env.secure().createClip("locked real", env.session, LockMaterial(dek, ByteArray(60) { 2 })) as SecureSaveResult.Saved).id
-
-        assertTrue(env.storage.get(id)!!.locked)
+        val id = (env.secure().createClip(
+            "locked real", env.session, LockMaterial(dek, ByteArray(60) { 2 })
+        ) as SecureSaveResult.Saved).id
 
         try {
-            env.secure().readText(id, env.session)
-            fail("expected denial")
-        } catch (e: ClipAccessDeniedException) {
-            assertEquals(ClipAccessDeniedException.Reason.NO_GRANT, e.reason)
+            val meta = env.storage.get(id)!!
+            val row = env.storage.readSecure(id)!!
+            assertTrue(meta.locked)
+            assertNotNull(row.previewBlob)
+            assertTrue(row.previewBlob!!.isNotEmpty())
+            assertFalse(contains(dbBytes(env.dbFile), "locked real"))
+
+            val view = env.secure().list(env.session).first { it.meta.id == id }
+            assertEquals(SecureClipView.Status.VISIBLE, view.status)
+            assertEquals("locked real", view.content?.preview)
+            assertEquals(0, view.content?.lineCount)
+            assertEquals(0, view.content?.byteCount)
+            try {
+                env.secure().readText(id, env.session)
+                fail("an encrypted preview projection must never grant body access")
+            } catch (e: ClipAccessDeniedException) {
+                assertEquals(ClipAccessDeniedException.Reason.NO_GRANT, e.reason)
+            }
+
+            assertNull(env.legacyRepo.readText(id))
+            assertFalse(env.legacyRepo.setPinned(id, true))
+            env.session.close()
+            val hidden = env.secure().list(null).first { it.meta.id == id }
+            assertNull(hidden.content)
+            row.fileId?.fill(0); row.metaBlob?.fill(0); row.dekWrap?.fill(0); row.previewBlob?.fill(0)
+        } finally {
+            dek.fill(0)
+        }
+    }
+
+    @Test
+    fun secureRepositoryUnlockOnRealSqliteReencryptsTheCompleteClipAndRecordsRecency() {
+        val root = dir()
+        val env = Env(root, session(root), random)
+        val prepared = prepareLockedClip(env, "complete sqlite unlock\nسطر ثان")
+        val repository = env.secure()
+        val before = snapshotUnlockState(env, prepared.id)
+        val unlockContext = repository.beginUnlockContext(prepared.id, env.session)
+            ?: fail("locked ACTIVE row must issue an unlock context")
+        val vaultId = env.session.vaultId.copyOf()
+
+        try {
+            assertTrue(
+                repository.unlockClip(prepared.id, unlockContext, env.session, vaultId, prepared.pinWrapKey)
+            )
+
+            val unlocked = env.storage.get(prepared.id)!!
+            val secure = env.storage.readSecure(prepared.id)!!
+            try {
+                assertFalse(unlocked.locked)
+                assertEquals(ClipAction.UNLOCK, unlocked.lastAction)
+                assertTrue("UNLOCK must advance the recency stamp", unlocked.lastActionAt > before.meta.lastActionAt)
+                assertEquals(StorageState.ACTIVE, unlocked.storageState)
+                assertEquals(PendingKind.NONE, unlocked.pendingKind)
+                assertTrue(unlocked.bodyFile != before.meta.bodyFile)
+                assertTrue(secure.fileId != null && !before.secure.fileId!!.contentEquals(secure.fileId!!))
+                assertNull(secure.dekWrap)
+                assertNotNull(secure.previewBlob)
+                assertEquals("complete sqlite unlock\nسطر ثان", repository.readText(prepared.id, env.session))
+                assertFalse("old body is deleted only after SQLite commits", env.enc.exists(before.meta.bodyFile))
+                assertEquals(setOf(unlocked.bodyFile), finalBodyNames(root))
+                assertTrue(File(root, "enc_tmp").listFiles().isNullOrEmpty())
+            } finally {
+                wipeSecureRow(secure)
+            }
+        } finally {
+            vaultId.fill(0)
+            prepared.pinWrapKey.fill(0)
+            wipeUnlockSnapshot(before)
+        }
+    }
+
+    @Test
+    fun secureRepositoryUnlockFailureBoundariesPreserveEveryRealSqliteValueAndFile() {
+        val root = dir()
+        val env = Env(root, session(root), random)
+        val prepared = prepareLockedClip(env, "sqlite unlock failure marker")
+        val before = snapshotUnlockState(env, prepared.id)
+        val failurePoints = listOf(
+            SecurePoints.UNLOCK_AFTER_TEMP_WRITE,
+            SecurePoints.UNLOCK_AFTER_COMMIT,
+            SecurePoints.UNLOCK_AFTER_VERIFY
+        )
+
+        try {
+            for (failurePoint in failurePoints) {
+                val repository = env.secure(
+                    StepHook { reached ->
+                        if (reached == failurePoint) throw IllegalStateException("injected $failurePoint")
+                    }
+                )
+                val unlockContext = repository.beginUnlockContext(prepared.id, env.session)
+                    ?: fail("locked row must issue a fresh context for $failurePoint")
+                val vaultId = env.session.vaultId.copyOf()
+                try {
+                    assertFalse(
+                        "injected failure at $failurePoint must reject the transition",
+                        repository.unlockClip(prepared.id, unlockContext, env.session, vaultId, prepared.pinWrapKey)
+                    )
+                } finally {
+                    vaultId.fill(0)
+                }
+
+                assertUnlockStateUnchanged(env, prepared.id, before)
+                assertUnlockBodyAccessDenied(
+                    repository, prepared.id, env.session, ClipAccessDeniedException.Reason.NO_GRANT
+                )
+            }
+        } finally {
+            prepared.pinWrapKey.fill(0)
+            wipeUnlockSnapshot(before)
+        }
+    }
+
+    @Test
+    fun closingTheVaultSessionAtTheUnlockCommitBarrierRejectsBeforeSqliteReplacement() {
+        val root = dir()
+        val env = Env(root, session(root), random)
+        val prepared = prepareLockedClip(env, "sqlite unlock session race")
+        val before = snapshotUnlockState(env, prepared.id)
+        val reached = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val failure = AtomicReference<Throwable?>(null)
+        val result = AtomicReference<Boolean?>(null)
+        val repository = env.secure(
+            StepHook { point ->
+                if (point == SecurePoints.UNLOCK_AFTER_VERIFY) {
+                    reached.countDown()
+                    if (!release.await(10, TimeUnit.SECONDS)) {
+                        throw AssertionError("unlock commit barrier timed out")
+                    }
+                }
+            }
+        )
+        val unlockContext = repository.beginUnlockContext(prepared.id, env.session)
+            ?: fail("locked row must issue an unlock context")
+        val vaultId = env.session.vaultId.copyOf()
+        val worker = Thread({
+            try {
+                result.set(repository.unlockClip(prepared.id, unlockContext, env.session, vaultId, prepared.pinWrapKey))
+            } catch (error: Throwable) {
+                failure.set(error)
+            }
+        }, "sqlite-unlock-session-race")
+
+        try {
+            worker.start()
+            assertTrue("unlock must reach the pre-SQLite barrier", reached.await(10, TimeUnit.SECONDS))
+            env.session.close()
+        } finally {
+            release.countDown()
+            worker.join(10_000L)
+            vaultId.fill(0)
         }
 
-        assertNull(env.legacyRepo.readText(id))
-        assertFalse(env.legacyRepo.setPinned(id, true))
+        assertFalse("unlock worker must terminate", worker.isAlive)
+        failure.get()?.let { throw AssertionError("unlock race worker failed", it) }
+        assertEquals(false, result.get())
+        assertUnlockStateUnchanged(env, prepared.id, before)
+        assertUnlockBodyAccessDenied(
+            repository, prepared.id, env.session, ClipAccessDeniedException.Reason.NO_SESSION
+        )
+        prepared.pinWrapKey.fill(0)
+        wipeUnlockSnapshot(before)
+    }
 
-        val unlockContext = env.authority.issueUnlockContext(id, env.session)
-            ?: throw AssertionError("eligible SQLite row did not produce an unlock context")
-        env.authority.grantLocked(unlockContext, id, dek)
+    @Test
+    fun aRowChangeAtTheUnlockCommitBarrierRejectsBeforeSqliteReplacement() {
+        val root = dir()
+        val env = Env(root, session(root), random)
+        val prepared = prepareLockedClip(env, "sqlite unlock row race")
+        val before = snapshotUnlockState(env, prepared.id)
+        val reached = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val failure = AtomicReference<Throwable?>(null)
+        val result = AtomicReference<Boolean?>(null)
+        val repository = env.secure(
+            StepHook { point ->
+                if (point == SecurePoints.UNLOCK_AFTER_VERIFY) {
+                    reached.countDown()
+                    if (!release.await(10, TimeUnit.SECONDS)) {
+                        throw AssertionError("unlock row-change barrier timed out")
+                    }
+                }
+            }
+        )
+        val unlockContext = repository.beginUnlockContext(prepared.id, env.session)
+            ?: fail("locked row must issue an unlock context")
+        val vaultId = env.session.vaultId.copyOf()
+        val worker = Thread({
+            try {
+                result.set(repository.unlockClip(prepared.id, unlockContext, env.session, vaultId, prepared.pinWrapKey))
+            } catch (error: Throwable) {
+                failure.set(error)
+            }
+        }, "sqlite-unlock-row-race")
 
-        assertEquals("locked real", env.secure().readText(id, env.session))
-        assertEquals(1, env.secure().deleteMany(listOf(id)).deleted.size)
+        try {
+            worker.start()
+            assertTrue("unlock must reach the pre-SQLite barrier", reached.await(10, TimeUnit.SECONDS))
+            env.storage.setPinned(prepared.id, true, 17)
+        } finally {
+            release.countDown()
+            worker.join(10_000L)
+            vaultId.fill(0)
+        }
+
+        assertFalse("unlock worker must terminate", worker.isAlive)
+        failure.get()?.let { throw AssertionError("unlock row-race worker failed", it) }
+        assertEquals(false, result.get())
+        val expectedAfterConcurrentMutation = before.meta.copy(pinned = true, pinPos = 17)
+        assertEquals(expectedAfterConcurrentMutation, env.storage.get(prepared.id))
+        val currentSecure = env.storage.readSecure(prepared.id)!!
+        try {
+            assertSecureRowEquals(before.secure, currentSecure)
+        } finally {
+            wipeSecureRow(currentSecure)
+        }
+        assertTrue(
+            "the old body must remain byte-for-byte unchanged",
+            before.bodyDigest.contentEquals(bodyDigest(root, before.meta.bodyFile))
+        )
+        assertEquals(before.finalFiles, finalBodyNames(root))
+        assertTrue(File(root, "enc_tmp").listFiles().isNullOrEmpty())
+        assertUnlockBodyAccessDenied(
+            repository, prepared.id, env.session, ClipAccessDeniedException.Reason.NO_GRANT
+        )
+        prepared.pinWrapKey.fill(0)
+        wipeUnlockSnapshot(before)
     }
 
     @Test

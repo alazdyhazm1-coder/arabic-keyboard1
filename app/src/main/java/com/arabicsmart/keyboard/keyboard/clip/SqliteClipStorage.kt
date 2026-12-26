@@ -52,6 +52,12 @@ class SqliteClipStorage(dbFile: File) : ClipStorage, SecureRowStorage, ClipMigra
                 targetVersion = ClipSchema.VERSION_4,
                 statements = ClipSchema.UPGRADE_3_TO_4
             )
+            applyVersionStep(
+                database,
+                expectedVersion = ClipSchema.VERSION_4,
+                targetVersion = ClipSchema.VERSION_5,
+                statements = ClipSchema.UPGRADE_4_TO_5
+            )
 
             val finalVersion = database.version
             check(finalVersion == ClipSchema.CURRENT_VERSION) {
@@ -230,6 +236,10 @@ class SqliteClipStorage(dbFile: File) : ClipStorage, SecureRowStorage, ClipMigra
     }
 
     override fun deleteAll() {
+        if (!db.inTransaction()) return inTransaction { deleteAll() }
+        if (!enableAndVerifySecureDeleteOnCurrentTransaction()) {
+            throw IllegalStateException("secure_delete is unavailable on the active SQLite connection")
+        }
         db.delete("clips", null, null)
     }
 
@@ -261,6 +271,10 @@ class SqliteClipStorage(dbFile: File) : ClipStorage, SecureRowStorage, ClipMigra
     }
 
     override fun deleteMany(ids: Collection<Long>) {
+        if (!db.inTransaction()) return inTransaction { deleteMany(ids) }
+        if (!enableAndVerifySecureDeleteOnCurrentTransaction()) {
+            throw IllegalStateException("secure_delete is unavailable on the active SQLite connection")
+        }
         // يُستدعى داخل inTransaction من المستودع: كلها أو لا شيء.
         for (id in ids) {
             db.delete("clips", "id = ?", arrayOf(id.toString()))
@@ -481,12 +495,16 @@ class SqliteClipStorage(dbFile: File) : ClipStorage, SecureRowStorage, ClipMigra
         return db.insertOrThrow("clips", null, values)
     }
 
-    override fun activateCreate(id: Long, metaBlob: ByteArray, dekWrap: ByteArray?): Boolean {
+    override fun activateCreate(id: Long, metaBlob: ByteArray, dekWrap: ByteArray?): Boolean =
+        activateCreateWithPreview(id, metaBlob, dekWrap, byteArrayOf())
+
+    override fun activateCreateWithPreview(id: Long, metaBlob: ByteArray, dekWrap: ByteArray?, previewBlob: ByteArray): Boolean {
         val values = ContentValues()
         values.put("storage_state", StorageState.ACTIVE)
         values.put("pending_kind", PendingKind.NONE)
         values.put("meta_blob", metaBlob)
         values.put("dek_wrap", dekWrap)
+        if (previewBlob.isEmpty()) values.putNull("preview_blob") else values.put("preview_blob", previewBlob)
         values.putNull("pending_dest")
 
         return db.update(
@@ -517,20 +535,24 @@ class SqliteClipStorage(dbFile: File) : ClipStorage, SecureRowStorage, ClipMigra
         ) > 0
     }
 
-    override fun activateMigration(id: Long, metaBlob: ByteArray): Boolean {
+    override fun activateMigration(id: Long, metaBlob: ByteArray): Boolean =
+        activateMigrationWithPreview(id, metaBlob, byteArrayOf())
+
+    override fun activateMigrationWithPreview(id: Long, metaBlob: ByteArray, previewBlob: ByteArray): Boolean {
         if (!db.inTransaction()) {
-            return inTransaction { activateMigration(id, metaBlob) }
+            return inTransaction { activateMigrationWithPreview(id, metaBlob, previewBlob) }
         }
         if (!enableAndVerifySecureDeleteOnCurrentTransaction()) return false
         // body_file ← pending_dest قبل تفريغ pending_* (كل التعيينات تقرأ القيم القديمة للصف).
         val sql = "UPDATE clips SET storage_state = 2, pending_kind = 0, format_version = 1, " +
-            "body_file = pending_dest, meta_blob = ?, line_count = 0, char_count = 0, byte_count = 0, " +
+            "body_file = pending_dest, meta_blob = ?, preview_blob = ?, line_count = 0, char_count = 0, byte_count = 0, " +
             "content_hash = '', preview = '', preview_tail = '', pending_src = NULL, pending_dest = NULL " +
             "WHERE id = ? AND storage_state = 1 AND pending_kind = 2 AND pending_dest IS NOT NULL AND locked = 0"
 
         db.compileStatement(sql).use { statement ->
             statement.bindBlob(1, metaBlob)
-            statement.bindLong(2, id)
+            if (previewBlob.isEmpty()) statement.bindNull(2) else statement.bindBlob(2, previewBlob)
+            statement.bindLong(3, id)
 
             return statement.executeUpdateDelete() > 0
         }
@@ -561,14 +583,15 @@ class SqliteClipStorage(dbFile: File) : ClipStorage, SecureRowStorage, ClipMigra
 
     override fun readSecure(id: Long): SecureRow? =
         db.rawQuery(
-            "SELECT file_id, meta_blob, dek_wrap FROM clips WHERE id = ?",
+            "SELECT file_id, meta_blob, dek_wrap, preview_blob FROM clips WHERE id = ?",
             arrayOf(id.toString())
         ).use { c ->
             if (c.moveToFirst()) {
                 SecureRow(
                     if (c.isNull(0)) null else c.getBlob(0),
                     if (c.isNull(1)) null else c.getBlob(1),
-                    if (c.isNull(2)) null else c.getBlob(2)
+                    if (c.isNull(2)) null else c.getBlob(2),
+                    if (c.isNull(3)) null else c.getBlob(3)
                 )
             } else {
                 null
@@ -748,11 +771,21 @@ class SqliteClipStorage(dbFile: File) : ClipStorage, SecureRowStorage, ClipMigra
         newBodyFile: String,
         newFileId: ByteArray,
         metaBlob: ByteArray
+    ): Boolean = replaceActiveContentWithPreview(id, expectedBodyFile, newBodyFile, newFileId, metaBlob, byteArrayOf())
+
+    override fun replaceActiveContentWithPreview(
+        id: Long, expectedBodyFile: String, newBodyFile: String, newFileId: ByteArray,
+        metaBlob: ByteArray, previewBlob: ByteArray
     ): Boolean {
+        if (!db.inTransaction()) return inTransaction {
+            replaceActiveContentWithPreview(id, expectedBodyFile, newBodyFile, newFileId, metaBlob, previewBlob)
+        }
+        if (!enableAndVerifySecureDeleteOnCurrentTransaction()) return false
         val values = ContentValues()
         values.put("body_file", newBodyFile)
         values.put("file_id", newFileId)
         values.put("meta_blob", metaBlob)
+        if (previewBlob.isEmpty()) values.putNull("preview_blob") else values.put("preview_blob", previewBlob)
 
         return db.update(
             "clips",
@@ -767,37 +800,91 @@ class SqliteClipStorage(dbFile: File) : ClipStorage, SecureRowStorage, ClipMigra
      * يضمن مقارنة BLOB الثنائية الفعلية، ولا تُمس أعمدة الهوية أو الترتيب أو التواريخ.
      */
     override fun replaceActiveContentAndLock(
-        id: Long,
-        expectedBodyFile: String,
-        expectedFileId: ByteArray,
-        newBodyFile: String,
-        newFileId: ByteArray,
-        metaBlob: ByteArray,
-        dekWrap: ByteArray
+        id: Long, expectedBodyFile: String, expectedFileId: ByteArray, newBodyFile: String,
+        newFileId: ByteArray, metaBlob: ByteArray, dekWrap: ByteArray
+    ): Boolean = replaceActiveContentAndLockWithPreview(
+        id, expectedBodyFile, expectedFileId, newBodyFile, newFileId, metaBlob, dekWrap, byteArrayOf(), 0L
+    )
+
+    override fun replaceActiveContentAndLockWithPreview(
+        id: Long, expectedBodyFile: String, expectedFileId: ByteArray, newBodyFile: String,
+        newFileId: ByteArray, metaBlob: ByteArray, dekWrap: ByteArray, previewBlob: ByteArray,
+        actionAt: Long
     ): Boolean {
         if (!db.inTransaction()) {
             return inTransaction {
-                replaceActiveContentAndLock(
-                    id, expectedBodyFile, expectedFileId, newBodyFile, newFileId, metaBlob, dekWrap
+                replaceActiveContentAndLockWithPreview(
+                    id, expectedBodyFile, expectedFileId, newBodyFile, newFileId, metaBlob, dekWrap, previewBlob, actionAt
                 )
             }
         }
+        if (!enableAndVerifySecureDeleteOnCurrentTransaction()) return false
         if (expectedFileId.size != 16 || newFileId.size != 16 || dekWrap.isEmpty()) return false
 
-        val sql = "UPDATE clips SET body_file = ?, file_id = ?, meta_blob = ?, locked = 1, dek_wrap = ? " +
+        val previewAssignment = if (previewBlob.isEmpty()) "preview_blob = NULL" else "preview_blob = ?"
+        val sql = "UPDATE clips SET body_file = ?, file_id = ?, meta_blob = ?, $previewAssignment, locked = 1, dek_wrap = ?, last_action = ?, last_action_at = ? " +
             "WHERE id = ? AND storage_state = ? AND pending_kind = ? AND format_version = ? " +
             "AND locked = 0 AND dek_wrap IS NULL AND body_file = ? AND file_id = ?"
         db.compileStatement(sql).use { statement ->
             statement.bindString(1, newBodyFile)
             statement.bindBlob(2, newFileId)
             statement.bindBlob(3, metaBlob)
-            statement.bindBlob(4, dekWrap)
-            statement.bindLong(5, id)
-            statement.bindLong(6, StorageState.ACTIVE.toLong())
-            statement.bindLong(7, PendingKind.NONE.toLong())
-            statement.bindLong(8, BodyFormat.ENCRYPTED_V1.toLong())
-            statement.bindString(9, expectedBodyFile)
-            statement.bindBlob(10, expectedFileId)
+            if (!previewBlob.isEmpty()) statement.bindBlob(4, previewBlob)
+            val offset = if (previewBlob.isEmpty()) 4 else 5
+            statement.bindBlob(offset, dekWrap)
+            statement.bindLong(offset + 1, ClipAction.LOCK.toLong())
+            statement.bindLong(offset + 2, actionAt)
+            statement.bindLong(offset + 3, id)
+            statement.bindLong(offset + 4, StorageState.ACTIVE.toLong())
+            statement.bindLong(offset + 5, PendingKind.NONE.toLong())
+            statement.bindLong(offset + 6, BodyFormat.ENCRYPTED_V1.toLong())
+            statement.bindString(offset + 7, expectedBodyFile)
+            statement.bindBlob(offset + 8, expectedFileId)
+            return statement.executeUpdateDelete() == 1
+        }
+    }
+
+    override fun replaceActiveContentAndUnlock(
+        id: Long, expectedBodyFile: String, expectedFileId: ByteArray, newBodyFile: String,
+        newFileId: ByteArray, metaBlob: ByteArray, previewBlob: ByteArray, actionAt: Long
+    ): Boolean {
+        if (!db.inTransaction()) return inTransaction {
+            replaceActiveContentAndUnlock(id, expectedBodyFile, expectedFileId, newBodyFile, newFileId, metaBlob, previewBlob, actionAt)
+        }
+        if (!enableAndVerifySecureDeleteOnCurrentTransaction()) return false
+        if (expectedFileId.size != 16 || newFileId.size != 16) return false
+        val previewAssignment = if (previewBlob.isEmpty()) "preview_blob = NULL" else "preview_blob = ?"
+        val sql = "UPDATE clips SET body_file = ?, file_id = ?, meta_blob = ?, $previewAssignment, locked = 0, dek_wrap = NULL, last_action = ?, last_action_at = ? " +
+            "WHERE id = ? AND storage_state = ? AND pending_kind = ? AND format_version = ? " +
+            "AND locked = 1 AND dek_wrap IS NOT NULL AND body_file = ? AND file_id = ?"
+        db.compileStatement(sql).use { statement ->
+            statement.bindString(1, newBodyFile)
+            statement.bindBlob(2, newFileId)
+            statement.bindBlob(3, metaBlob)
+            if (!previewBlob.isEmpty()) statement.bindBlob(4, previewBlob)
+            val offset = if (previewBlob.isEmpty()) 4 else 5
+            statement.bindLong(offset, ClipAction.UNLOCK.toLong())
+            statement.bindLong(offset + 1, actionAt)
+            statement.bindLong(offset + 2, id)
+            statement.bindLong(offset + 3, StorageState.ACTIVE.toLong())
+            statement.bindLong(offset + 4, PendingKind.NONE.toLong())
+            statement.bindLong(offset + 5, BodyFormat.ENCRYPTED_V1.toLong())
+            statement.bindString(offset + 6, expectedBodyFile)
+            statement.bindBlob(offset + 7, expectedFileId)
+            return statement.executeUpdateDelete() == 1
+        }
+    }
+
+    override fun updatePreviewBlob(id: Long, expectedFileId: ByteArray, previewBlob: ByteArray): Boolean {
+        if (expectedFileId.size != 16) return false
+        val sql = "UPDATE clips SET preview_blob = ? WHERE id = ? AND storage_state = ? " +
+            "AND format_version = ? AND locked = 0 AND file_id = ? AND preview_blob IS NULL"
+        db.compileStatement(sql).use { statement ->
+            statement.bindBlob(1, previewBlob)
+            statement.bindLong(2, id)
+            statement.bindLong(3, StorageState.ACTIVE.toLong())
+            statement.bindLong(4, BodyFormat.ENCRYPTED_V1.toLong())
+            statement.bindBlob(5, expectedFileId)
             return statement.executeUpdateDelete() == 1
         }
     }

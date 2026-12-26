@@ -129,6 +129,25 @@ class ClipRecencyOrderingTest {
     }
 
     @Test
+    fun lockAndUnlockTransitionsAreEligibleRecentActions() {
+        val lockItems = base().map {
+            if (it.id == 2L) it.copy(lastAction = ClipAction.LOCK, lastActionAt = 50L) else it
+        }
+        assertEquals(2L, ClipOrdering.recentId(lockItems))
+        assertEquals(listOf(2L, 1L, 4L, 3L), ids(ClipOrdering.display(lockItems)))
+
+        val unlockItems = base().map {
+            if (it.id == 3L) it.copy(lastAction = ClipAction.UNLOCK, lastActionAt = 60L) else it
+        }
+        assertEquals(3L, ClipOrdering.recentId(unlockItems))
+        assertEquals(listOf(3L, 2L, 1L, 4L), ids(ClipOrdering.display(unlockItems)))
+        assertTrue(ClipAction.isValid(ClipAction.LOCK))
+        assertTrue(ClipAction.isValid(ClipAction.UNLOCK))
+        assertTrue(ClipAction.isRecencyEligible(ClipAction.LOCK))
+        assertTrue(ClipAction.isRecencyEligible(ClipAction.UNLOCK))
+    }
+
+    @Test
     fun unpinOldIsNeverTheRecentRowButUnpinRecentAndPinAre() {
         val items = listOf(
             meta(1, action = ClipAction.COPY, at = 10),
