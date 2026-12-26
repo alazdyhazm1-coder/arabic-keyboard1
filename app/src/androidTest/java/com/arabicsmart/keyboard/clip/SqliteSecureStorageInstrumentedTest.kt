@@ -436,7 +436,9 @@ class SqliteSecureStorageInstrumentedTest {
             put("locked", 1)
             put("dek_wrap", dekWrap)
         }
-        val id = raw(file).use { it.insertOrThrow("clips", null, values) }
+        val id = SQLiteDatabase.openOrCreateDatabase(file, null).use { db ->
+            db.insertOrThrow("clips", null, values)
+        }
 
         val storage = SqliteClipStorage(file)
         assertEquals(ClipSchema.VERSION_5, version(file))
@@ -470,11 +472,25 @@ class SqliteSecureStorageInstrumentedTest {
         val upgraded = SqliteClipStorage(file)
         assertEquals(ClipSchema.VERSION_5, version(file))
         assertTrue(columns(file).contains("preview_blob"))
-        assertTrue(upgraded.all().isEmpty())
+        assertEquals(v2Rows.size, upgraded.all().size)
+        assertV2RowsPreserved(upgraded)
 
-        SqliteClipStorage(file)
+        fun assertLegacyPreviewProjectionRemainsNull() {
+            raw(file).use { db ->
+                db.rawQuery("SELECT COUNT(*) FROM clips WHERE preview_blob IS NULL", null).use { cursor ->
+                    assertTrue(cursor.moveToFirst())
+                    assertEquals(v2Rows.size, cursor.getInt(0))
+                }
+            }
+        }
+        assertLegacyPreviewProjectionRemainsNull()
+
+        val reopened = SqliteClipStorage(file)
         assertEquals(ClipSchema.VERSION_5, version(file))
         assertTrue(columns(file).contains("preview_blob"))
+        assertEquals(v2Rows.size, reopened.all().size)
+        assertV2RowsPreserved(reopened)
+        assertLegacyPreviewProjectionRemainsNull()
     }
 
     @Test
@@ -1258,7 +1274,7 @@ class SqliteSecureStorageInstrumentedTest {
             assertEquals(SecureClipView.Status.VISIBLE, view.status)
             assertEquals("locked real", view.content?.preview)
             assertEquals(0, view.content?.lineCount)
-            assertEquals(0, view.content?.byteCount)
+            assertEquals(0L, view.content?.byteCount)
             try {
                 env.secure().readText(id, env.session)
                 fail("an encrypted preview projection must never grant body access")
