@@ -3,6 +3,7 @@ package com.arabicsmart.keyboard
 import com.arabicsmart.keyboard.clip.ChunkNotSentException
 import com.arabicsmart.keyboard.clip.ChunkUncertainException
 import com.arabicsmart.keyboard.clip.ClipLimits
+import com.arabicsmart.keyboard.clip.ClipAccessDeniedException
 import com.arabicsmart.keyboard.clip.ClipMessages
 import com.arabicsmart.keyboard.clip.PasteSession
 import com.arabicsmart.keyboard.clip.SaveResult
@@ -15,6 +16,26 @@ import org.junit.Test
 class ClipMessagesTest {
 
     private fun session(): PasteSession = PasteSession(listOf("a", "b", "c"), 1)
+
+    @Test
+    fun accessDeniedMapsAllCurrentReasonsToTheirMessages() {
+        assertEquals(
+            ClipMessages.VAULT_LOCKED,
+            ClipMessages.accessDenied(ClipAccessDeniedException.Reason.NO_SESSION)
+        )
+        assertEquals(
+            ClipMessages.CLIP_LOCKED,
+            ClipMessages.accessDenied(ClipAccessDeniedException.Reason.NO_GRANT)
+        )
+        assertEquals(
+            ClipMessages.ACCESS_DENIED,
+            ClipMessages.accessDenied(ClipAccessDeniedException.Reason.NOT_ENCRYPTED)
+        )
+        assertEquals(
+            ClipMessages.ACCESS_DENIED,
+            ClipMessages.accessDenied(ClipAccessDeniedException.Reason.NOT_READY)
+        )
+    }
 
     @Test
     fun completionIsClaimedOnlyWhenEveryChunkWasSent() {

@@ -467,10 +467,9 @@ class ClipEditActivity : Activity(), EditRequestTarget, ClipDraftCoordinator.Edi
             }
         }, { reason ->
             if (reason == ClipAccessDeniedException.Reason.NO_SESSION ||
-                reason == ClipAccessDeniedException.Reason.NO_GRANT ||
-                reason == ClipAccessDeniedException.Reason.GRANT_EXPIRED
+                reason == ClipAccessDeniedException.Reason.NO_GRANT
             ) {
-                // لا نترك مسودة نصية لمقطع مشفر بعد رفض فتحه والخزنة مقفلة.
+                // لا نترك مسودة نصية لمقطع مشفر بعد رفض الوصول بسبب قفل الخزنة أو قفل المقطع الفردي.
                 drafts.delete(id)
             }
             if (loadGate.isCurrent(token) && !isFinishing && !isDestroyed) {
