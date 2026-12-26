@@ -1285,7 +1285,7 @@ class SqliteSecureStorageInstrumentedTest {
         val repository = env.secure()
         val before = snapshotUnlockState(env, prepared.id)
         val unlockContext = repository.beginUnlockContext(prepared.id, env.session)
-            ?: fail("locked ACTIVE row must issue an unlock context")
+            ?: throw AssertionError("locked ACTIVE row must issue an unlock context")
         val vaultId = env.session.vaultId.copyOf()
 
         try {
@@ -1339,7 +1339,7 @@ class SqliteSecureStorageInstrumentedTest {
                     }
                 )
                 val unlockContext = repository.beginUnlockContext(prepared.id, env.session)
-                    ?: fail("locked row must issue a fresh context for $failurePoint")
+                    ?: throw AssertionError("locked row must issue a fresh context for $failurePoint")
                 val vaultId = env.session.vaultId.copyOf()
                 try {
                     assertFalse(
@@ -1382,7 +1382,7 @@ class SqliteSecureStorageInstrumentedTest {
             }
         )
         val unlockContext = repository.beginUnlockContext(prepared.id, env.session)
-            ?: fail("locked row must issue an unlock context")
+            ?: throw AssertionError("locked row must issue an unlock context")
         val vaultId = env.session.vaultId.copyOf()
         val worker = Thread({
             try {
@@ -1434,7 +1434,7 @@ class SqliteSecureStorageInstrumentedTest {
             }
         )
         val unlockContext = repository.beginUnlockContext(prepared.id, env.session)
-            ?: fail("locked row must issue an unlock context")
+            ?: throw AssertionError("locked row must issue an unlock context")
         val vaultId = env.session.vaultId.copyOf()
         val worker = Thread({
             try {

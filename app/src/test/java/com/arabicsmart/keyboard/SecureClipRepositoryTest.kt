@@ -16,6 +16,7 @@ import com.arabicsmart.keyboard.clip.SecureContentHasher
 import com.arabicsmart.keyboard.clip.Utf8
 import com.arabicsmart.keyboard.clip.ClipAccessDeniedException
 import com.arabicsmart.keyboard.clip.ClipAction
+import com.arabicsmart.keyboard.clip.ClipOrdering
 import com.arabicsmart.keyboard.clip.ClipBodyFiles
 import com.arabicsmart.keyboard.clip.ClipHasher
 import com.arabicsmart.keyboard.clip.ClipLineIndexer
@@ -107,6 +108,27 @@ internal class PreviewMemorySecureStorage(
     com.arabicsmart.keyboard.clip.ClipMigrationMaintenance by backing {
 
     private val previews = HashMap<Long, ByteArray>()
+
+    override fun allIncludingHidden(): List<ClipMeta> =
+        backing.allIncludingHidden()
+
+    override fun getIncludingHidden(id: Long): ClipMeta? =
+        backing.getIncludingHidden(id)
+
+    var migrationDatabaseState: com.arabicsmart.keyboard.clip.ClipMigrationDatabaseState
+        get() = backing.migrationDatabaseState
+        set(value) {
+            backing.migrationDatabaseState = value
+        }
+
+    fun setLockedAndWrap(
+        id: Long,
+        locked: Boolean,
+        dekWrap: ByteArray?
+    ): Boolean = backing.setLockedAndWrap(id, locked, dekWrap)
+
+    fun setMetaBlobForTest(id: Long, blob: ByteArray): Boolean =
+        backing.setMetaBlobForTest(id, blob)
 
     override fun readSecure(id: Long): com.arabicsmart.keyboard.clip.SecureRow? {
         val row = backing.readSecure(id) ?: return null
@@ -408,7 +430,7 @@ class SecureClipRepositoryTest {
                     }
                 )
                 val context = repository.beginUnlockContext(prepared.id, live)
-                    ?: fail("unlock context missing at $point")
+                    ?: throw AssertionError("unlock context missing at $point")
                 val vaultId = live.vaultId.copyOf()
                 try {
                     assertFalse(

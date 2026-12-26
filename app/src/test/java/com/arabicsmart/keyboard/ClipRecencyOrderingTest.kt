@@ -5,6 +5,7 @@ import com.arabicsmart.keyboard.clip.ClipMeta
 import com.arabicsmart.keyboard.clip.ClipOrdering
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /** المقارن وسطر الحداثة (8.1 §6): منطق نقي. */

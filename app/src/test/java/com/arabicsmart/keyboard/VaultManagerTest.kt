@@ -578,7 +578,7 @@ class VaultManagerTest {
     }
 
     @Test
-    fun authorityTicketAndRealVaultManagerShareTheAtomicLockBoundary() {
+    fun authorityTicketForUnlockedClipAndRealVaultManagerShareTheAtomicLockBoundary() {
         val env = Env()
         val manager = env.manager()
         assertTrue(env.setup(manager).ok)
@@ -588,13 +588,11 @@ class VaultManagerTest {
             storageState = StorageState.ACTIVE,
             pendingKind = PendingKind.NONE,
             formatVersion = BodyFormat.ENCRYPTED_V1,
-            locked = true
+            locked = false
         )
         val rows = mapOf(meta.id to meta)
         val authority = ClipAccessAuthority({ 1_000L }, VaultManagerClipAccessGuard(manager)) { rows[it] }
-        val context = authority.issueUnlockContext(meta.id, session)!!
-        authority.grantLocked(context, meta.id, ByteArray(32) { 8 })
-        val ticket = authority.issueTicket(meta.id, ClipAccessOperation.COPY)!!
+        val ticket = authority.issueTicket(meta.id, ClipAccessOperation.COPY, session)!!
         val entered = CountDownLatch(1)
         val release = CountDownLatch(1)
         val lockStarted = CountDownLatch(1)
