@@ -9,7 +9,7 @@ import com.arabicsmart.keyboard.clip.ClipRead
 import com.arabicsmart.keyboard.clip.ClipSource
 import com.arabicsmart.keyboard.clip.OneShot
 import com.arabicsmart.keyboard.clip.SaveResult
-import com.arabicsmart.keyboard.clip.ViewerMessages
+import com.arabicsmart.keyboard.clip.ClipShareMessages
 import java.io.File
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -189,10 +189,10 @@ class ClipLiveRefreshTest {
 
     @Test
     fun confirmButtonLabelsAreExactlyProceedAndCancel() {
-        assertEquals("متابعة", ViewerMessages.SHARE_PROCEED)
-        assertEquals("إلغاء", ViewerMessages.SHARE_CANCEL)
-        assertTrue(ViewerMessages.SHARE_WARNING.contains("سيغادر المحتوى مساحة هذا التطبيق"))
-        assertTrue(ViewerMessages.SHARE_WARNING.contains("قد يحتفظ التطبيق المستقبِل"))
+        assertEquals("متابعة", ClipShareMessages.SHARE_PROCEED)
+        assertEquals("إلغاء", ClipShareMessages.SHARE_CANCEL)
+        assertTrue(ClipShareMessages.SHARE_WARNING.contains("سيغادر المحتوى مساحة هذا التطبيق"))
+        assertTrue(ClipShareMessages.SHARE_WARNING.contains("قد يحتفظ التطبيق المستقبِل"))
     }
 
     // ---- فحوص نصية للمصدر (لا تثبت سلوك Android) ----
@@ -240,43 +240,83 @@ class ClipLiveRefreshTest {
     }
 
     @Test
-    fun sourceViewerOnlyRequestsShareAndTheEngineIsTheSinglePreparationPath() {
-        val viewer = read("clip/ClipViewerPanel.kt")
+    fun sourceSharePreparationIsCentralizedAfterViewerRemoval() {
+        val viewerFile = File(root + "clip/ClipViewerPanel.kt")
         val engine = read("clip/ClipShareEngine.kt")
+        val service = read("ime/ArabicImeService.kt")
 
-        assertFalse(viewer.contains("confirmCard"))
-        assertFalse(viewer.contains("confirmingShare"))
-        assertFalse(viewer.contains("SHARE_WARNING"))
-        assertFalse(viewer.contains("ShareIntents"))
-        assertFalse(viewer.contains("ShareFiles"))
-        assertFalse(viewer.contains("PrepOutcome"))
-        assertTrue(viewer.contains("callbacks.onShareRequest(snapshotState())"))
-        assertEquals(1, Regex("ShareIntents\\.textShare").findAll(engine).count())
-        assertEquals(1, Regex("ShareIntents\\.fileShare").findAll(engine).count())
-        assertEquals(1, Regex("shareFiles\\.createFrom").findAll(engine).count())
+        // الملف الكامل للعارض حُذف؛ لا نحاول قراءته ولا نستدعي توقيعاته القديمة.
+        assertFalse("full viewer source must remain removed", viewerFile.exists())
+
+        // إنشاء Intent النص/الملف وإنشاء ملف المشاركة تبقى في محرك التجهيز المركزي وحده.
+        assertEquals(1, Regex("""ShareIntents\.textShare""").findAll(engine).count())
+        assertEquals(1, Regex("""ShareIntents\.fileShare""").findAll(engine).count())
+        assertEquals(1, Regex("""shareFiles\.createFrom""").findAll(engine).count())
+        assertTrue(engine.contains("shareFiles.createFrom(source)"))
+        assertTrue(service.contains("shareEngine.prepare(id)"))
+        assertFalse(service.contains("ShareIntents."))
+        assertFalse(service.contains("shareFiles.createFrom"))
+
+        val sourceRoot = File("src/main/java")
+        assertTrue("production source root missing", sourceRoot.isDirectory)
+        val preparationPattern =
+            Regex("""ShareIntents\.(textShare|fileShare)\s*\(|shareFiles\.createFrom\s*\(""")
+        val preparationFiles = sourceRoot.walkTopDown()
+            .filter { it.isFile && it.extension in setOf("kt", "java") }
+            .filter { sourceFile ->
+                preparationPattern.containsMatchIn(sourceFile.readText(Charsets.UTF_8))
+            }
+            .map { it.relativeTo(sourceRoot).invariantSeparatorsPath }
+            .toSet()
+
+        assertEquals(
+            setOf("com/arabicsmart/keyboard/keyboard/clip/ClipShareEngine.kt"),
+            preparationFiles
+        )
     }
 
     @Test
     fun sourceBothShareEntryPointsUseTheSameStandaloneConfirmation() {
+        val clipboard = read("clip/ClipboardPanel.kt")
         val service = read("ime/ArabicImeService.kt")
         val engine = read("clip/ClipShareEngine.kt")
         val factory = read("clip/ClipRouterFactory.kt")
-        val show = section(service, "private fun requestShare", "private fun startShare")
+        val longPress = section(clipboard, "column.setOnLongClickListener {", "column.setOnClickListener")
+        val moreButton = section(clipboard, "private fun moreButton(meta: ClipMeta)", "private fun openOptions(id: Long)")
+        val optionShare = section(clipboard, "private fun onOptionAction(action: OptionAction)", "private fun deleteFromOptions")
+        val listEntry = section(service, "private fun showClipList()", "private fun closeClipPanels")
+        val show = section(service, "private fun requestShare(id: Long)", "private fun startShare")
         val launch = section(service, "private fun launchShare", "private fun abortShare")
         val delivery = section(engine, "internal object ClipShareDelivery", "}")
         val lock = section(engine, "fun onVaultLocked()", "fun dispose()")
         val factoryLock = section(factory, "onVaultLocked = {", "onStateChanged =")
-        assertTrue(service.contains("requestShare(id, ViewerState.fromList(id))"))
-        assertTrue(service.contains("requestShare(state.clipId, state)"))
-        // التأكيد نفسه لا يُطلق Intent ولا يفتح العارض؛ الإلغاء وحده يغلقه (وبشرط حالة التأكيد).
+
+        // الضغط المطوّل وزر النقاط الثلاث يدخلان نافذة الخيارات نفسها.
+        assertTrue(longPress.contains("openOptions(meta.id)"))
+        assertTrue(moreButton.contains("openOptions(meta.id)"))
+        assertTrue(optionShare.contains("callbacks.onShare(id)"))
+        assertTrue(listEntry.contains("override fun onShare(id: Long)"))
+        assertTrue(listEntry.contains("requestShare(id)"))
+
+        // واجهة الخدمة الحالية تقبل المعرّف فقط، وتعرض تأكيدًا مستقلًا قبل بدء التجهيز.
+        assertEquals(1, Regex("""private fun requestShare\(id: Long\)""").findAll(service).count())
+        assertFalse(service.contains("requestShare(state.clipId"))
+        assertTrue(show.contains("ShareConfirmPanel("))
         assertFalse(show.contains("startActivity"))
         assertFalse(show.contains("openViewer("))
         assertTrue(show.contains("view.showExclusive(panel.view)"))
-        assertEquals(1, Regex("closeExclusive\\(\\)").findAll(show).count())
+        assertEquals(1, Regex("""closeExclusive\(\)""").findAll(show).count())
         assertTrue(show.contains("if (shareFlow.cancel())"))
+        assertTrue(show.contains("startShare(id)"))
+
+        // يبقى تسليم التجهيز مركزيًا؛ لا تنشئ الخدمة Intent أو ملف مشاركة مباشرة.
+        assertTrue(service.contains("shareEngine.prepare(id)"))
+        assertFalse(service.contains("ShareIntents."))
+        assertFalse(service.contains("shareFiles.createFrom"))
+
         // One final handoff in the service, and it is enclosed by the original SHARE ticket.
-        assertEquals(1, Regex("shareReturn\\.begin\\(").findAll(service).count())
-        assertEquals(1, Regex("startActivity\\(prepared\\.intent\\)").findAll(service).count())
+        assertEquals(1, Regex("""shareReturn\.begin\(""").findAll(service).count())
+        assertEquals(1, Regex("""startActivity\(prepared\.intent\)""").findAll(service).count())
         assertTrue(launch.contains("ClipShareDelivery.deliver("))
         assertTrue(launch.contains("{ startActivity(prepared.intent) }"))
         assertFalse(launch.contains("startActivity(intent)"))
@@ -297,9 +337,9 @@ class ClipLiveRefreshTest {
     fun sourceConfirmScreenIsStandaloneAndOnlyAsksForADecision() {
         val panel = read("clip/ShareConfirmPanel.kt")
 
-        assertTrue(panel.contains("ViewerMessages.SHARE_WARNING"))
-        assertTrue(panel.contains("ViewerMessages.SHARE_PROCEED"))
-        assertTrue(panel.contains("ViewerMessages.SHARE_CANCEL"))
+        assertTrue(panel.contains("ClipShareMessages.SHARE_WARNING"))
+        assertTrue(panel.contains("ClipShareMessages.SHARE_PROCEED"))
+        assertTrue(panel.contains("ClipShareMessages.SHARE_CANCEL"))
         assertTrue(panel.contains("decision.tryFire()"))
         assertFalse(panel.contains("ClipViewerPanel"))
         assertFalse(panel.contains("startActivity"))
@@ -321,7 +361,7 @@ class ClipLiveRefreshTest {
     @Test
     fun sourceClosingClipPanelsAlsoClosesTheConfirmation() {
         val service = read("ime/ArabicImeService.kt")
-        val close = section(service, "private fun closeClipPanels", "private fun disposeViewer")
+        val close = section(service, "private fun closeClipPanels", "private fun openEditScreen")
 
         assertTrue(close.contains("keyboardView?.closeExclusive()"))
     }
