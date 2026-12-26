@@ -262,7 +262,7 @@ class ClipboardPanel(
         listView.divider = null
         listView.dividerHeight = 0
 
-        emptyText = text(13f, ThemeSlot.STATUS_TEXT)        emptyText = text(13f, ThemeSlot.STATUS_TEXT)
+        emptyText = text(13f, ThemeSlot.STATUS_TEXT)
         emptyText.gravity = Gravity.CENTER
 
         frame.addView(
@@ -913,6 +913,90 @@ class ClipboardPanel(
         optionButtons[action] = button
         if (action == OptionAction.DELETE) cardDeleteButton = button
         return button
+    }
+
+    /** حوار تأكيد مستقل (8.1 §10): لا يبدأ أي حذف قبل «حذف»، و«إلغاء» أو اللمس خارجه يغلقه فقط. */
+    private fun showDeleteUnpinnedConfirm() {
+        closeOptions()
+        closeConfirm()
+
+        val layer = FrameLayout(context)
+        layer.setBackgroundColor(SCRIM_COLOR)
+        layer.isClickable = true
+        layer.setOnClickListener { closeConfirm() }
+
+        val box = LinearLayout(context)
+        box.orientation = LinearLayout.VERTICAL
+        box.layoutDirection = View.LAYOUT_DIRECTION_RTL
+        box.background = rounded(color(ThemeSlot.KEYBOARD_BG), 10)
+        box.setPadding(dp(14), dp(12), dp(14), dp(10))
+        box.isClickable = true
+
+        val title = text(15f, ThemeSlot.KEY_TEXT)
+        title.text = "تأكيد الحذف"
+
+        val message = text(13f, ThemeSlot.KEY_TEXT)
+        message.text = "سيؤدي الاستمرار إلى حذف جميع المقاطع غير المثبتة من الحافظة. لن تتأثر المقاطع المثبتة."
+        message.setPadding(0, dp(8), 0, dp(10))
+
+        val buttons = LinearLayout(context)
+        buttons.orientation = LinearLayout.HORIZONTAL
+
+        val delete = button("حذف") {
+            closeConfirm()
+            selected.clear()
+            manager.deleteUnpinned { reload() }
+        }
+
+        delete.background = rounded(DANGER_COLOR)
+
+        val cancel = button("إلغاء") { closeConfirm() }
+
+        buttons.addView(delete, weighted(delete))
+        buttons.addView(cancel, weighted(cancel))
+
+        box.addView(title)
+        box.addView(message)
+        box.addView(buttons)
+
+        layer.addView(
+            box,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.CENTER
+            ).also { it.setMargins(dp(16), 0, dp(16), 0) }
+        )
+
+        view.addView(
+            layer,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        )
+
+        confirmLayer = layer
+    }
+
+    private fun closeConfirm() {
+        confirmLayer?.let { view.removeView(it) }
+        confirmLayer = null
+    }
+
+    /** زر النقاط الثلاث يفتح نافذة الخيارات الموحدة نفسها المستخدمة بالضغط المطوّل. */
+    private fun moreButton(meta: ClipMeta): TextView {
+        val b = TextView(context)
+        b.text = "⋮"
+        b.textSize = 22f
+        b.gravity = Gravity.CENTER
+        b.setTextColor(theme.toolStyle(ToolIds.CLIPBOARD).icon)
+        b.contentDescription = "خيارات المقطع"
+        b.isClickable = true
+        b.setOnClickListener {
+            if (items.any { it.id == meta.id }) openOptions(meta.id)
+        }
+        return b
     }
 
     private fun openOptions(id: Long) {

@@ -9,6 +9,9 @@ import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.charset.CodingErrorAction
 
+/** حجم مخزن القراءة المشترك لمسارات تدفق المقاطع، مستقل عن واجهة العرض. */
+private const val STREAM_READ_BUFFER = 8 * 1024
+
 /** مصدر بايتات بقراءة نطاقية (موضع صريح) دون تحميل الملف كاملًا. */
 interface ClipByteSource : Closeable {
 
@@ -51,7 +54,7 @@ class SourceInputStream(private val source: ClipByteSource) : InputStream() {
             return 0
         }
 
-        val n = source.read(position, b, off, minOf(len, ViewerLimits.READ_BUFFER))
+        val n = source.read(position, b, off, minOf(len, STREAM_READ_BUFFER))
 
         if (n <= 0) {
             return -1
@@ -84,7 +87,7 @@ object ClipStreams {
                 return null
             }
 
-            val want = minOf(ViewerLimits.READ_BUFFER, size - done)
+            val want = minOf(STREAM_READ_BUFFER, size - done)
             val n = source.read(start + done, out, done, want)
 
             if (n <= 0) {
@@ -99,7 +102,7 @@ object ClipStreams {
 
     /** ينسخ المصدر كاملًا إلى [out] بالتدفق؛ false إن أُلغي. لا يحمّل الجسم في الذاكرة. */
     fun copy(source: ClipByteSource, out: OutputStream, cancelled: () -> Boolean): Boolean {
-        val buffer = ByteArray(ViewerLimits.READ_BUFFER)
+        val buffer = ByteArray(STREAM_READ_BUFFER)
         val length = source.length
         var position = 0L
 
