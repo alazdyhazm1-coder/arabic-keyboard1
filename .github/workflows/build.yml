@@ -15,6 +15,11 @@ on:
 permissions:
   contents: read
 
+# Manual signing from this verification branch must build the approved source commit,
+# not the workflow-only commit that enables the restricted signing path.
+env:
+  C1_LOCK_UI_OPTIONS_SOURCE_SHA: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/verify/c1-lock-ui-64035ad-20261226' && '6fe550333fad425e6ed38d52ba9dc3e68d38141a' || github.sha }}
+
 jobs:
 
   utp-diagnostics:
@@ -184,6 +189,8 @@ jobs:
     steps:
       - name: Check out source
         uses: actions/checkout@v7
+        with:
+          ref: ${{ env.C1_LOCK_UI_OPTIONS_SOURCE_SHA }}
 
       - name: Set up Java
         uses: actions/setup-java@v6
@@ -373,6 +380,8 @@ jobs:
     steps:
       - name: Check out source
         uses: actions/checkout@v7
+        with:
+          ref: ${{ env.C1_LOCK_UI_OPTIONS_SOURCE_SHA }}
 
       - name: Free disk space for the emulator
         shell: bash
@@ -721,7 +730,7 @@ jobs:
   signed-apk:
     name: Build and verify permanent-signed debug APK
     # Signing secrets and tag-write permission are restricted to a manual dispatch on this branch.
-    if: ${{ (github.ref == 'refs/heads/phase8_3-b2-4-drafts-session' || github.ref == 'refs/heads/phase8_3-c1-l4-recents-protection' || github.ref == 'refs/heads/phase8_3-c1-clip-unlock-flow-fix') && github.event_name == 'workflow_dispatch' && !inputs.utp_diagnostics_only }}
+    if: ${{ (github.ref == 'refs/heads/phase8_3-b2-4-drafts-session' || github.ref == 'refs/heads/phase8_3-c1-l4-recents-protection' || github.ref == 'refs/heads/phase8_3-c1-clip-unlock-flow-fix' || github.ref == 'refs/heads/verify/c1-lock-ui-64035ad-20261226') && github.event_name == 'workflow_dispatch' && !inputs.utp_diagnostics_only }}
     needs: [build, instrumented]
     runs-on: ubuntu-24.04
     concurrency:
@@ -734,6 +743,7 @@ jobs:
       - name: Check out source
         uses: actions/checkout@v7
         with:
+          ref: ${{ env.C1_LOCK_UI_OPTIONS_SOURCE_SHA }}
           fetch-depth: 0
           fetch-tags: true
 
@@ -764,8 +774,8 @@ jobs:
           BASE_PATCH_VERSION=257
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          if [[ "$(git rev-parse HEAD)" != "$GITHUB_SHA" ]]; then
-            echo "::error::Checked-out commit does not match GITHUB_SHA."
+          if [[ "$(git rev-parse HEAD)" != "$C1_LOCK_UI_OPTIONS_SOURCE_SHA" ]]; then
+            echo "::error::Checked-out commit does not match the approved source commit."
             exit 1
           fi
 
@@ -791,7 +801,7 @@ jobs:
             fi
 
             RESERVATION_TAG="apk-reserved-v${VERSION_NAME}-run-${GITHUB_RUN_ID}-attempt-${GITHUB_RUN_ATTEMPT}"
-            git tag -a "$RESERVATION_TAG" "$GITHUB_SHA" -m "Reserved permanent APK release $VERSION_NAME; versionCode=$VERSION_CODE; source=$GITHUB_SHA; run=$GITHUB_RUN_ID; attempt=$GITHUB_RUN_ATTEMPT"
+            git tag -a "$RESERVATION_TAG" "$C1_LOCK_UI_OPTIONS_SOURCE_SHA" -m "Reserved permanent APK release $VERSION_NAME; versionCode=$VERSION_CODE; source=$C1_LOCK_UI_OPTIONS_SOURCE_SHA; run=$GITHUB_RUN_ID; attempt=$GITHUB_RUN_ATTEMPT"
 
             if git push origin "refs/tags/$RESERVATION_TAG"; then
               RESERVED=true
@@ -823,7 +833,7 @@ jobs:
             echo "- versionName: $VERSION_NAME"
             echo "- versionCode: $VERSION_CODE"
             echo "- Reservation tag: `$RESERVATION_TAG`"
-            echo "- Source commit: `$GITHUB_SHA`"
+            echo "- Source commit: `$C1_LOCK_UI_OPTIONS_SOURCE_SHA`"
             echo "- Run/attempt: $GITHUB_RUN_ID / $GITHUB_RUN_ATTEMPT"
             echo "- The version is consumed even if signing/build/upload later fails; a retry allocates a new version."
           } >> "$GITHUB_STEP_SUMMARY"
@@ -895,6 +905,7 @@ jobs:
           APK_SIZE="$(stat -c %s "$APK")"
           {
             echo "### Permanent-signed debug APK"
+            echo "- Source commit: `$C1_LOCK_UI_OPTIONS_SOURCE_SHA`"
             echo "- File: `$(basename "$APK")`"
             echo "- applicationId: `$APP_ID`"
             echo "- versionCode: `$VERSION_CODE`"
@@ -923,6 +934,6 @@ jobs:
             echo "::error::Release tag $RELEASE_TAG already exists; refusing to overwrite it."
             exit 1
           fi
-          git tag -a "$RELEASE_TAG" "$GITHUB_SHA" -m "Verified permanent-signed APK $APP_VERSION_NAME; versionCode=$APP_VERSION_CODE; reservation=$APP_VERSION_RESERVATION_TAG; source=$GITHUB_SHA; artifact run=$GITHUB_RUN_ID attempt=$GITHUB_RUN_ATTEMPT"
+          git tag -a "$RELEASE_TAG" "$C1_LOCK_UI_OPTIONS_SOURCE_SHA" -m "Verified permanent-signed APK $APP_VERSION_NAME; versionCode=$APP_VERSION_CODE; reservation=$APP_VERSION_RESERVATION_TAG; source=$C1_LOCK_UI_OPTIONS_SOURCE_SHA; artifact run=$GITHUB_RUN_ID attempt=$GITHUB_RUN_ATTEMPT"
           git push origin "refs/tags/$RELEASE_TAG"
           echo "- Verified release tag: `$RELEASE_TAG`" >> "$GITHUB_STEP_SUMMARY"
