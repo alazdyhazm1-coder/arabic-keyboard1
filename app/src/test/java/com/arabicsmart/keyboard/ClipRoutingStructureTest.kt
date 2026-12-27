@@ -203,18 +203,39 @@ class ClipRoutingStructureTest {
     }
 
     @Test
-    fun optionsPreviewNeverReadsOrPublishesTheFullBody() {
+    fun optionsCardReadsOpenBodyOnlyThroughTheExistingAuthorizedManagerRoute() {
         val panel = code("clip/ClipboardPanel.kt")
         val manager = code("clip/ClipManager.kt")
         val router = code("clip/ClipOperationRouter.kt")
         val publicOperations = code("clip/ClipOperations.kt")
         val shareEngine = code("clip/ClipShareEngine.kt")
 
-        assertTrue(panel.contains("CompactPreview.build(meta.preview, meta.previewTail, meta.charCount)"))
+        assertTrue(panel.contains("CompactPreview.buildLockedCardPreview("))
         assertTrue(panel.contains("private fun openOptions(id: Long)"))
+
+        val loadStart = panel.indexOf("private fun loadUnlockedOptionsText(")
+        val guardStart = panel.indexOf("private fun isCurrentOptionsTextRequest(", loadStart)
+        assertTrue(loadStart >= 0 && guardStart > loadStart)
+        val load = panel.substring(loadStart, guardStart)
+        assertTrue(load.contains("manager.run({ operations ->"))
+        assertTrue(load.indexOf("operations.meta(id)") < load.indexOf("operations.readText(id)"))
+        assertTrue(load.indexOf("operations.readText(id)") < load.lastIndexOf("operations.meta(id)"))
+
+        val lockedStart = panel.indexOf("private fun applyLockedOptionsPreview(")
+        val lockedEnd = panel.indexOf("private fun loadUnlockedOptionsText(", lockedStart)
+        assertTrue(lockedStart >= 0 && lockedEnd > lockedStart)
+        val lockedPreview = panel.substring(lockedStart, lockedEnd)
+        assertFalse(lockedPreview.contains("readText("))
+        assertFalse(lockedPreview.contains("openBody("))
+
+        val refreshStart = panel.indexOf("private fun refreshOptionsBody(")
+        val refreshEnd = panel.indexOf("private fun optionButton(", refreshStart)
+        assertTrue(refreshStart >= 0 && refreshEnd > refreshStart)
+        val refresh = panel.substring(refreshStart, refreshEnd)
+        assertTrue(refresh.indexOf("if (meta.locked)") < refresh.indexOf("loadUnlockedOptionsText(meta)"))
+
         assertFalse(panel.contains("ClipAccessOperation.PUBLISH_TEXT"))
         assertFalse(panel.contains("issueClipOperation"))
-        assertFalse(panel.contains("readText("))
         assertFalse(panel.contains("openBody("))
         assertFalse(panel.contains("ClipViewerPanel"))
         assertTrue(manager.contains("ClipAuthorizedOperations"))
