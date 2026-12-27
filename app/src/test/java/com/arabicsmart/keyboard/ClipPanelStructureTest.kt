@@ -119,7 +119,7 @@ class ClipPanelStructureTest {
         assertTrue(pendingGuard.contains("!passwordField"))
         assertTrue(pendingGuard.contains("keyboardView === keyboard"))
         assertTrue(pendingGuard.contains("keyboard.isPanelOpen()"))
-        assertTrue(pendingGuard.contains("isOptionsSessionCurrent(request.clipId, request.optionsSessionToken)"))
+        assertTrue(Regex("""isOptionsSessionCurrent\(\s*request\.clipId,\s*request\.optionsSessionToken\s*\)\s*==\s*true""").containsMatchIn(pendingGuard))
         assertTrue(currentGuard.contains("pendingClipPinAction === request"))
         assertTrue(currentGuard.contains("request.optionsSessionToken"))
         assertTrue(currentGuard.contains("clipboardPanel?.isOptionsSessionCurrent"))
