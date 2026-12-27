@@ -87,7 +87,9 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
     private data class PendingClipPinAction(
         val clipId: Long,
         val action: ClipPinAction,
-        val inputToken: Int
+        val inputToken: Int,
+        val optionsSessionToken: Long,
+        val keyboard: KeyboardView
     )
     private var pendingClipPinAction: PendingClipPinAction? = null
 
@@ -849,24 +851,34 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
         requestClipboardAccess()
     }
 
-    /** يبدأ PIN فرديًا بعد التحقق من UNLOCKED والجلسة الحية؛ لا يفتح الخزنة كلها. */
+    /** يبدأ PIN فرديًا بعد التحقق من UNLOCKED والجلسة الحية ونافذة الخيارات المالكة للطلب. */
     private fun requestClipPinAction(id: Long, action: ClipPinAction) {
         if (passwordField) {
             setStatus(ClipMessages.PASSWORD_BLOCKED, true)
             return
         }
         val keyboard = keyboardView ?: return
-
-        val request = PendingClipPinAction(id, action, inputToken)
-        pendingClipPinAction = request
         pendingVaultAction = null
+
+        val optionsSessionToken = clipboardPanel?.optionsSessionTokenForPin(id)
+        if (optionsSessionToken == null) {
+            pendingClipPinAction = null
+            return
+        }
+
+        val request = PendingClipPinAction(
+            clipId = id,
+            action = action,
+            inputToken = inputToken,
+            optionsSessionToken = optionsSessionToken,
+            keyboard = keyboard
+        )
+        pendingClipPinAction = request
 
         VaultImeBridge.refresh(this) { outcome ->
             if (pendingClipPinAction !== request) return@refresh
-            if (request.inputToken != inputToken || passwordField ||
-                keyboardView !== keyboard || !keyboard.isPanelOpen()
-            ) {
-                pendingClipPinAction = null
+            if (!isCurrentPendingClipPinRequest(request, keyboard)) {
+                if (pendingClipPinAction === request) pendingClipPinAction = null
                 return@refresh
             }
 
@@ -884,6 +896,21 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
         }
     }
 
+    private fun isCurrentPendingClipPinRequest(
+        request: PendingClipPinAction,
+        keyboard: KeyboardView
+    ): Boolean =
+        pendingClipPinAction === request &&
+            request.inputToken == inputToken &&
+            !passwordField &&
+            keyboardView === keyboard &&
+            request.keyboard === keyboard &&
+            keyboard.isPanelOpen() &&
+            clipboardPanel?.isOptionsSessionCurrent(
+                request.clipId,
+                request.optionsSessionToken
+            ) == true
+
     private fun isCurrentClipPinRequest(
         request: PendingClipPinAction,
         panel: VaultPinPanel
@@ -892,7 +919,12 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
             vaultPinPanel === panel &&
             request.inputToken == inputToken &&
             !passwordField &&
-            keyboardView?.isExclusiveOpen() == true
+            keyboardView === request.keyboard &&
+            request.keyboard.isExclusiveOpen() &&
+            clipboardPanel?.isOptionsSessionCurrent(
+                request.clipId,
+                request.optionsSessionToken
+            ) == true
 
     private fun submitPendingClipPin(
         request: PendingClipPinAction,
@@ -901,6 +933,10 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
     ) {
         if (!isCurrentClipPinRequest(request, panel)) {
             pin.fill('\u0000')
+            if (pendingClipPinAction === request && vaultPinPanel === panel) {
+                pendingClipPinAction = null
+                panel.showMessage("انتهى طلب هذا المقطع. اختر إجراء القفل أو الفتح مجددًا.", true)
+            }
             return
         }
 
@@ -966,7 +1002,7 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
 
     private fun showVaultPin(initial: VaultOutcome) {
         val keyboard = keyboardView ?: return
-        val individualPinPanel = pendingClipPinAction != null
+        val individualPinRequest = pendingClipPinAction
         vaultPinPanel?.dispose()
 
         lateinit var panel: VaultPinPanel
@@ -979,14 +1015,12 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
                         pin.fill('\u0000')
                         return
                     }
-                    if (individualPinPanel) {
-                        val individual = pendingClipPinAction
-                        if (individual == null) {
+                    if (individualPinRequest != null) {
+                        if (pendingClipPinAction !== individualPinRequest) {
                             pin.fill('\u0000')
-                            panel.showMessage("انتهى طلب هذا المقطع. اختر إجراء القفل أو الفتح مجددًا.", true)
-                        } else {
-                            submitPendingClipPin(individual, panel, pin)
+                            return
                         }
+                        submitPendingClipPin(individualPinRequest, panel, pin)
                         return
                     }
 

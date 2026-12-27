@@ -71,6 +71,7 @@ class ClipboardPanel(
     // بطاقة العنصر المنبثقة (طبقة داخل اللوحة، ليست Dialog ولا نافذة مستقلة).
     private var cardLayer: FrameLayout? = null
     private var cardClipId = NONE
+    private val optionsSession = ClipOptionsSession()
     private var cardTextRequest = 0L
     private var cardBody: TextView? = null
     private var cardHint: TextView? = null
@@ -527,11 +528,22 @@ class ClipboardPanel(
         emptyText.visibility = if (items.isEmpty() && !infoOpen) View.VISIBLE else View.GONE
     }
 
-    /** يعيد قراءة metadata بعد نتيجة PIN مع الاحتفاظ بنافذة الخيارات للمقطع نفسه. */
+    /** يعيد قراءة metadata بعد نتيجة PIN مع الاحتفاظ بنافذة الخيارات وجلسة الطلب نفسيهما. */
     fun refreshOptionsAfterPin(clipId: Long) {
-        if (disposed || cardLayer == null || cardClipId != clipId) return
+        if (!hasCurrentOptionsWindow(clipId)) return
         reload()
     }
+
+    private fun hasCurrentOptionsWindow(clipId: Long): Boolean =
+        !disposed && cardClipId == clipId && cardLayer?.parent === view
+
+    fun optionsSessionTokenForPin(clipId: Long): Long? {
+        if (!hasCurrentOptionsWindow(clipId)) return null
+        return optionsSession.tokenFor(clipId)
+    }
+
+    fun isOptionsSessionCurrent(clipId: Long, token: Long): Boolean =
+        hasCurrentOptionsWindow(clipId) && optionsSession.isCurrent(clipId, token)
 
     fun reload() {
         if (disposed) return
@@ -1003,6 +1015,7 @@ class ClipboardPanel(
         val current = items.firstOrNull { it.id == id } ?: return
         closeOptions()
         cardClipId = id
+        optionsSession.open(id)
 
         val layer = FrameLayout(context)
         layer.setBackgroundColor(SCRIM_COLOR)
@@ -1073,6 +1086,7 @@ class ClipboardPanel(
     }
 
     private fun closeOptions() {
+        optionsSession.close()
         cardTextRequest++
         cardBody?.text = ""
         cardHint?.text = ""
@@ -1102,6 +1116,11 @@ class ClipboardPanel(
         if (layer.parent !== view) closeOptions()
     }
 
+    private fun clearOptionHint() {
+        cardHint?.text = ""
+        cardHint?.visibility = View.GONE
+    }
+
     private fun showOptionDenial(meta: ClipMeta, action: OptionAction) {
         cardHint?.text = when {
             meta.locked && action != OptionAction.LOCK_UNLOCK && action != OptionAction.PIN ->
@@ -1124,6 +1143,7 @@ class ClipboardPanel(
             return
         }
 
+        clearOptionHint()
         when (action) {
             OptionAction.DELETE -> deleteFromOptions(id)
             OptionAction.SHARE -> {
