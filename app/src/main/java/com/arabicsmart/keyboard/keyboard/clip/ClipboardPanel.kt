@@ -803,7 +803,7 @@ class ClipboardPanel(
         }
 
         val rowWidth = if (listView.width > 0) listView.width else context.resources.displayMetrics.widthPixels
-        val reserved = if (manageMode) dp(48) else dp(ACTION_SLOT_DP + PIN_WIDTH_DP + LOCK_ICON_WIDTH_DP + MORE_WIDTH_DP)
+        val reserved = previewReservedWidth(meta)
         val available = (rowWidth - reserved - dp(24)).coerceAtLeast(dp(60)).toFloat()
         val paint = target.paint
 
@@ -816,6 +816,13 @@ class ClipboardPanel(
         target.maxLines = 1
         target.ellipsize =
             if (result.mode == CompactPreview.Mode.FALLBACK) TextUtils.TruncateAt.END else null
+    }
+
+    /** عرض الخانات الثابتة حول المعاينة؛ خانة القفل تُحجز للمقطع المقفل في الوضع العادي فقط. */
+    private fun previewReservedWidth(meta: ClipMeta): Int {
+        if (manageMode) return dp(48)
+        val lockIconWidth = if (meta.locked) LOCK_ICON_WIDTH_DP else 0
+        return dp(ACTION_SLOT_DP + PIN_WIDTH_DP + lockIconWidth + MORE_WIDTH_DP)
     }
 
     /**
@@ -856,7 +863,7 @@ class ClipboardPanel(
         icon.scaleType = ImageView.ScaleType.CENTER_INSIDE
         icon.setPadding(dp(4), dp(8), dp(4), dp(8))
         icon.setColorFilter(color(ThemeSlot.POPUP_HIGHLIGHT))
-        icon.visibility = if (meta.locked) View.VISIBLE else View.INVISIBLE
+        icon.visibility = if (meta.locked) View.VISIBLE else View.GONE
         icon.contentDescription = if (meta.locked) "المقطع مقفل" else null
         icon.isClickable = false
         icon.isFocusable = false
@@ -1176,43 +1183,34 @@ class ClipboardPanel(
             actions.addView(row, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         }
 
-        // الجسم والتنبيهات والإجراءات داخل ScrollView واحد في حالتي القفل والفتح؛ الرأس ثابت.
-        val scrollContent = LinearLayout(context)
-        scrollContent.orientation = LinearLayout.VERTICAL
-        scrollContent.layoutDirection = View.LAYOUT_DIRECTION_RTL
-        scrollContent.addView(
-            preview,
-            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
-        )
-        scrollContent.addView(
-            hint,
-            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
-        )
-        scrollContent.addView(
-            actions,
-            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
-        )
-
+        // النص وحده قابل للتمرير؛ رسالة الحالة والإجراءات تبقيان ثابتتين أسفل البطاقة.
         val scroll = ScrollView(context)
         scroll.isFillViewport = false
         scroll.overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
         scroll.addView(
-            scrollContent,
+            preview,
             ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
         )
-        val scrollHeight = if (view.height > 0) {
-            minOf(dp(420), (view.height - dp(132)).coerceAtLeast(dp(160)))
-        } else {
-            dp(320)
-        }
         box.addView(
             scroll,
-            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, scrollHeight)
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f).also {
+                it.topMargin = dp(4)
+                it.bottomMargin = dp(4)
+            }
+        )
+        box.addView(
+            hint,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        )
+        box.addView(
+            actions,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
         )
 
+        // تستخدم البطاقة المساحة المتاحة داخل لوحة الحافظة؛ منطقة النص وحدها تأخذ الوزن المرن.
         layer.addView(box, FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
-            ViewGroup.LayoutParams.WRAP_CONTENT,
+            ViewGroup.LayoutParams.MATCH_PARENT,
             Gravity.CENTER
         ).also { it.setMargins(dp(10), dp(8), dp(10), dp(8)) })
         view.addView(layer, FrameLayout.LayoutParams(

@@ -214,6 +214,30 @@ class CompactPreviewTest {
     }
 
     @Test
+    fun lockedCardPreviewIsolatesMixedArabicLatinSidesWithoutChangingVisibleOrder() {
+        val text = ("مرحبا Hello العالم World ").repeat(45)
+        val (headProjection, tailProjection) = stored(text)
+        val result = CompactPreview.buildLockedCardPreview(
+            headProjection,
+            tailProjection,
+            text.codePointCount(0, text.length)
+        ) ?: ""
+
+        val separator = PDI + "..." + FSI
+        assertTrue(result.startsWith(FSI))
+        assertTrue(result.contains(separator))
+        assertTrue(result.endsWith(PDI))
+
+        val head = result.substringAfter(FSI).substringBefore(PDI)
+        val tail = result.substringAfter(separator).substringBefore(PDI)
+        assertEquals(head + "..." + tail, visible(result))
+        assertTrue(head.indexOf("مرحبا") >= 0)
+        assertTrue(head.indexOf("Hello") > head.indexOf("مرحبا"))
+        assertTrue(tail.indexOf("العالم") >= 0)
+        assertTrue(tail.indexOf("World") > tail.indexOf("العالم"))
+    }
+
+    @Test
     fun lockedCardPreviewShowsShortCompleteTextAfterWhitespaceNormalization() {
         val text = "  a  \n\t b   c  "
         val result = CompactPreview.buildLockedCardPreview(

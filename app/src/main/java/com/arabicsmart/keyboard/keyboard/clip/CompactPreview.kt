@@ -185,10 +185,15 @@ object CompactPreview {
         val normalizedTail = clusters(normalize(tailText))
         if (normalizedHead.size < MAX_SIDE || normalizedTail.size < MAX_SIDE) return null
 
-        return normalizedHead.take(MAX_SIDE).joinToString("") +
-            DOTS +
+        return isolatedLockedSides(
+            normalizedHead.take(MAX_SIDE).joinToString(""),
             normalizedTail.takeLast(MAX_SIDE).joinToString("")
+        )
     }
+
+    /** عزل كل طرف مستقلًا كي لا تعيد خوارزمية BiDi ترتيب الحروف حول علامة الحذف. */
+    private fun isolatedLockedSides(head: String, tail: String): String =
+        FSI + head + PDI + DOTS + FSI + tail + PDI
 
     private fun formatLockedCardText(text: String): String? {
         val normalized = normalize(text)
@@ -198,7 +203,10 @@ object CompactPreview {
         return if (all.size < 2 * MAX_SIDE) {
             all.joinToString("")
         } else {
-            all.take(MAX_SIDE).joinToString("") + DOTS + all.takeLast(MAX_SIDE).joinToString("")
+            isolatedLockedSides(
+                all.take(MAX_SIDE).joinToString(""),
+                all.takeLast(MAX_SIDE).joinToString("")
+            )
         }
     }
 

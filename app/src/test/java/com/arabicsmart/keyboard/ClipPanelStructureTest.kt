@@ -80,14 +80,20 @@ class ClipPanelStructureTest {
     }
 
     @Test
-    fun bothClipStatesShareOneScrollViewForBodyAndActions() {
+    fun onlyCardBodyScrollsWhileStatusAndActionsStayFixedAndVisible() {
         val panel = read("clip/ClipboardPanel.kt")
         val options = section(panel, "private fun openOptions(id: Long)", "private fun closeOptions()")
+        val scroll = section(options, "val scroll = ScrollView(context)", "box.addView(\n            hint")
 
-        assertTrue(options.contains("val scroll = ScrollView(context)"))
-        assertTrue(options.contains("scroll.addView("))
-        assertTrue(options.contains("scrollContent.addView(\n            preview"))
-        assertTrue(options.contains("scrollContent.addView(\n            actions"))
+        assertTrue(scroll.contains("scroll.addView(\n            preview"))
+        assertFalse(scroll.contains("hint"))
+        assertFalse(scroll.contains("actions"))
+        assertFalse(options.contains("scrollContent"))
+        assertTrue(options.indexOf("box.addView(scroll") < options.indexOf("box.addView(\n            hint"))
+        assertTrue(options.indexOf("box.addView(\n            hint") < options.indexOf("box.addView(\n            actions"))
+        assertTrue(options.contains("box.addView(actions"))
+        assertTrue(options.contains("LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)"))
+        assertTrue(options.contains("FrameLayout.LayoutParams(\n            ViewGroup.LayoutParams.MATCH_PARENT,\n            ViewGroup.LayoutParams.MATCH_PARENT"))
         assertTrue(options.contains("refreshOptionsBody(current)"))
         assertFalse(options.contains("applyOptionsPreview"))
     }
@@ -124,11 +130,15 @@ class ClipPanelStructureTest {
     }
 
     @Test
-    fun rowPreviewWidthReservesTheIndependentLockedIconSlot() {
+    fun rowPreviewWidthReservesLockIconOnlyForLockedRowsInNormalMode() {
         val panel = read("clip/ClipboardPanel.kt")
         val preview = section(panel, "private fun applyPreview(", "private fun actionSlot(")
+        val sizing = section(panel, "private fun previewReservedWidth(meta: ClipMeta)", "private fun actionSlot(")
 
-        assertTrue(preview.contains("ACTION_SLOT_DP + PIN_WIDTH_DP + LOCK_ICON_WIDTH_DP + MORE_WIDTH_DP"))
+        assertTrue(preview.contains("val reserved = previewReservedWidth(meta)"))
+        assertTrue(sizing.contains("if (manageMode) return dp(48)"))
+        assertTrue(sizing.contains("val lockIconWidth = if (meta.locked) LOCK_ICON_WIDTH_DP else 0"))
+        assertTrue(sizing.contains("ACTION_SLOT_DP + PIN_WIDTH_DP + lockIconWidth + MORE_WIDTH_DP"))
     }
 
     @Test
@@ -143,7 +153,7 @@ class ClipPanelStructureTest {
         assertTrue(row.contains("card.layoutDirection = View.LAYOUT_DIRECTION_RTL"))
         assertTrue(pin >= 0 && pin < lock && lock < dots)
         assertTrue(icon.contains("R.drawable.ic_clip_lock"))
-        assertTrue(icon.contains("if (meta.locked) View.VISIBLE else View.INVISIBLE"))
+        assertTrue(icon.contains("if (meta.locked) View.VISIBLE else View.GONE"))
         assertTrue(icon.contains("المقطع مقفل"))
         assertTrue(icon.contains("isClickable = false"))
         assertTrue(icon.contains("isFocusable = false"))
