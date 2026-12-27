@@ -15,10 +15,9 @@ on:
 permissions:
   contents: read
 
-# Manual signing from this verification branch must build the approved source commit,
-# not the workflow-only commit that enables the restricted signing path.
+# Always check out and sign the exact commit that triggered this workflow.
 env:
-  C1_LOCK_UI_OPTIONS_SOURCE_SHA: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/verify/c1-lock-ui-64035ad-20261226' && '6fe550333fad425e6ed38d52ba9dc3e68d38141a' || github.sha }}
+  C1_LOCK_UI_OPTIONS_SOURCE_SHA: ${{ github.sha }}
 
 jobs:
 

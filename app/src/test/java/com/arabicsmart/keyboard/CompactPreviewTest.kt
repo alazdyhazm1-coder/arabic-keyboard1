@@ -6,6 +6,7 @@ import com.arabicsmart.keyboard.clip.CompactPreview.Mode
 import com.arabicsmart.keyboard.clip.UnicodeText
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -211,4 +212,93 @@ class CompactPreviewTest {
 
         assertFalse(visible(r.text).startsWith("\u2026"))
     }
+
+    @Test
+    fun lockedCardPreviewShowsShortCompleteTextAfterWhitespaceNormalization() {
+        val text = "  a  \\n\\t b   c  "
+        val result = CompactPreview.buildLockedCardPreview(
+            text,
+            "",
+            text.codePointCount(0, text.length)
+        )
+
+        assertEquals("a b c", result)
+    }
+
+    @Test
+    fun lockedCardPreviewUsesTwentySevenClustersPerSideAtExactlyFiftyFour() {
+        val text = "x".repeat(54)
+        val (head, tail) = stored(text)
+
+        assertEquals(
+            "x".repeat(27) + "..." + "x".repeat(27),
+            CompactPreview.buildLockedCardPreview(
+                head,
+                tail,
+                text.codePointCount(0, text.length)
+            )
+        )
+    }
+
+    @Test
+    fun lockedCardPreviewNeverSplitsArabicCombiningClusters() {
+        val cluster = "بَ"
+        val text = cluster.repeat(54)
+        val (head, tail) = stored(text)
+        val result = CompactPreview.buildLockedCardPreview(
+            head,
+            tail,
+            text.codePointCount(0, text.length)
+        ) ?: ""
+
+        assertEquals(cluster.repeat(27) + "..." + cluster.repeat(27), result)
+        assertTrue(CompactPreview.clusters(result.substringBefore("...")).all { it == cluster })
+        assertTrue(CompactPreview.clusters(result.substringAfter("...")).all { it == cluster })
+    }
+
+    @Test
+    fun lockedCardPreviewUsesStoredTailForLongTextWithoutRepeatingOverlap() {
+        val text = "a".repeat(300) + "b".repeat(300)
+        val (head, tail) = stored(text)
+
+        assertEquals(
+            "a".repeat(27) + "..." + "b".repeat(27),
+            CompactPreview.buildLockedCardPreview(
+                head,
+                tail,
+                text.codePointCount(0, text.length)
+            )
+        )
+    }
+
+    @Test
+    fun lockedCardPreviewReturnsNullWhenRequiredTailIsUnavailable() {
+        val text = "q".repeat(300)
+        val head = UnicodeText.preview(text)
+
+        assertNull(
+            CompactPreview.buildLockedCardPreview(
+                head,
+                null,
+                text.codePointCount(0, text.length)
+            )
+        )
+    }
+
+    @Test
+    fun lockedCardPreviewKeepsZwjGraphemeSequencesWholeAcrossProjectionJoin() {
+        val family = "\\uD83D\\uDC68\\u200D\\uD83D\\uDC69\\u200D\\uD83D\\uDC67"
+        val text = family.repeat(60)
+        val (head, tail) = stored(text)
+        val result = CompactPreview.buildLockedCardPreview(
+            head,
+            tail,
+            text.codePointCount(0, text.length)
+        ) ?: ""
+
+        assertEquals(family.repeat(27) + "..." + family.repeat(27), result)
+        assertTrue(CompactPreview.clusters(result.substringBefore("...")).all { it == family })
+        assertTrue(CompactPreview.clusters(result.substringAfter("...")).all { it == family })
+    }
+
 }

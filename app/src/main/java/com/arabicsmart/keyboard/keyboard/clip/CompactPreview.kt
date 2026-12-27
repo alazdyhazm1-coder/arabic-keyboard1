@@ -124,6 +124,84 @@ object CompactPreview {
         return compact(clusters(headText), clusters(tailText), fits) ?: Result(headText, Mode.FALLBACK)
     }
 
+    /**
+     * معاينة بطاقة المقطع المقفل من الإسقاطين المخزنين فقط.
+     * أقل من 54 مجموعة مرئية يُعرض كامل الإسقاط؛ ابتداءً من 54 تُعرض 27 + ... + 27.
+     * تعيد null عند غياب ذيل موثوق أو تعذر إثبات أن طرفي الإسقاط لا يتداخلان.
+     */
+    fun buildLockedCardPreview(preview: String, previewTail: String?, charCount: Int): String? {
+        if (preview.isEmpty() ||
+            preview.startsWith("\u2026") ||
+            preview.contains(UnicodeText.OVERSIZED_MARK)
+        ) {
+            return null
+        }
+
+        val headText = stripMarkers(preview)
+        if (headText.isEmpty()) return null
+
+        if (ClipPreview.previewCoversAll(charCount, preview)) {
+            return formatLockedCardText(headText)
+        }
+
+        // preview المقتطع يجب أن يعلن علامة النهاية؛ وإلا لا نثق بإسقاط البداية.
+        if (!preview.endsWith("\u2026")) return null
+        val tailText = previewTail?.takeIf { it.isNotEmpty() } ?: return null
+        if (tailText.contains(UnicodeText.OVERSIZED_MARK)) return null
+
+        val headClusters = clusters(headText)
+        val tailClusters = clusters(tailText)
+        if (headClusters.isEmpty() || tailClusters.isEmpty()) return null
+
+        val headCodePoints = headText.codePointCount(0, headText.length)
+        val tailCodePoints = tailText.codePointCount(0, tailText.length)
+        val overlapCodePoints = headCodePoints + tailCodePoints - charCount
+
+        if (overlapCodePoints > 0) {
+            var overlapClusters = 0
+            val limit = minOf(headClusters.size, tailClusters.size)
+            for (count in 1..limit) {
+                val suffix = headClusters.takeLast(count).joinToString("")
+                val prefix = tailClusters.take(count).joinToString("")
+                if (suffix == prefix && suffix.codePointCount(0, suffix.length) == overlapCodePoints) {
+                    overlapClusters = count
+                    break
+                }
+            }
+            if (overlapClusters == 0) return null
+
+            // الطرفان يغطيان النص كله مع تداخل موثّق بعدد نقاط Unicode؛ أزل التداخل قبل التطبيع.
+            return formatLockedCardText(
+                headClusters.joinToString("") + tailClusters.drop(overlapClusters).joinToString("")
+            )
+        }
+
+        if (overlapCodePoints == 0) {
+            return formatLockedCardText(headText + tailText)
+        }
+
+        // توجد فجوة وسطية لا تغطيها الإسقاطات: نعرض طرفين موثوقين فقط ولا نخمن الوسط.
+        val normalizedHead = clusters(normalize(headText))
+        val normalizedTail = clusters(normalize(tailText))
+        if (normalizedHead.size < MAX_SIDE || normalizedTail.size < MAX_SIDE) return null
+
+        return normalizedHead.take(MAX_SIDE).joinToString("") +
+            DOTS +
+            normalizedTail.takeLast(MAX_SIDE).joinToString("")
+    }
+
+    private fun formatLockedCardText(text: String): String? {
+        val normalized = normalize(text)
+        val all = clusters(normalized)
+        if (all.isEmpty()) return null
+
+        return if (all.size < 2 * MAX_SIDE) {
+            all.joinToString("")
+        } else {
+            all.take(MAX_SIDE).joinToString("") + DOTS + all.takeLast(MAX_SIDE).joinToString("")
+        }
+    }
+
     private fun headOnly(headText: String, fits: Fits): Result {
         val all = clusters(headText)
         var k = minOf(all.size, 2 * MAX_SIDE + DOTS.length)

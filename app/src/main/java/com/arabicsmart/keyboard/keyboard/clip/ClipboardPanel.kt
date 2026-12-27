@@ -52,12 +52,24 @@ class ClipboardPanel(
         fun onUnlock(id: Long)
     }
 
-    /** جذر اللوحة: يحمل المحتوى وطبقة البطاقة المنبثقة فوقه (داخل نافذة لوحة المفاتيح نفسها). */
-    val view = FrameLayout(context)
+    /** جذر اللوحة: يبطل نص البطاقة عند إخفائها خلف شاشة PIN ويعيد قراءة الحالة عند عودتها. */
+    val view = object : FrameLayout(context) {
+        override fun onVisibilityChanged(changedView: View, visibility: Int) {
+            super.onVisibilityChanged(changedView, visibility)
+            if (changedView !== this) return
+
+            if (visibility != View.VISIBLE) {
+                invalidateCardText()
+            } else {
+                main.post {
+                    if (!disposed && cardLayer != null && isShown) reload()
+                }
+            }
+        }
+    }
 
     private val content = LinearLayout(context)
 
-    private val main = Handler(Looper.getMainLooper())
     private val theme: KeyboardTheme get() = themeProvider()
 
     private var items: List<ClipMeta> = emptyList()
@@ -67,6 +79,9 @@ class ClipboardPanel(
     private val selected = HashSet<Long>()
 
     private val adapter = ItemsAdapter()
+
+    private val main = Handler(Looper.getMainLooper())
+    private var disposed = false
 
     // بطاقة العنصر المنبثقة (طبقة داخل اللوحة، ليست Dialog ولا نافذة مستقلة).
     private var cardLayer: FrameLayout? = null
@@ -80,7 +95,6 @@ class ClipboardPanel(
     private var cardDeleteArmed = false
 
     private val reloadGate = RequestGate()
-    private var disposed = false
 
     // يُسجَّل عند ارتباط اللوحة بالنافذة ويُلغى عند فصلها (تحديث القائمة بعد تعديل خارجي).
     private val changeListener: () -> Unit = {
@@ -144,10 +158,16 @@ class ClipboardPanel(
         if (!disposed) reload()
     }
 
-    /** يبطل طلب نص البطاقة ويمسح أي نص سابق قبل إعادة طلب إسقاط حديث من الجلسة الحالية. */
+    /** يبطل طلب القراءة الجاري ويمسح أي نص سابق قبل إعادة طلب إسقاط حديث من الجلسة الحالية. */
     private fun clearPreviousClipProjection() {
+        invalidateCardText()
+    }
+
+    private fun invalidateCardText() {
+        cardTextRequest++
         cardBody?.text = ""
         cardHint?.text = ""
+        cardHint?.visibility = View.GONE
     }
 
     /** يفصل المستمعات والطبقات عند انتقال الخدمة من القائمة إلى شاشة أخرى. */
@@ -322,6 +342,7 @@ class ClipboardPanel(
 
             override fun onViewDetachedFromWindow(v: View) {
                 reloadGate.next()
+                closeOptions()
                 manager.removeChangeListener(changeListener)
                 manager.removeVaultLockListener(vaultLockListener)
             }
@@ -654,6 +675,7 @@ class ClipboardPanel(
 
         val card = LinearLayout(context)
         card.orientation = LinearLayout.HORIZONTAL
+        card.layoutDirection = View.LAYOUT_DIRECTION_RTL
         card.background = rounded(color(ThemeSlot.LETTER_KEY_BG))
 
         val fill = ViewGroup.LayoutParams.MATCH_PARENT
@@ -728,6 +750,10 @@ class ClipboardPanel(
         if (!manageMode) {
             // بعد النص باتجاه اليسار: أيقونة التثبيت ثم النقاط الثلاث، متجاورتين بلا فراغ لمس.
             card.addView(pinButton(meta), LinearLayout.LayoutParams(dp(PIN_WIDTH_DP), fill))
+            card.addView(
+                lockedRowIcon(meta),
+                LinearLayout.LayoutParams(dp(LOCK_ICON_WIDTH_DP), fill)
+            )
             card.addView(moreButton(meta), LinearLayout.LayoutParams(dp(MORE_WIDTH_DP), fill))
         }
 
@@ -823,6 +849,20 @@ class ClipboardPanel(
         return b
     }
 
+    /** أيقونة حماية مستقلة؛ لا تعتمد على سطر الحداثة أو آخر إجراء. */
+    private fun lockedRowIcon(meta: ClipMeta): ImageView {
+        val icon = ImageView(context)
+        icon.setImageResource(R.drawable.ic_clip_lock)
+        icon.scaleType = ImageView.ScaleType.CENTER_INSIDE
+        icon.setPadding(dp(4), dp(8), dp(4), dp(8))
+        icon.setColorFilter(color(ThemeSlot.POPUP_HIGHLIGHT))
+        icon.visibility = if (meta.locked) View.VISIBLE else View.INVISIBLE
+        icon.contentDescription = if (meta.locked) "المقطع مقفل" else null
+        icon.isClickable = false
+        icon.isFocusable = false
+        return icon
+    }
+
     /** أيقونة تثبيت مستقلة بجوار المقطع: ممتلئة بلون الإبراز عند التثبيت، وباهتة عند عدمه. */
     private fun pinButton(meta: ClipMeta): ImageView {
         val b = ImageView(context)
@@ -890,22 +930,89 @@ class ClipboardPanel(
         else -> action.description
     }
 
-    private fun applyOptionsPreview(target: TextView, meta: ClipMeta) {
-        if (meta.locked && (!supportsIndividualLock(meta) || (meta.charCount == 0 && meta.preview.isEmpty()))) {
-            target.text = "مقطع محمي"
-            target.maxLines = 2
-            target.isSingleLine = false
+    /** إسقاط المقطع المقفل من حقلي المعاينة فقط؛ لا يفتح جسم المقطع ولا يقرأه. */
+    private fun applyLockedOptionsPreview(target: TextView, meta: ClipMeta) {
+        target.text = CompactPreview.buildLockedCardPreview(
+            meta.preview,
+            meta.previewTail,
+            meta.charCount
+        ) ?: "مقطع محمي"
+        target.maxLines = 4
+        target.isSingleLine = false
+        target.ellipsize = null
+    }
+
+    /** قراءة النص الكامل للمقطع المفتوح على منفذ الحافظة القائم بعد فحص metadata قبله وبعده. */
+    private fun loadUnlockedOptionsText(meta: ClipMeta) {
+        val id = meta.id
+        val sessionToken = optionsSession.tokenFor(id) ?: return
+        if (!hasCurrentOptionsWindow(id) || !view.isAttachedToWindow || !view.isShown) return
+        val body = cardBody ?: return
+        val requestToken = ++cardTextRequest
+
+        body.text = ""
+        body.maxLines = Int.MAX_VALUE
+        body.isSingleLine = false
+        body.ellipsize = null
+        cardHint?.text = "جارٍ تحميل المحتوى..."
+        cardHint?.visibility = View.VISIBLE
+
+        manager.run({ operations ->
+            val before = operations.meta(id)
+            if (before == null || before.locked) {
+                null
+            } else {
+                val content = operations.readText(id)
+                if (content == null) {
+                    null
+                } else {
+                    val after = operations.meta(id)
+                    if (after == null || after.locked) null else after to content
+                }
+            }
+        }) { result ->
+            if (!isCurrentOptionsTextRequest(id, sessionToken, requestToken)) return@run
+            if (result != null && !result.first.locked) {
+                body.text = result.second
+                cardHint?.text = ""
+                cardHint?.visibility = View.GONE
+            } else {
+                body.text = ""
+                cardHint?.text = "تعذر تحميل محتوى المقطع"
+                cardHint?.visibility = View.VISIBLE
+            }
+        }
+    }
+
+    /** لا تُنشر نتيجة قراءة إلا للبطاقة والجلسة والطلب والاتصال والرؤية الحالية. */
+    private fun isCurrentOptionsTextRequest(
+        clipId: Long,
+        sessionToken: Long,
+        requestToken: Long
+    ): Boolean =
+        !disposed &&
+            view.isAttachedToWindow &&
+            view.isShown &&
+            cardLayer?.parent === view &&
+            cardClipId == clipId &&
+            cardTextRequest == requestToken &&
+            optionsSession.isCurrent(clipId, sessionToken) &&
+            items.firstOrNull { it.id == clipId }?.locked == false
+
+    /** يُعاد بناء المحتوى من لقطة metadata: إسقاط للمقفل وقراءة جديدة للمفتوح. */
+    private fun refreshOptionsBody(meta: ClipMeta) {
+        if (!view.isShown) {
+            invalidateCardText()
             return
         }
-        val panelWidth = if (view.width > 0) view.width else context.resources.displayMetrics.widthPixels
-        val available = (panelWidth - dp(36)).coerceAtLeast(dp(60)).toFloat()
-        val result = CompactPreview.build(meta.preview, meta.previewTail, meta.charCount) { candidate ->
-            target.paint.measureText(candidate) <= available
+        if (meta.locked) {
+            cardTextRequest++
+            cardBody?.let { applyLockedOptionsPreview(it, meta) }
+            cardHint?.text = ""
+            cardHint?.visibility = View.GONE
+        } else {
+            loadUnlockedOptionsText(meta)
         }
-        target.text = result.text
-        target.maxLines = 2
-        target.isSingleLine = false
-        target.ellipsize = TextUtils.TruncateAt.END
     }
 
     private fun optionButton(action: OptionAction, meta: ClipMeta): ImageView {
@@ -1043,15 +1150,12 @@ class ClipboardPanel(
         val preview = text(14f, ThemeSlot.KEY_TEXT)
         preview.setPadding(dp(4), dp(8), dp(4), dp(8))
         preview.textAlignment = View.TEXT_ALIGNMENT_TEXT_START
-        preview.maxLines = 2
+        preview.maxLines = Int.MAX_VALUE
         preview.isSingleLine = false
-        applyOptionsPreview(preview, current)
-        box.addView(preview)
         cardBody = preview
 
         val hint = text(11f, ThemeSlot.STATUS_TEXT)
         hint.visibility = View.GONE
-        box.addView(hint)
         cardHint = hint
 
         val actions = LinearLayout(context)
@@ -1071,7 +1175,40 @@ class ClipboardPanel(
             }
             actions.addView(row, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         }
-        box.addView(actions)
+
+        // الجسم والتنبيهات والإجراءات داخل ScrollView واحد في حالتي القفل والفتح؛ الرأس ثابت.
+        val scrollContent = LinearLayout(context)
+        scrollContent.orientation = LinearLayout.VERTICAL
+        scrollContent.layoutDirection = View.LAYOUT_DIRECTION_RTL
+        scrollContent.addView(
+            preview,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        )
+        scrollContent.addView(
+            hint,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        )
+        scrollContent.addView(
+            actions,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        )
+
+        val scroll = ScrollView(context)
+        scroll.isFillViewport = false
+        scroll.overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
+        scroll.addView(
+            scrollContent,
+            ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        )
+        val scrollHeight = if (view.height > 0) {
+            minOf(dp(420), (view.height - dp(132)).coerceAtLeast(dp(160)))
+        } else {
+            dp(320)
+        }
+        box.addView(
+            scroll,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, scrollHeight)
+        )
 
         layer.addView(box, FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
@@ -1083,13 +1220,12 @@ class ClipboardPanel(
             ViewGroup.LayoutParams.MATCH_PARENT
         ))
         cardLayer = layer
+        refreshOptionsBody(current)
     }
 
     private fun closeOptions() {
         optionsSession.close()
-        cardTextRequest++
-        cardBody?.text = ""
-        cardHint?.text = ""
+        invalidateCardText()
         cardLayer?.let { view.removeView(it) }
         cardLayer = null
         cardBody = null
@@ -1107,7 +1243,7 @@ class ClipboardPanel(
             closeOptions()
             return
         }
-        cardBody?.let { applyOptionsPreview(it, current) }
+        refreshOptionsBody(current)
         for ((action, button) in optionButtons) {
             button.setImageResource(optionIcon(action, current))
             button.contentDescription = optionDescription(action, current)
@@ -1160,8 +1296,14 @@ class ClipboardPanel(
                 callbacks.onPaste(id)
             }
             OptionAction.LOCK_UNLOCK -> {
-                // يحتفظ بسياق الخيارات خلف لوحة PIN الحصرية، ثم يعود إليه بعد النجاح أو الإلغاء.
-                if (current.locked) callbacks.onUnlock(id) else callbacks.onLock(id)
+                // امسح النص الكامل فور بدء القفل؛ إخفاء اللوحة خلف PIN يبطل أي قراءة معلقة.
+                if (current.locked) {
+                    cardTextRequest++
+                    callbacks.onUnlock(id)
+                } else {
+                    invalidateCardText()
+                    callbacks.onLock(id)
+                }
             }
         }
     }
@@ -1201,6 +1343,7 @@ class ClipboardPanel(
 
     companion object {
         private const val PIN_WIDTH_DP = 36
+        private const val LOCK_ICON_WIDTH_DP = 24
         private const val ACTION_SLOT_DP = 32
         private const val BOTTOM_BAR_DP = 48
         private const val ROW_MIN_DP = 44
