@@ -254,14 +254,13 @@ class CompactPreviewTest {
         val text = "x".repeat(54)
         val (head, tail) = stored(text)
 
-        assertEquals(
-            "x".repeat(27) + "..." + "x".repeat(27),
-            CompactPreview.buildLockedCardPreview(
-                head,
-                tail,
-                text.codePointCount(0, text.length)
-            )
-        )
+        val result = CompactPreview.buildLockedCardPreview(
+            head,
+            tail,
+            text.codePointCount(0, text.length)
+        ) ?: ""
+
+        assertEquals("x".repeat(27) + "..." + "x".repeat(27), visible(result))
     }
 
     @Test
@@ -275,9 +274,11 @@ class CompactPreviewTest {
             text.codePointCount(0, text.length)
         ) ?: ""
 
-        assertEquals(cluster.repeat(27) + "..." + cluster.repeat(27), result)
-        assertTrue(CompactPreview.clusters(result.substringBefore("...")).all { it == cluster })
-        assertTrue(CompactPreview.clusters(result.substringAfter("...")).all { it == cluster })
+        val visibleResult = visible(result)
+
+        assertEquals(cluster.repeat(27) + "..." + cluster.repeat(27), visibleResult)
+        assertTrue(CompactPreview.clusters(visibleResult.substringBefore("...")).all { it == cluster })
+        assertTrue(CompactPreview.clusters(visibleResult.substringAfter("...")).all { it == cluster })
     }
 
     @Test
@@ -285,14 +286,13 @@ class CompactPreviewTest {
         val text = "a".repeat(300) + "b".repeat(300)
         val (head, tail) = stored(text)
 
-        assertEquals(
-            "a".repeat(27) + "..." + "b".repeat(27),
-            CompactPreview.buildLockedCardPreview(
-                head,
-                tail,
-                text.codePointCount(0, text.length)
-            )
-        )
+        val result = CompactPreview.buildLockedCardPreview(
+            head,
+            tail,
+            text.codePointCount(0, text.length)
+        ) ?: ""
+
+        assertEquals("a".repeat(27) + "..." + "b".repeat(27), visible(result))
     }
 
     @Test
@@ -320,9 +320,11 @@ class CompactPreviewTest {
             text.codePointCount(0, text.length)
         ) ?: ""
 
-        assertEquals(family.repeat(27) + "..." + family.repeat(27), result)
-        assertTrue(CompactPreview.clusters(result.substringBefore("...")).all { it == family })
-        assertTrue(CompactPreview.clusters(result.substringAfter("...")).all { it == family })
+        val visibleResult = visible(result)
+
+        assertEquals(family.repeat(27) + "..." + family.repeat(27), visibleResult)
+        assertTrue(CompactPreview.clusters(visibleResult.substringBefore("...")).all { it == family })
+        assertTrue(CompactPreview.clusters(visibleResult.substringAfter("...")).all { it == family })
     }
 
 
@@ -337,9 +339,11 @@ class CompactPreviewTest {
             text.codePointCount(0, text.length)
         ) ?: ""
 
-        assertEquals(flag.repeat(27) + "..." + flag.repeat(27), result)
-        assertTrue(CompactPreview.clusters(result.substringBefore("...")).all { it == flag })
-        assertTrue(CompactPreview.clusters(result.substringAfter("...")).all { it == flag })
+        val visibleResult = visible(result)
+
+        assertEquals(flag.repeat(27) + "..." + flag.repeat(27), visibleResult)
+        assertTrue(CompactPreview.clusters(visibleResult.substringBefore("...")).all { it == flag })
+        assertTrue(CompactPreview.clusters(visibleResult.substringAfter("...")).all { it == flag })
     }
 
 }

@@ -91,7 +91,7 @@ class ClipPanelStructureTest {
         assertFalse(options.contains("scrollContent"))
         assertTrue(options.indexOf("box.addView(scroll") < options.indexOf("box.addView(\n            hint"))
         assertTrue(options.indexOf("box.addView(\n            hint") < options.indexOf("box.addView(\n            actions"))
-        assertTrue(options.contains("box.addView(actions"))
+        assertTrue(Regex("""box\.addView\(\s*actions\s*,""").containsMatchIn(options))
         assertTrue(options.contains("LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)"))
         assertTrue(options.contains("FrameLayout.LayoutParams(\n            ViewGroup.LayoutParams.MATCH_PARENT,\n            ViewGroup.LayoutParams.MATCH_PARENT"))
         assertTrue(options.contains("refreshOptionsBody(current)"))
