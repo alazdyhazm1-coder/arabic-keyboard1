@@ -803,7 +803,7 @@ class ClipboardPanel(
         }
 
         val rowWidth = if (listView.width > 0) listView.width else context.resources.displayMetrics.widthPixels
-        val reserved = if (manageMode) dp(48) else dp(ACTION_SLOT_DP + PIN_WIDTH_DP + MORE_WIDTH_DP)
+        val reserved = if (manageMode) dp(48) else dp(ACTION_SLOT_DP + PIN_WIDTH_DP + LOCK_ICON_WIDTH_DP + MORE_WIDTH_DP)
         val available = (rowWidth - reserved - dp(24)).coerceAtLeast(dp(60)).toFloat()
         val paint = target.paint
 

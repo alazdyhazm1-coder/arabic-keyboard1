@@ -215,7 +215,7 @@ class CompactPreviewTest {
 
     @Test
     fun lockedCardPreviewShowsShortCompleteTextAfterWhitespaceNormalization() {
-        val text = "  a  \\n\\t b   c  "
+        val text = "  a  \n\t b   c  "
         val result = CompactPreview.buildLockedCardPreview(
             text,
             "",
@@ -287,7 +287,7 @@ class CompactPreviewTest {
 
     @Test
     fun lockedCardPreviewKeepsZwjGraphemeSequencesWholeAcrossProjectionJoin() {
-        val family = "\\uD83D\\uDC68\\u200D\\uD83D\\uDC69\\u200D\\uD83D\\uDC67"
+        val family = "\uD83D\uDC68\u200D\uD83D\uDC69\u200D\uD83D\uDC67"
         val text = family.repeat(60)
         val (head, tail) = stored(text)
         val result = CompactPreview.buildLockedCardPreview(
@@ -299,6 +299,23 @@ class CompactPreviewTest {
         assertEquals(family.repeat(27) + "..." + family.repeat(27), result)
         assertTrue(CompactPreview.clusters(result.substringBefore("...")).all { it == family })
         assertTrue(CompactPreview.clusters(result.substringAfter("...")).all { it == family })
+    }
+
+
+    @Test
+    fun lockedCardPreviewKeepsRegionalIndicatorFlagPairsWhole() {
+        val flag = "\uD83C\uDDE8\uD83C\uDDE6"
+        val text = flag.repeat(60)
+        val (head, tail) = stored(text)
+        val result = CompactPreview.buildLockedCardPreview(
+            head,
+            tail,
+            text.codePointCount(0, text.length)
+        ) ?: ""
+
+        assertEquals(flag.repeat(27) + "..." + flag.repeat(27), result)
+        assertTrue(CompactPreview.clusters(result.substringBefore("...")).all { it == flag })
+        assertTrue(CompactPreview.clusters(result.substringAfter("...")).all { it == flag })
     }
 
 }

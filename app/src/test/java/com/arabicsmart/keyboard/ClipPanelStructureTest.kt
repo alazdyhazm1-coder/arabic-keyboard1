@@ -124,6 +124,14 @@ class ClipPanelStructureTest {
     }
 
     @Test
+    fun rowPreviewWidthReservesTheIndependentLockedIconSlot() {
+        val panel = read("clip/ClipboardPanel.kt")
+        val preview = section(panel, "private fun applyPreview(", "private fun actionSlot(")
+
+        assertTrue(preview.contains("ACTION_SLOT_DP + PIN_WIDTH_DP + LOCK_ICON_WIDTH_DP + MORE_WIDTH_DP"))
+    }
+
+    @Test
     fun lockedRowIconIsIndependentAndPlacedBetweenPinAndThreeDots() {
         val panel = read("clip/ClipboardPanel.kt")
         val row = section(panel, "private fun rowView(meta: ClipMeta)", "private fun clearRenderedText(")
