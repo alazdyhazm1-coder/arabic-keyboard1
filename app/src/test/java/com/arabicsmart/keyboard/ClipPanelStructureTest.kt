@@ -551,10 +551,10 @@ class ClipPanelStructureTest {
         assertTrue(close.contains("optionsSession.close()"))
         assertTrue(close.contains("cardClipId = NONE"))
         assertTrue(open.indexOf("closeOptions()") < open.indexOf("optionsSession.open(id)"))
-        assertTrue(hiddenPosition.indexOf("if (!view.isShown)") < hiddenPosition.indexOf("val anchor = optionsAnchor"))
+        assertTrue(hiddenPosition.indexOf("if (!view.isShown)") < hiddenPosition.indexOf("val reboundAnchor: View? ="))
         val hidden = hiddenPosition.substring(
             hiddenPosition.indexOf("if (!view.isShown)"),
-            hiddenPosition.indexOf("val anchor = optionsAnchor")
+            hiddenPosition.indexOf("val reboundAnchor: View? =")
         )
         assertTrue(hidden.contains("layer.visibility = View.GONE"))
         assertTrue(hidden.contains("return"))
