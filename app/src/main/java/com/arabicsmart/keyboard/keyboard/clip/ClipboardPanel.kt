@@ -1048,9 +1048,10 @@ class ClipboardPanel(
         button.background = rounded(style.background)
         button.scaleType = ImageView.ScaleType.CENTER_INSIDE
         button.setPadding(dp(9), dp(7), dp(9), dp(7))
-        button.isEnabled = optionAllowed(meta, action)
+        // تبقى اللمسة قابلة للاعتراض لعرض سبب المنع؛ السياسة تمنع التنفيذ داخل onOptionAction.
+        button.isEnabled = true
         button.isClickable = true
-        button.alpha = if (button.isEnabled) 1f else LOCKED_ACTION_ALPHA
+        button.alpha = if (optionAllowed(meta, action)) 1f else LOCKED_ACTION_ALPHA
         button.setOnClickListener { onOptionAction(action) }
         optionButtons[action] = button
         if (action == OptionAction.DELETE) cardDeleteButton = button
@@ -1134,6 +1135,7 @@ class ClipboardPanel(
         b.gravity = Gravity.CENTER
         b.setTextColor(theme.toolStyle(ToolIds.CLIPBOARD).icon)
         b.contentDescription = "خيارات المقطع"
+        b.tag = meta.id
         b.isClickable = true
         b.setOnClickListener {
             if (items.any { it.id == meta.id }) openOptions(meta.id, b)
@@ -1147,7 +1149,7 @@ class ClipboardPanel(
         BarAction.DELETE -> optionAllowed(meta, OptionAction.DELETE)
         BarAction.SHARE -> optionAllowed(meta, OptionAction.SHARE)
         BarAction.EDIT -> optionAllowed(meta, OptionAction.EDIT)
-        BarAction.EXPAND -> optionAllowed(meta, OptionAction.LOCK_UNLOCK)
+        BarAction.EXPAND -> true
         BarAction.LOCK_UNLOCK -> optionAllowed(meta, OptionAction.LOCK_UNLOCK)
     }
 
@@ -1155,7 +1157,7 @@ class ClipboardPanel(
         BarAction.DELETE -> R.drawable.ic_clip_delete
         BarAction.SHARE -> R.drawable.ic_clip_share
         BarAction.EDIT -> R.drawable.ic_clip_edit
-        BarAction.EXPAND -> android.R.drawable.ic_menu_view
+        BarAction.EXPAND -> R.drawable.ic_clip_expand
         BarAction.LOCK_UNLOCK -> if (meta.locked) R.drawable.ic_clip_unlock else R.drawable.ic_clip_lock
     }
 
@@ -1219,22 +1221,38 @@ class ClipboardPanel(
     private fun updateOptionsBarPosition() {
         val bar = optionsBar ?: return
         val anchor = optionsAnchor ?: run { closeOptions(); return }
-        if (!anchor.isShown) { closeOptions(); return }
+        if (!anchor.isShown || (anchor.tag as? Long) != cardClipId) {
+            closeOptions()
+            return
+        }
+        val adapterPosition = listView.getPositionForView(anchor)
+        if (adapterPosition < 0 || items.getOrNull(adapterPosition)?.id != cardClipId) {
+            closeOptions()
+            return
+        }
         val visible = Rect()
         if (!anchor.getGlobalVisibleRect(visible)) { closeOptions(); return }
-        val panelLocation = IntArray(2)
-        val anchorLocation = IntArray(2)
-        view.getLocationInWindow(panelLocation)
-        anchor.getLocationInWindow(anchorLocation)
+
+        val panelWindowLocation = IntArray(2)
+        val panelScreenLocation = IntArray(2)
+        val anchorWindowLocation = IntArray(2)
+        view.getLocationInWindow(panelWindowLocation)
+        view.getLocationOnScreen(panelScreenLocation)
+        anchor.getLocationInWindow(anchorWindowLocation)
+
         val panelWidth = view.width
         val panelHeight = view.height
         if (panelWidth <= 0 || panelHeight <= 0) return
         val width = minOf(dp(260), panelWidth - dp(12)).coerceAtLeast(dp(180))
-        val availableAbove = (anchorLocation[1] - panelLocation[1]).coerceAtLeast(0)
-        val height = minOf(dp(48), availableAbove.coerceAtLeast(dp(28)))
-        val x = (anchorLocation[0] - panelLocation[0] + anchor.width / 2 - width / 2)
+
+        // getGlobalVisibleRect يعيد إحداثيات الشاشة؛ نطرح موضع اللوحة على الشاشة
+        // حتى يُحاذى الشريط مع الحد العلوي المرئي للزر بعد اقتصاصه بالتمرير.
+        val visibleTopInPanel = (visible.top - panelScreenLocation[1]).coerceAtLeast(0)
+        val height = dp(48) // لا نقلّص منطقة اللمس أو نقص الأيقونات عند ضيق المساحة.
+        val x = (anchorWindowLocation[0] - panelWindowLocation[0] + anchor.width / 2 - width / 2)
             .coerceIn(0, (panelWidth - width).coerceAtLeast(0))
-        val y = (availableAbove - height).coerceAtLeast(0)
+        val y = (visibleTopInPanel - height).coerceAtLeast(0)
+
         val params = FrameLayout.LayoutParams(width, height)
         params.leftMargin = x
         params.topMargin = y
@@ -1412,8 +1430,9 @@ class ClipboardPanel(
             for ((action, button) in optionButtons) {
                 button.setImageResource(optionIcon(action, current))
                 button.contentDescription = optionDescription(action, current)
-                button.isEnabled = optionAllowed(current, action)
-                button.alpha = if (button.isEnabled) 1f else LOCKED_ACTION_ALPHA
+                button.isEnabled = true
+                button.isClickable = true
+                button.alpha = if (optionAllowed(current, action)) 1f else LOCKED_ACTION_ALPHA
             }
         }
         for ((action, button) in barButtons) {

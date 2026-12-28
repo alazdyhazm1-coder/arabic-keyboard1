@@ -151,15 +151,34 @@ class ClipPanelStructureTest {
         assertTrue(icon.contains("isFocusable = false"))
         assertFalse(icon.contains("setOnClickListener"))
     }    @Test
-    fun policyDeniedActionsAreDisabledAndCannotExecute() {
+    fun policyDeniedLargeCardActionsRemainTouchableForDenialWhileBarActionsStayDisabled() {
         val panel = read("clip/ClipboardPanel.kt")
         val button = section(panel, "private fun optionButton", "private fun showDeleteUnpinnedConfirm")
+        val refresh = section(panel, "private fun refreshOptionsState()", "private fun clearOptionHint()")
         val action = section(panel, "private fun onOptionAction", "private fun deleteFromOptions(")
+        val denial = section(panel, "private fun showOptionDenial(", "private fun onOptionAction(")
+        val bar = section(panel, "private fun openOptions(id: Long, anchor: View)", "private fun updateOptionsBarPosition()")
 
-        assertTrue(button.contains("button.isEnabled = optionAllowed(meta, action)"))
-        assertTrue(button.contains("button.alpha = if (button.isEnabled) 1f else LOCKED_ACTION_ALPHA"))
-        assertTrue(action.contains("if (!optionAllowed(current, action))"))
-        assertTrue(action.indexOf("if (!optionAllowed(current, action))") < action.indexOf("clearOptionHint()"))
+        assertTrue(button.contains("button.isEnabled = true"))
+        assertTrue(button.contains("button.isClickable = true"))
+        assertTrue(button.contains("button.alpha = if (optionAllowed(meta, action)) 1f else LOCKED_ACTION_ALPHA"))
+        assertTrue(refresh.contains("button.isEnabled = true"))
+        assertTrue(refresh.contains("button.isClickable = true"))
+        assertTrue(refresh.contains("button.alpha = if (optionAllowed(current, action)) 1f else LOCKED_ACTION_ALPHA"))
+
+        val deniedPath = action.substring(
+            action.indexOf("if (!optionAllowed(current, action))"),
+            action.indexOf("clearOptionHint()")
+        )
+        assertTrue(deniedPath.contains("showOptionDenial(current, action)"))
+        assertTrue(deniedPath.contains("return"))
+        assertFalse(deniedPath.contains("closeOptions()"))
+        assertFalse(deniedPath.contains("callbacks.onShare"))
+        assertFalse(deniedPath.contains("manager.run"))
+
+        assertTrue(denial.contains("المقطع محمي، ألغ قفله ثم حاول مجددًا"))
+        assertTrue(bar.contains("button.isEnabled = barActionAllowed(current, action)"))
+        assertTrue(bar.contains("button.alpha = if (button.isEnabled) 1f else LOCKED_ACTION_ALPHA"))
     }    @Test
     fun optionOrderIsDeleteShareEditPinSendThenLockUnlock() {
         val panel = read("clip/ClipboardPanel.kt")
@@ -315,10 +334,11 @@ class ClipPanelStructureTest {
     }
 
     @Test
-    fun floatingBarHasFivePolicyGatedActionsAnchoredToTheInvokingRow() {
+    fun floatingBarHasFivePolicyGatedActionsAnchoredToTheInvokingRowAndVisibleButtonEdge() {
         val panel = read("clip/ClipboardPanel.kt")
         val bar = section(panel, "private fun openOptions(id: Long, anchor: View)", "private fun updateOptionsBarPosition()")
         val position = section(panel, "private fun updateOptionsBarPosition()", "private fun onBarAction(")
+        val scroll = section(panel, "listView.setOnScrollListener(", "emptyText = text(")
 
         val names = listOf("BarAction.DELETE", "BarAction.SHARE", "BarAction.EDIT", "BarAction.EXPAND", "BarAction.LOCK_UNLOCK")
         var cursor = -1
@@ -328,11 +348,50 @@ class ClipPanelStructureTest {
             cursor = next
         }
         assertTrue(bar.contains("button.isEnabled = barActionAllowed(current, action)"))
-        assertTrue(bar.contains("button.isEnabled = barActionAllowed(current, action)"))
-        assertTrue(position.contains("anchor.getLocationInWindow(anchorLocation)"))
-        assertTrue(position.contains("availableAbove"))
+        assertTrue(bar.contains("button.alpha = if (button.isEnabled) 1f else LOCKED_ACTION_ALPHA"))
+        assertTrue(position.contains("anchor.getGlobalVisibleRect(visible)"))
+        assertTrue(position.contains("visible.top - panelScreenLocation[1]"))
+        assertTrue(position.contains("view.getLocationOnScreen(panelScreenLocation)"))
+        assertTrue(position.contains("anchor.getLocationInWindow(anchorWindowLocation)"))
+        assertTrue(position.contains("listView.getPositionForView(anchor)"))
+        assertTrue(position.contains("(anchor.tag as? Long) != cardClipId"))
+        assertTrue(position.contains("val height = dp(48)"))
         assertTrue(position.contains("bar.layoutParams = params"))
+        assertTrue(scroll.contains("updateOptionsBarPosition()"))
+        assertFalse(position.contains("anchorLocation[1]"))
         assertFalse(position.contains("Gravity.CENTER"))
+    }
+
+    @Test
+    fun expandRemainsAvailableWhenIndividualLockPolicyRejectsLockUnlock() {
+        val panel = read("clip/ClipboardPanel.kt")
+        val allowed = section(panel, "private fun barActionAllowed", "private fun barActionIcon")
+        val action = section(panel, "private fun onBarAction(", "private fun openCard(")
+        val card = section(panel, "private fun openCard(id: Long)", "private fun showLockedPreviewLimit()")
+        val lockedPreview = section(panel, "private fun applyLockedOptionsPreview(", "private fun loadUnlockedOptionsText(")
+
+        assertTrue(allowed.contains("BarAction.EXPAND -> true"))
+        assertTrue(allowed.contains("BarAction.LOCK_UNLOCK -> optionAllowed(meta, OptionAction.LOCK_UNLOCK)"))
+        assertFalse(allowed.contains("BarAction.EXPAND -> optionAllowed(meta, OptionAction.LOCK_UNLOCK)"))
+        assertTrue(action.contains("BarAction.EXPAND -> openCard(id)"))
+        assertTrue(card.contains("refreshOptionsBody(current)"))
+        assertTrue(lockedPreview.contains("meta.preview"))
+        assertTrue(lockedPreview.contains("meta.previewTail"))
+        assertFalse(lockedPreview.contains("readText("))
+        assertFalse(lockedPreview.contains("openBody("))
+    }
+
+    @Test
+    fun expandBarUsesDedicatedOutwardFullscreenVectorDrawable() {
+        val panel = read("clip/ClipboardPanel.kt")
+        val icon = File("src/main/res/drawable/ic_clip_expand.xml")
+
+        assertTrue(panel.contains("BarAction.EXPAND -> R.drawable.ic_clip_expand"))
+        assertTrue(icon.isFile)
+        val xml = icon.readText(Charsets.UTF_8)
+        assertTrue(xml.contains("<vector"))
+        assertTrue(xml.contains("android:pathData"))
+        assertTrue(xml.contains("M7,14H5"))
     }
 
     @Test

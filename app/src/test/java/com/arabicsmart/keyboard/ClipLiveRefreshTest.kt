@@ -276,14 +276,15 @@ class ClipLiveRefreshTest {
     }
 
     @Test
-    fun sourceBothShareEntryPointsUseTheSameStandaloneConfirmation() {
+    fun cardAndBarShareEntryPointsUseTheSameStandaloneConfirmation() {
         val clipboard = read("clip/ClipboardPanel.kt")
         val service = read("ime/ArabicImeService.kt")
         val engine = read("clip/ClipShareEngine.kt")
         val factory = read("clip/ClipRouterFactory.kt")
         val longPress = section(clipboard, "column.setOnLongClickListener {", "column.setOnClickListener")
-        val moreButton = section(clipboard, "private fun moreButton(meta: ClipMeta)", "private fun openOptions(id: Long)")
+        val moreButton = section(clipboard, "private fun moreButton(meta: ClipMeta)", "private enum class BarAction")
         val optionShare = section(clipboard, "private fun onOptionAction(action: OptionAction)", "private fun deleteFromOptions")
+        val barShare = section(clipboard, "private fun onBarAction(action: BarAction)", "private fun openCard(id: Long)")
         val listEntry = section(service, "private fun showClipList()", "private fun closeClipPanels")
         val show = section(service, "private fun requestShare(id: Long)", "private fun startShare")
         val launch = section(service, "private fun launchShare", "private fun abortShare")
@@ -291,10 +292,12 @@ class ClipLiveRefreshTest {
         val lock = section(engine, "fun onVaultLocked()", "fun dispose()")
         val factoryLock = section(factory, "onVaultLocked = {", "onStateChanged =")
 
-        // الضغط المطوّل وزر النقاط الثلاث يدخلان نافذة الخيارات نفسها.
-        assertTrue(longPress.contains("openOptions(meta.id)"))
-        assertTrue(moreButton.contains("openOptions(meta.id)"))
+        // البطاقة الكبيرة والشريط الصغير مساران منفصلان، لكن كليهما يصل إلى callback المشاركة نفسه.
+        assertTrue(longPress.contains("openCard(meta.id)"))
+        assertFalse(longPress.contains("openOptions("))
+        assertTrue(moreButton.contains("openOptions(meta.id, b)"))
         assertTrue(optionShare.contains("callbacks.onShare(id)"))
+        assertTrue(barShare.contains("BarAction.SHARE -> { closeOptions(); callbacks.onShare(id) }"))
         assertTrue(listEntry.contains("override fun onShare(id: Long)"))
         assertTrue(listEntry.contains("requestShare(id)"))
 

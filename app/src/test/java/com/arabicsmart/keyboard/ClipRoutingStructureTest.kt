@@ -211,7 +211,13 @@ class ClipRoutingStructureTest {
         val shareEngine = code("clip/ClipShareEngine.kt")
 
         assertTrue(panel.contains("CompactPreview.buildLockedCardPreview("))
-        assertTrue(panel.contains("private fun openOptions(id: Long)"))
+        assertTrue(panel.contains("private fun openCard(id: Long)"))
+        assertFalse(panel.contains("private fun openOptions(id: Long)"))
+        val cardStart = panel.indexOf("private fun openCard(id: Long)")
+        val cardEnd = panel.indexOf("private fun showLockedPreviewLimit()", cardStart)
+        assertTrue(cardStart >= 0 && cardEnd > cardStart)
+        val card = panel.substring(cardStart, cardEnd)
+        assertTrue(card.contains("refreshOptionsBody(current)"))
 
         val loadStart = panel.indexOf("private fun loadUnlockedOptionsText(")
         val guardStart = panel.indexOf("private fun isCurrentOptionsTextRequest(", loadStart)
