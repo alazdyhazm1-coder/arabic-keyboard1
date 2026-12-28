@@ -1287,16 +1287,23 @@ class ClipboardPanel(
             return
         }
 
-        // ListView قد ينشئ مرساة جديدة بعد العودة؛ لا نستخدم View قديمة خارج الصف الحالي.
-        val anchor = optionsAnchor?.takeIf {
-            it.isShown &&
-                (it.tag as? Long) == clipId &&
-                listView.getPositionForView(it) >= 0
-        } ?: listView.findViewWithTag(clipId)?.takeIf {
-            it.isShown &&
-                it.contentDescription == "خيارات المقطع" &&
-                listView.getPositionForView(it) >= 0
-        } ?: run { closeOptions(); return }
+        // ListView قد ينشئ مرساة جديدة بعد العودة؛ افحص النوع والصف الفعلي قبل اعتمادها.
+        val reboundAnchor: View? = listView.findViewWithTag<View>(clipId)
+        fun isCurrentOptionsAnchor(candidate: View?): Boolean {
+            val current = candidate ?: return false
+            if (!current.isShown ||
+                (current.tag as? Long) != clipId ||
+                current.contentDescription != "خيارات المقطع" ||
+                current.rootView !== view.rootView
+            ) return false
+
+            val position = listView.getPositionForView(current)
+            return position >= 0 && items.getOrNull(position)?.id == clipId
+        }
+
+        val anchor: View = optionsAnchor?.takeIf { isCurrentOptionsAnchor(it) }
+            ?: reboundAnchor?.takeIf { isCurrentOptionsAnchor(it) }
+            ?: run { closeOptions(); return }
         optionsAnchor = anchor
 
         val adapterPosition = listView.getPositionForView(anchor)
