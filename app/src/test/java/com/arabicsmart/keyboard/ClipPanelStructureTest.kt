@@ -99,7 +99,9 @@ class ClipPanelStructureTest {
         assertTrue(actions.contains("actions.addView(button"))
         assertFalse(actions.contains("step 3"))
         assertFalse(actions.contains("val row = LinearLayout(context)"))
-        assertTrue(card.indexOf("box.addView(scroll") < card.indexOf("box.addView(\\n            actions"))
+        val actionsAdd = Regex("""box\.addView\(\s*actions\s*,""").find(card)
+        assertTrue("actions must be added directly outside the ScrollView", actionsAdd != null)
+        assertTrue(card.indexOf("box.addView(scroll") < actionsAdd!!.range.first)
     }    @Test
     fun staleCardTextIsInvalidatedWhenCardOrPanelClosesOrIsHidden() {
         val panel = read("clip/ClipboardPanel.kt")

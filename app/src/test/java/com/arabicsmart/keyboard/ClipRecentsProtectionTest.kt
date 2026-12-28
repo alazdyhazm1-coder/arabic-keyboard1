@@ -1,5 +1,6 @@
 package com.arabicsmart.keyboard
 
+import com.arabicsmart.keyboard.ime.ImeWindowSecurityPolicy
 import java.io.File
 import org.junit.Assert.assertTrue
 import org.junit.Assert.assertFalse
@@ -57,16 +58,45 @@ class ClipRecentsProtectionTest {
     }
 
     @Test
-    fun secureFlagIsEnabledForPanelOrExclusiveAndClearedOnlyWhenBothAreClosed() {
-        val sync = section(service, "private fun syncClipboardWindowSecurity() {", "private fun closeExclusiveAndSync()")
-        val condition = sync.indexOf("it.isPanelOpen() || it.isExclusiveOpen()")
-        val enable = sync.indexOf("imeWindow.addFlags(WindowManager.LayoutParams.FLAG_SECURE)")
-        val clear = sync.indexOf("imeWindow.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)")
+    fun clipboardPanelAllowsCaptureWhileExclusiveSensitiveSurfacesRemainSecure() {
+        // القائمة وحدها مفتوحة: يسمح بالتقاط الشاشة.
+        assertFalse(ImeWindowSecurityPolicy.requiresSecureFlag(
+            clipboardPanelVisible = true, panelOpen = true, exclusiveOpen = false
+        ))
+        // البطاقة الكبيرة والشريط المنبثق طبقتان داخل الحافظة نفسها، فلا يفعّلان FLAG_SECURE.
+        val cardOverlaySecure = ImeWindowSecurityPolicy.requiresSecureFlag(
+            clipboardPanelVisible = true, panelOpen = true, exclusiveOpen = false
+        )
+        val optionsBarSecure = ImeWindowSecurityPolicy.requiresSecureFlag(
+            clipboardPanelVisible = true, panelOpen = true, exclusiveOpen = false
+        )
+        assertFalse(cardOverlaySecure)
+        assertFalse(optionsBarSecure)
+        // لوحة أخرى غير الحافظة تبقى محمية.
+        assertTrue(ImeWindowSecurityPolicy.requiresSecureFlag(
+            clipboardPanelVisible = false, panelOpen = true, exclusiveOpen = false
+        ))
+        // PIN وتأكيد المشاركة سطحان حصريان حسّاسان.
+        val pinSecure = ImeWindowSecurityPolicy.requiresSecureFlag(
+            clipboardPanelVisible = true, panelOpen = true, exclusiveOpen = true
+        )
+        val shareConfirmationSecure = ImeWindowSecurityPolicy.requiresSecureFlag(
+            clipboardPanelVisible = true, panelOpen = true, exclusiveOpen = true
+        )
+        assertTrue(pinSecure)
+        assertTrue(shareConfirmationSecure)
+        // لا توجد لوحة ولا سطح حصري.
+        assertFalse(ImeWindowSecurityPolicy.requiresSecureFlag(
+            clipboardPanelVisible = false, panelOpen = false, exclusiveOpen = false
+        ))
 
-        assertTrue(condition >= 0)
-        assertTrue(enable > condition)
-        assertTrue(clear > enable)
-        assertTrue(sync.contains("} else {"))
+        val sync = section(service, "private fun syncClipboardWindowSecurity() {", "private fun closeExclusiveAndSync()")
+        assertTrue(sync.contains("ImeWindowSecurityPolicy.requiresSecureFlag("))
+        assertTrue(sync.contains("imeWindow.addFlags(WindowManager.LayoutParams.FLAG_SECURE)"))
+        assertTrue(sync.contains("imeWindow.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)"))
+        assertTrue(sync.contains("clipboardPanel?.let"))
+        assertTrue(sync.contains("panel.view.parent === keyboard"))
+        assertTrue(sync.contains("panel.view.visibility == View.VISIBLE"))
     }
 
     @Test
