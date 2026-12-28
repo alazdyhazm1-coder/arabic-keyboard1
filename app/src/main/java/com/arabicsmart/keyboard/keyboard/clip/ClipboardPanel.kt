@@ -65,7 +65,8 @@ class ClipboardPanel(
                 invalidateCardText()
                 cardLayer?.visibility = View.GONE
             } else {
-                cardLayer?.visibility = View.VISIBLE
+                // عند وجود شريط خيارات، لا نكشف طبقته قبل إعادة ربطها بصف ListView الحالي.
+                if (optionsBar == null) cardLayer?.visibility = View.VISIBLE
                 main.post {
                     if (!disposed && cardLayer != null && isShown) reload()
                 }
@@ -574,11 +575,14 @@ class ClipboardPanel(
         reload()
     }
 
+    /**
+     * صلاحية جلسة الخيارات مستقلة عن ظهور الطبقة واتصالها المؤقت بشجرة العرض.
+     * قد تُخفى الحافظة خلف PIN أو يُنقل شريطها إلى جذر النافذة دون إبطال الطلب.
+     */
     private fun hasCurrentOptionsWindow(clipId: Long): Boolean =
         !disposed &&
             cardClipId == clipId &&
-            cardLayer?.isAttachedToWindow == true &&
-            cardLayer?.rootView === view.rootView
+            optionsSession.tokenFor(clipId) != null
 
     fun optionsSessionTokenForPin(clipId: Long): Long? {
         if (!hasCurrentOptionsWindow(clipId)) return null
@@ -690,6 +694,36 @@ class ClipboardPanel(
      * ثلاثة عناصر متجاورة بلا فراغات (التثبيت وزر النقاط يملآن ارتفاع الصف كاملًا)، فلا تتحول
      * لمسة قرب زر النقاط إلى لصق. النص وحده يلصق (ضغط عادي) أو يفتح البطاقة (ضغط مطوّل).
      */
+    private inner class RowPreviewTextView(private val boundMeta: ClipMeta) : TextView(context) {
+        private var lastMeasuredWidth = -1
+        private var lastLayoutDirection = layoutDirection
+
+        init {
+            tag = boundMeta.id
+            textSize = 14f
+            setTextColor(color(ThemeSlot.KEY_TEXT))
+            textDirection = View.TEXT_DIRECTION_FIRST_STRONG
+            addOnLayoutChangeListener { changed, left, _, right, _, _, _, _, _ ->
+                if ((changed.tag as? Long) != boundMeta.id) return@addOnLayoutChangeListener
+                val measured = right - left
+                val direction = changed.layoutDirection
+                if (measured > 0 && (measured != lastMeasuredWidth || direction != lastLayoutDirection)) {
+                    lastMeasuredWidth = measured
+                    lastLayoutDirection = direction
+                    applyPreview(this, boundMeta)
+                }
+            }
+        }
+
+        override fun onRtlPropertiesChanged(layoutDirection: Int) {
+            super.onRtlPropertiesChanged(layoutDirection)
+            lastLayoutDirection = layoutDirection
+            post {
+                if ((tag as? Long) == boundMeta.id) applyPreview(this, boundMeta)
+            }
+        }
+    }
+
     private fun rowView(meta: ClipMeta): View {
         val wrapper = LinearLayout(context)
         wrapper.orientation = LinearLayout.VERTICAL
@@ -727,9 +761,9 @@ class ClipboardPanel(
 
         val column = LinearLayout(context)
         column.orientation = LinearLayout.VERTICAL
-        column.setPadding(dp(8), dp(6), dp(8), dp(6))
+        column.setPadding(dp(3), dp(6), dp(3), dp(6))
 
-        val preview = text(14f, ThemeSlot.KEY_TEXT)
+        val preview = RowPreviewTextView(meta)
         applyPreview(preview, meta)
 
         val metaText = text(11f, ThemeSlot.STATUS_TEXT)
@@ -737,7 +771,13 @@ class ClipboardPanel(
         metaText.isSingleLine = true
 
         column.gravity = Gravity.CENTER_VERTICAL
-        column.addView(preview)
+        column.addView(
+            preview,
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        )
 
         // سطر البيانات الإضافي لوضع الإدارة فقط؛ الوضع العادي صف مختصر بسطر واحد.
         if (manageMode) {
@@ -770,13 +810,21 @@ class ClipboardPanel(
         card.addView(column, LinearLayout.LayoutParams(0, fill, 1f))
 
         if (!manageMode) {
-            // بعد النص باتجاه اليسار: أيقونة التثبيت ثم النقاط الثلاث، متجاورتين بلا فراغ لمس.
-            card.addView(
+            // مجموعة واحدة يسار النص؛ ترتيب أطفالها RTL يجعل المرئي من اليسار: النقاط، التثبيت، القفل.
+            val leftActions = LinearLayout(context)
+            leftActions.orientation = LinearLayout.HORIZONTAL
+            leftActions.layoutDirection = View.LAYOUT_DIRECTION_RTL
+            leftActions.gravity = Gravity.CENTER_VERTICAL
+            leftActions.addView(
                 lockedRowIcon(meta),
                 LinearLayout.LayoutParams(dp(LOCK_ICON_WIDTH_DP), fill)
             )
-            card.addView(pinButton(meta), LinearLayout.LayoutParams(dp(PIN_WIDTH_DP), fill))
-            card.addView(moreButton(meta), LinearLayout.LayoutParams(dp(MORE_WIDTH_DP), fill))
+            leftActions.addView(pinButton(meta), LinearLayout.LayoutParams(dp(PIN_WIDTH_DP), fill))
+            leftActions.addView(moreButton(meta), LinearLayout.LayoutParams(dp(MORE_WIDTH_DP), fill))
+            card.addView(
+                leftActions,
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, fill)
+            )
         }
 
         card.minimumHeight = dp(ROW_MIN_DP)
@@ -813,6 +861,8 @@ class ClipboardPanel(
 
     /** معاينة الصف 27+3+27 بقياس العرض الفعلي دون تصغير الخط (8.1 §5). */
     private fun applyPreview(target: TextView, meta: ClipMeta) {
+        if ((target.tag as? Long) != meta.id) return
+
         // تعرض المعاينة المقفلة فقط عند وجود إسقاط مفكوك من preview_blob؛ الصفوف القديمة بلا إسقاط تبقى محجوبة.
         if (isAccessProtected(meta) &&
             (!supportsIndividualLock(meta) || (meta.charCount == 0 && meta.preview.isEmpty()))
@@ -824,13 +874,22 @@ class ClipboardPanel(
             return
         }
 
-        val rowWidth = if (listView.width > 0) listView.width else context.resources.displayMetrics.widthPixels
-        val reserved = previewReservedWidth(meta)
-        val available = (rowWidth - reserved - dp(24)).coerceAtLeast(dp(60)).toFloat()
-        val paint = target.paint
+        val available = CompactPreview.textContentWidth(
+            target.width,
+            target.paddingLeft,
+            target.paddingRight
+        )
+        if (target.width <= 0 || available <= 0) {
+            target.text = ""
+            target.isSingleLine = true
+            target.maxLines = 1
+            target.ellipsize = null
+            return
+        }
 
+        val paint = target.paint
         val result = CompactPreview.build(meta.preview, meta.previewTail, meta.charCount) { candidate ->
-            paint.measureText(candidate) <= available
+            paint.measureText(candidate) <= available.toFloat()
         }
 
         target.text = result.text
@@ -838,13 +897,6 @@ class ClipboardPanel(
         target.maxLines = 1
         target.ellipsize =
             if (result.mode == CompactPreview.Mode.FALLBACK) TextUtils.TruncateAt.END else null
-    }
-
-    /** عرض الخانات الثابتة حول المعاينة؛ خانة القفل تُحجز للمقطع المقفل في الوضع العادي فقط. */
-    private fun previewReservedWidth(meta: ClipMeta): Int {
-        if (manageMode) return dp(48)
-        val lockIconWidth = if (meta.locked) LOCK_ICON_WIDTH_DP else 0
-        return dp(ACTION_SLOT_DP + PIN_WIDTH_DP + lockIconWidth + MORE_WIDTH_DP)
     }
 
     /**
@@ -883,7 +935,7 @@ class ClipboardPanel(
         val icon = ImageView(context)
         icon.setImageResource(R.drawable.ic_clip_lock)
         icon.scaleType = ImageView.ScaleType.CENTER_INSIDE
-        icon.setPadding(dp(4), dp(8), dp(4), dp(8))
+        icon.setPadding(dp(2), dp(8), dp(2), dp(8))
         icon.setColorFilter(color(ThemeSlot.POPUP_HIGHLIGHT))
         icon.visibility = if (meta.locked) View.VISIBLE else View.GONE
         icon.contentDescription = if (meta.locked) "المقطع مقفل" else null
@@ -898,7 +950,7 @@ class ClipboardPanel(
 
         b.setImageResource(R.drawable.ic_clip_pin)
         b.scaleType = ImageView.ScaleType.CENTER_INSIDE
-        b.setPadding(dp(6), dp(8), dp(6), dp(8))
+        b.setPadding(dp(3), dp(8), dp(3), dp(8))
 
         // التثبيت metadata-only؛ يظل متاحًا للمقطع ACTIVE المقفل دون فتح جسمه.
         if (meta.pinned) {
@@ -1224,12 +1276,28 @@ class ClipboardPanel(
     private fun updateOptionsBarPosition() {
         val bar = optionsBar ?: return
         val layer = cardLayer ?: run { closeOptions(); return }
-        val anchor = optionsAnchor ?: run { closeOptions(); return }
         val clipId = cardClipId
-        if (clipId == NONE || !anchor.isShown || (anchor.tag as? Long) != clipId) {
+        if (clipId == NONE) {
             closeOptions()
             return
         }
+        // الإخفاء المؤقت للحافظة حالة عرض، ولا يستدعي closeOptions.
+        if (!view.isShown) {
+            layer.visibility = View.GONE
+            return
+        }
+
+        // ListView قد ينشئ مرساة جديدة بعد العودة؛ لا نستخدم View قديمة خارج الصف الحالي.
+        val anchor = optionsAnchor?.takeIf {
+            it.isShown &&
+                (it.tag as? Long) == clipId &&
+                listView.getPositionForView(it) >= 0
+        } ?: listView.findViewWithTag(clipId)?.takeIf {
+            it.isShown &&
+                it.contentDescription == "خيارات المقطع" &&
+                listView.getPositionForView(it) >= 0
+        } ?: run { closeOptions(); return }
+        optionsAnchor = anchor
 
         val adapterPosition = listView.getPositionForView(anchor)
         if (adapterPosition < 0 || items.getOrNull(adapterPosition)?.id != clipId) {
@@ -1318,6 +1386,7 @@ class ClipboardPanel(
         bar.layoutParams = params
         bar.minimumHeight = height
         bar.requestLayout()
+        layer.visibility = View.VISIBLE
     }
 
     private fun onBarAction(action: BarAction) {
@@ -1362,22 +1431,25 @@ class ClipboardPanel(
         box.orientation = LinearLayout.VERTICAL
         box.layoutDirection = View.LAYOUT_DIRECTION_RTL
         box.background = rounded(CARD_SURFACE_COLOR, 4)
-        box.setPadding(dp(10), dp(8), dp(10), dp(8))
+        box.setPadding(dp(10), dp(2), dp(10), dp(8))
         box.isClickable = true
         box.setOnClickListener { /* consume taps inside the card */ }
 
         val header = LinearLayout(context)
         header.orientation = LinearLayout.HORIZONTAL
         header.layoutDirection = View.LAYOUT_DIRECTION_RTL
-        header.gravity = Gravity.CENTER_VERTICAL
+        header.gravity = Gravity.TOP or Gravity.START
         val close = iconButton(R.drawable.ic_clip_close, "إغلاق") { closeOptions() }
         close.setColorFilter(0xFFFFFFFF.toInt())
+        close.minimumWidth = dp(40)
+        close.minimumHeight = dp(36)
+        close.translationY = -dp(2).toFloat()
         header.addView(close, LinearLayout.LayoutParams(dp(40), dp(36)))
         box.addView(header)
 
         val preview = text(14f, ThemeSlot.POPUP_TEXT)
         preview.setTextColor(0xFFFFFFFF.toInt())
-        preview.setPadding(dp(8), dp(8), dp(8), dp(8))
+        preview.setPadding(dp(8), dp(6), dp(8), dp(8))
         preview.gravity = Gravity.START
         preview.textAlignment = View.TEXT_ALIGNMENT_VIEW_START
         preview.maxLines = Int.MAX_VALUE
@@ -1428,7 +1500,7 @@ class ClipboardPanel(
         box.addView(
             scroll,
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f).also {
-                it.topMargin = dp(4)
+                it.topMargin = 0
                 it.bottomMargin = dp(4)
             }
         )
@@ -1485,6 +1557,17 @@ class ClipboardPanel(
             closeOptions()
             return
         }
+
+        // لا نقرأ جسم البطاقة ولا نغلق الجلسة أثناء إخفاء الحافظة خلف PIN.
+        if (!view.isShown) {
+            layer.visibility = View.GONE
+            return
+        }
+        if (layer.parent !is ViewGroup || layer.rootView !== view.rootView) {
+            closeOptions()
+            return
+        }
+
         if (cardExpanded) {
             refreshOptionsBody(current)
             for ((action, button) in optionButtons) {
@@ -1508,8 +1591,16 @@ class ClipboardPanel(
             button.isClickable = true
             button.alpha = if (barActionAllowed(current, action)) 1f else LOCKED_ACTION_ALPHA
         }
-        if (layer.parent !is ViewGroup || layer.rootView !== view.rootView) closeOptions()
-        if (optionsBar != null) updateOptionsBarPosition()
+        if (optionsBar != null) {
+            val clipId = cardClipId
+            listView.post {
+                if (!disposed && cardClipId == clipId && view.isShown && optionsBar != null) {
+                    updateOptionsBarPosition()
+                }
+            }
+        } else {
+            layer.visibility = View.VISIBLE
+        }
     }
 
     private fun clearOptionHint() {

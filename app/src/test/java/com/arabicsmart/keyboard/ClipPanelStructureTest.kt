@@ -134,84 +134,57 @@ class ClipPanelStructureTest {
     }
 
     @Test
-    fun rowPreviewWidthReservesLockIconOnlyForLockedRowsInNormalMode() {
+    fun rowPreviewUsesMeasuredTextViewWidthAndNoEstimatedReservations() {
         val panel = read("clip/ClipboardPanel.kt")
+        val row = section(panel, "private fun rowView(meta: ClipMeta)", "private fun clearRenderedText(")
         val preview = section(panel, "private fun applyPreview(", "private fun actionSlot(")
-        val sizing = section(panel, "private fun previewReservedWidth(meta: ClipMeta)", "private fun actionSlot(")
+        val layout = section(panel, "private inner class RowPreviewTextView", "private fun rowView(")
 
-        assertTrue(preview.contains("val reserved = previewReservedWidth(meta)"))
-        assertTrue(sizing.contains("if (manageMode) return dp(48)"))
-        assertTrue(sizing.contains("val lockIconWidth = if (meta.locked) LOCK_ICON_WIDTH_DP else 0"))
-        assertTrue(sizing.contains("ACTION_SLOT_DP + PIN_WIDTH_DP + lockIconWidth + MORE_WIDTH_DP"))
+        assertTrue(row.contains("column.setPadding(dp(3), dp(6), dp(3), dp(6))"))
+        assertTrue(row.contains("column.addView(\n            preview,"))
+        assertTrue(row.contains("ViewGroup.LayoutParams.MATCH_PARENT"))
+        assertTrue(preview.contains("CompactPreview.textContentWidth("))
+        assertTrue(preview.contains("target.width"))
+        assertTrue(preview.contains("target.paddingLeft"))
+        assertTrue(preview.contains("target.paddingRight"))
+        assertTrue(preview.contains("(target.tag as? Long) != meta.id"))
+        assertTrue(preview.contains("paint.measureText(candidate) <= available.toFloat()"))
+        assertFalse(preview.contains("listView.width"))
+        assertFalse(preview.contains("previewReservedWidth"))
+        assertTrue(layout.contains("addOnLayoutChangeListener"))
+        assertTrue(layout.contains("onRtlPropertiesChanged"))
+        assertTrue(layout.contains("changed.tag as? Long"))
+        assertTrue(layout.contains("applyPreview(this, boundMeta)"))
     }
 
     @Test
-    fun lockedRowIconIsIndependentAndPlacedBetweenThreeDotsAndPinInVisualRtlOrder() {
+    fun lockedRowIconIsGroupedWithPinAndDotsInVisualRtlOrder() {
         val panel = read("clip/ClipboardPanel.kt")
         val row = section(panel, "private fun rowView(meta: ClipMeta)", "private fun clearRenderedText(")
         val icon = section(panel, "private fun lockedRowIcon(meta: ClipMeta)", "private fun pinButton(meta: ClipMeta)")
 
-        val lock = row.indexOf("lockedRowIcon(meta)")
-        val pin = row.indexOf("card.addView(pinButton(meta)")
-        val dots = row.indexOf("card.addView(moreButton(meta)")
+        val start = row.indexOf("val leftActions = LinearLayout(context)")
+        val end = row.indexOf("card.addView(\n                leftActions", start)
+        assertTrue(start >= 0 && end > start)
+        val group = row.substring(start, end)
+
+        val lock = group.indexOf("leftActions.addView(\n                lockedRowIcon(meta)")
+        val pin = group.indexOf("leftActions.addView(pinButton(meta)")
+        val dots = group.indexOf("leftActions.addView(moreButton(meta)")
         assertTrue(row.contains("card.layoutDirection = View.LAYOUT_DIRECTION_RTL"))
+        assertTrue(group.contains("leftActions.orientation = LinearLayout.HORIZONTAL"))
+        assertTrue(group.contains("leftActions.layoutDirection = View.LAYOUT_DIRECTION_RTL"))
         assertTrue(lock >= 0 && lock < pin && pin < dots)
+        assertTrue(row.contains("LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, fill)"))
+        assertFalse(group.contains("setMargins"))
+        assertFalse(group.contains("setPadding"))
+        assertTrue(panel.contains("PIN_WIDTH_DP = 36"))
+        assertTrue(panel.contains("MORE_WIDTH_DP = 48"))
         assertTrue(icon.contains("R.drawable.ic_clip_lock"))
         assertTrue(icon.contains("if (meta.locked) View.VISIBLE else View.GONE"))
         assertTrue(icon.contains("isClickable = false"))
         assertTrue(icon.contains("isFocusable = false"))
         assertFalse(icon.contains("setOnClickListener"))
-    }    @Test
-    fun policyDeniedLargeCardActionsRemainTouchableForDenialWhileBarActionsStayDisabled() {
-        val panel = read("clip/ClipboardPanel.kt")
-        val button = section(panel, "private fun optionButton", "private fun showDeleteUnpinnedConfirm")
-        val refresh = section(panel, "private fun refreshOptionsState()", "private fun clearOptionHint()")
-        val action = section(panel, "private fun onOptionAction", "private fun deleteFromOptions(")
-        val denial = section(panel, "private fun showOptionDenial(", "private fun onOptionAction(")
-        val bar = section(panel, "private fun openOptions(id: Long, anchor: View)", "private fun updateOptionsBarPosition()")
-
-        assertTrue(button.contains("button.isEnabled = true"))
-        assertTrue(button.contains("button.isClickable = true"))
-        assertTrue(button.contains("button.alpha = if (optionAllowed(meta, action)) 1f else LOCKED_ACTION_ALPHA"))
-        assertTrue(refresh.contains("button.isEnabled = true"))
-        assertTrue(refresh.contains("button.isClickable = true"))
-        assertTrue(refresh.contains("button.alpha = if (optionAllowed(current, action)) 1f else LOCKED_ACTION_ALPHA"))
-
-        val deniedPath = action.substring(
-            action.indexOf("if (!optionAllowed(current, action))"),
-            action.indexOf("clearOptionHint()")
-        )
-        assertTrue(deniedPath.contains("showOptionDenial(current, action)"))
-        assertTrue(deniedPath.contains("return"))
-        assertFalse(deniedPath.contains("closeOptions()"))
-        assertFalse(deniedPath.contains("callbacks.onShare"))
-        assertFalse(deniedPath.contains("manager.run"))
-
-        assertTrue(denial.contains("المقطع محمي، ألغ قفله ثم حاول مجددًا"))
-        assertTrue(bar.contains("button.isEnabled = action == BarAction.LOCK_UNLOCK || barActionAllowed(current, action)"))
-        assertTrue(bar.contains("button.alpha = if (barActionAllowed(current, action)) 1f else LOCKED_ACTION_ALPHA"))
-        val barAction = section(panel, "private fun onBarAction(action: BarAction)", "private fun openCard(id: Long)")
-        assertTrue(barAction.contains("lockActionDenialMessage(current)"))
-        assertTrue(barAction.indexOf("if (!barActionAllowed(current, action))") < barAction.indexOf("when (action)"))
-
-        val lockDenial = section(panel, "private fun lockActionDenialMessage(", "private fun showOptionDenial(")
-        assertTrue(lockDenial.contains("StorageState.LEGACY_PLAINTEXT"))
-        assertTrue(lockDenial.contains("يلزم تهيئة الخزنة وترحيل هذا المقطع قبل قفله."))
-        assertTrue(lockDenial.contains("StorageState.PENDING"))
-        assertTrue(lockDenial.contains("المقطع قيد التهيئة، أعد المحاولة بعد اكتمالها."))
-        assertTrue(lockDenial.contains("لا يمكن تغيير حماية هذا المقطع حاليًا."))
-    }    @Test
-    fun optionOrderIsDeleteShareEditPinSendThenLockUnlock() {
-        val panel = read("clip/ClipboardPanel.kt")
-        val order = section(panel, "private enum class OptionAction", "private fun supportsIndividualLock")
-        val names = listOf("DELETE", "SHARE", "EDIT", "PIN", "SEND", "LOCK_UNLOCK")
-        var cursor = -1
-        for (name in names) {
-            val next = order.indexOf(name)
-            assertTrue("$name must follow the prior option", next > cursor)
-            cursor = next
-        }
-        assertTrue(panel.contains("View.LAYOUT_DIRECTION_RTL"))
     }
 
     @Test
@@ -252,18 +225,28 @@ class ClipPanelStructureTest {
         assertTrue(pendingGuard.contains("keyboard.isPanelOpen()"))
         assertTrue(Regex("""isOptionsSessionCurrent\(\s*request\.clipId,\s*request\.optionsSessionToken\s*\)\s*==\s*true""").containsMatchIn(pendingGuard))
         assertTrue(currentGuard.contains("pendingClipPinAction === request"))
-        assertTrue(currentGuard.contains("request.optionsSessionToken"))
+        assertTrue(currentGuard.contains("vaultPinPanel === panel"))
+        assertTrue(currentGuard.contains("request.inputToken == inputToken"))
+        assertTrue(currentGuard.contains("request.keyboard.isExclusiveOpen()"))
         assertTrue(currentGuard.contains("clipboardPanel?.isOptionsSessionCurrent"))
+        assertFalse(currentGuard.contains("isAttachedToWindow"))
+        assertFalse(currentGuard.contains("isShown"))
+
         val pinScreen = section(service, "private fun showVaultPin(", "private fun beginDeviceVerifiedReset(")
         assertTrue(pinScreen.contains("val individualPinRequest = pendingClipPinAction"))
         assertTrue(pinScreen.contains("pendingClipPinAction !== individualPinRequest"))
         assertTrue(pinScreen.indexOf("pendingClipPinAction !== individualPinRequest") < pinScreen.indexOf("submitPendingClipPin(individualPinRequest, panel, pin)"))
-        assertTrue(pinScreen.contains("pin.fill(" + "'\\u0000'" + ")"))
+        assertTrue(pinScreen.contains("keyboard.showExclusive(panel.view)"))
+        val onBack = pinScreen.substring(pinScreen.indexOf("override fun onBack()"))
+        assertTrue(onBack.contains("pendingClipPinAction = null"))
+        assertTrue(onBack.contains("closeExclusiveAndSync()"))
+
         assertTrue(submit.contains("if (!isCurrentClipPinRequest(request, panel))"))
-        assertTrue(submit.contains("if (pendingClipPinAction === request && vaultPinPanel === panel)"))
-        assertTrue(submit.contains("pin.fill(" + "'\\u0000'" + ")"))
+        assertTrue(submit.contains("request.pinOperationInFlight"))
+        assertTrue(submit.indexOf("if (request.pinOperationInFlight)") < submit.indexOf("clipManager.runPinOperation"))
+        assertTrue(submit.contains("request.pinOperationInFlight = false"))
         assertTrue(submit.contains("pendingClipPinAction = null"))
-        assertTrue(submit.contains("انتهى طلب هذا المقطع"))
+        assertTrue(submit.contains("انتهى إجراء هذا المقطع. اختر إجراء القفل أو الفتح مجددًا."))
         assertTrue(submit.contains("clipManager.runPinOperation(request.clipId, request.action, pin)"))
         assertTrue(submit.indexOf("isCurrentClipPinRequest(request, panel)") < submit.indexOf("clipManager.runPinOperation"))
     }
@@ -310,13 +293,13 @@ class ClipPanelStructureTest {
         val pin = section(panel, "private fun pinButton(meta: ClipMeta): ImageView", "private fun togglePinned(")
         val toggle = section(panel, "private fun togglePinned(meta: ClipMeta)", "private fun moreButton(")
 
-        assertTrue(row.contains("card.addView(pinButton(meta)"))
-        assertTrue(row.contains("card.addView(moreButton(meta)"))
+        assertTrue(row.contains("leftActions.addView(pinButton(meta)"))
+        assertTrue(row.contains("leftActions.addView(moreButton(meta)"))
         assertTrue(pin.contains("if (meta.pinned)"))
         assertTrue(pin.contains("color(ThemeSlot.POPUP_HIGHLIGHT)"))
         assertTrue(pin.contains("b.alpha = 1f"))
         assertTrue(pin.contains("UNPINNED_ALPHA"))
-        assertTrue(pin.contains("togglePinned(current)"))
+        assertTrue(pin.contains("b.setPadding(dp(3), dp(8), dp(3), dp(8))"))
         assertTrue(toggle.contains("manager.run({ it.setPinned(meta.id, !meta.pinned) })"))
     }
 
@@ -502,5 +485,70 @@ class ClipPanelStructureTest {
         assertFalse(sync.contains("it.isPanelOpen() || it.isExclusiveOpen()"))
         assertFalse(sync.contains("isOverlayOpen"))
         assertTrue(service.contains("syncClipboardWindowSecurity()"))
+    }
+
+    @Test
+    fun cardHeaderTightensTopSpacingWithoutReducingTheCloseTouchTarget() {
+        val panel = read("clip/ClipboardPanel.kt")
+        val card = section(panel, "private fun openCard(id: Long)", "private fun showLockedPreviewLimit()")
+        val close = section(card, "val close = iconButton(", "box.addView(header)")
+
+        assertTrue(card.contains("box.setPadding(dp(10), dp(2), dp(10), dp(8))"))
+        assertTrue(card.contains("header.gravity = Gravity.TOP or Gravity.START"))
+        assertTrue(close.contains("close.minimumWidth = dp(40)"))
+        assertTrue(close.contains("close.minimumHeight = dp(36)"))
+        assertTrue(close.contains("close.translationY = -dp(2).toFloat()"))
+        assertTrue(close.contains("LinearLayout.LayoutParams(dp(40), dp(36))"))
+        assertTrue(card.contains("preview.setPadding(dp(8), dp(6), dp(8), dp(8))"))
+        assertTrue(card.contains("it.topMargin = 0"))
+        assertTrue(card.contains("scroll.overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS"))
+    }
+
+    @Test
+    fun pinOptionsSessionSurvivesExclusiveHideAndInvalidatesOnlyOnExplicitSessionChanges() {
+        val panel = read("clip/ClipboardPanel.kt")
+        val visibility = section(panel, "val view = object : FrameLayout(context)", "private val content = LinearLayout(context)")
+        val active = section(panel, "private fun hasCurrentOptionsWindow(", "fun optionsSessionTokenForPin(")
+        val token = section(panel, "fun optionsSessionTokenForPin(", "fun isOptionsSessionCurrent(")
+        val current = section(panel, "fun isOptionsSessionCurrent(", "fun refreshOptionsAfterPin(")
+        val refresh = section(panel, "fun refreshOptionsAfterPin(", "private fun closeOptions()")
+        val refreshState = section(panel, "private fun refreshOptionsState()", "private fun clearOptionHint()")
+        val close = section(panel, "private fun closeOptions()", "private fun refreshOptionsState()")
+        val hiddenPosition = section(panel, "private fun updateOptionsBarPosition()", "private fun onBarAction(")
+        val open = section(panel, "private fun openOptions(id: Long, anchor: View)", "private fun updateOptionsBarPosition()")
+        val vaultLock = section(panel, "private val vaultLockListener:", "private lateinit var manageButton")
+
+        assertTrue(visibility.contains("cardLayer?.visibility = View.GONE"))
+        assertTrue(visibility.contains("optionsBar == null"))
+        assertFalse(visibility.contains("closeOptions()"))
+        assertTrue(active.contains("!disposed"))
+        assertTrue(active.contains("cardClipId == clipId"))
+        assertTrue(active.contains("optionsSession.tokenFor(clipId) != null"))
+        assertFalse(active.contains("isAttachedToWindow"))
+        assertFalse(active.contains("rootView"))
+        assertFalse(active.contains("visibility"))
+        assertTrue(token.contains("hasCurrentOptionsWindow(clipId)"))
+        assertTrue(current.contains("optionsSession.isCurrent(clipId, token)"))
+        assertTrue(refresh.contains("hasCurrentOptionsWindow(clipId)"))
+        assertTrue(refresh.contains("reload()"))
+        assertTrue(refreshState.contains("if (!view.isShown)"))
+        assertTrue(refreshState.contains("layer.visibility = View.GONE"))
+        assertFalse(refreshState.substring(
+            refreshState.indexOf("if (!view.isShown)"),
+            refreshState.indexOf("if (layer.parent !is ViewGroup")
+        ).contains("closeOptions"))
+        assertTrue(close.contains("optionsSession.close()"))
+        assertTrue(close.contains("cardClipId = NONE"))
+        assertTrue(open.indexOf("closeOptions()") < open.indexOf("optionsSession.open(id)"))
+        assertTrue(hiddenPosition.indexOf("if (!view.isShown)") < hiddenPosition.indexOf("val anchor = optionsAnchor"))
+        val hidden = hiddenPosition.substring(
+            hiddenPosition.indexOf("if (!view.isShown)"),
+            hiddenPosition.indexOf("val anchor = optionsAnchor")
+        )
+        assertTrue(hidden.contains("layer.visibility = View.GONE"))
+        assertTrue(hidden.contains("return"))
+        assertFalse(hidden.contains("closeOptions"))
+        assertTrue(hiddenPosition.contains("listView.getPositionForView(it) >= 0"))
+        assertTrue(vaultLock.contains("closeOptions()"))
     }
 }

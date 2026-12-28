@@ -5,6 +5,7 @@ import com.arabicsmart.keyboard.clip.CaptureGate
 import com.arabicsmart.keyboard.clip.CaptureSettings
 import com.arabicsmart.keyboard.clip.ClipLimits
 import com.arabicsmart.keyboard.clip.ClipPolicy
+import com.arabicsmart.keyboard.clip.ClipOptionsSession
 import com.arabicsmart.keyboard.clip.ClipRead
 import com.arabicsmart.keyboard.clip.ClipSource
 import com.arabicsmart.keyboard.clip.OneShot
@@ -441,4 +442,24 @@ class ClipLiveRefreshTest {
         assertFalse(panel.contains("requestMaintenance()"))
     }
 
+
+    @Test
+    fun clipOptionsSessionSurvivesTemporaryHideAndShowButNotExplicitInvalidation() {
+        val session = ClipOptionsSession()
+        val firstToken = session.open(41L)
+
+        // إخفاء الطبقة وإعادتها لا يستدعي close()؛ يظل الرمز والجلسة نفسهما صالحين.
+        assertTrue(session.isCurrent(41L, firstToken))
+        assertEquals(firstToken, session.tokenFor(41L))
+        assertTrue(session.isCurrent(41L, firstToken))
+
+        // فتح خيارات مقطع مختلف يبطل الرمز السابق.
+        val secondToken = session.open(42L)
+        assertFalse(session.isCurrent(41L, firstToken))
+        assertTrue(session.isCurrent(42L, secondToken))
+
+        // الإغلاق الصريح يبطل الرمز النشط (ويغطي مسار قفل الخزنة عبر closeOptions).
+        session.close()
+        assertFalse(session.isCurrent(42L, secondToken))
+    }
 }

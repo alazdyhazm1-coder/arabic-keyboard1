@@ -15,9 +15,6 @@ object CompactPreview {
     private const val FSI = "\u2068"
     private const val PDI = "\u2069"
 
-    /** أقصى إزاحة (بالمجموعات) للوقوف عند حد كلمة. */
-    private const val WORD_SLACK = 5
-
     enum class Mode {
         /** النص كاملًا بلا نقاط حذف. */
         FULL,
@@ -37,6 +34,10 @@ object CompactPreview {
     fun interface Fits {
         fun fits(candidate: String): Boolean
     }
+
+    /** العرض الأفقي المتاح للنص داخل TextView بعد اكتمال التخطيط. */
+    fun textContentWidth(measuredWidth: Int, paddingLeft: Int, paddingRight: Int): Int =
+        (measuredWidth - paddingLeft - paddingRight).coerceAtLeast(0)
 
     /** يدمج المسافات والأسطر المتتالية في مسافة واحدة ويقص الأطراف (للعرض فقط). */
     fun normalize(text: String): String {
@@ -250,43 +251,11 @@ object CompactPreview {
         return FSI + h + PDI + DOTS + FSI + t + PDI
     }
 
-    private fun isSpace(cluster: String): Boolean = cluster.isNotEmpty() && cluster.all { Character.isWhitespace(it) }
+    /** أول k مجموعة بالضبط؛ لا نضحي بعدد المجموعات لمجرد الوقوف على حد كلمة. */
+    private fun cutHead(head: List<String>, k: Int): String =
+        head.take(k).joinToString("")
 
-    /** k مجموعة من البداية، مع تفضيل الوقوف عند حد كلمة ضمن [WORD_SLACK] دون الإخلال بالحد. */
-    private fun cutHead(head: List<String>, k: Int): String {
-        var end = minOf(k, head.size)
-
-        if (end < head.size && !isSpace(head[end]) && !isSpace(head[end - 1])) {
-            var probe = end
-
-            while (probe > 0 && end - probe <= WORD_SLACK && !isSpace(head[probe - 1])) {
-                probe--
-            }
-
-            if (probe > 0 && end - probe <= WORD_SLACK && isSpace(head[probe - 1])) {
-                end = probe - 1
-            }
-        }
-
-        return head.subList(0, maxOf(end, 1)).joinToString("").trimEnd()
-    }
-
-    /** k مجموعة من النهاية، بالقاعدة نفسها. */
-    private fun cutTail(tail: List<String>, k: Int): String {
-        var start = maxOf(tail.size - k, 0)
-
-        if (start > 0 && !isSpace(tail[start - 1]) && !isSpace(tail[start])) {
-            var probe = start
-
-            while (probe < tail.size && probe - start <= WORD_SLACK && !isSpace(tail[probe])) {
-                probe++
-            }
-
-            if (probe < tail.size - 1 && probe - start <= WORD_SLACK && isSpace(tail[probe])) {
-                start = probe + 1
-            }
-        }
-
-        return tail.subList(minOf(start, tail.size - 1), tail.size).joinToString("").trimStart()
-    }
+    /** آخر k مجموعة بالضبط؛ تبقى مجموعات Unicode المركبة كاملة. */
+    private fun cutTail(tail: List<String>, k: Int): String =
+        tail.takeLast(k).joinToString("")
 }

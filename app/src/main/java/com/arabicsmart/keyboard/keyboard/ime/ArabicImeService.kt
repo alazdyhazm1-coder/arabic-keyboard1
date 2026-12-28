@@ -97,7 +97,8 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
         val action: ClipPinAction,
         val inputToken: Int,
         val optionsSessionToken: Long,
-        val keyboard: KeyboardView
+        val keyboard: KeyboardView,
+        var pinOperationInFlight: Boolean = false
     )
     private var pendingClipPinAction: PendingClipPinAction? = null
 
@@ -952,12 +953,18 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
             pin.fill('\u0000')
             if (pendingClipPinAction === request && vaultPinPanel === panel) {
                 pendingClipPinAction = null
-                panel.showMessage("انتهى طلب هذا المقطع. اختر إجراء القفل أو الفتح مجددًا.", true)
+                panel.showMessage("انتهى إجراء هذا المقطع. اختر إجراء القفل أو الفتح مجددًا.", true)
             }
             return
         }
 
+        if (request.pinOperationInFlight) {
+            pin.fill('\u0000')
+            return
+        }
+        request.pinOperationInFlight = true
         clipManager.runPinOperation(request.clipId, request.action, pin) { result ->
+            request.pinOperationInFlight = false
             if (!isCurrentClipPinRequest(request, panel)) return@runPinOperation
 
             when (result) {

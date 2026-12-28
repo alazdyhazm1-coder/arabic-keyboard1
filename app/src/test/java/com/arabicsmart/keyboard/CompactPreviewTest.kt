@@ -32,6 +32,21 @@ class CompactPreviewTest {
         return CompactPreview.build(p, t, text.codePointCount(0, text.length), fits)
     }
 
+    private fun assertExactTwentySevenSides(text: String) {
+        val source = CompactPreview.clusters(CompactPreview.normalize(text))
+        assertTrue("source must contain more than 54 grapheme clusters", source.size > 54)
+        val result = build(text)
+        assertEquals(Mode.COMPACT, result.mode)
+
+        val shown = visible(result.text)
+        val head = shown.substringBefore("...")
+        val tail = shown.substringAfter("...")
+        assertEquals(27, CompactPreview.clusters(head).size)
+        assertEquals(27, CompactPreview.clusters(tail).size)
+        assertEquals(source.take(27).joinToString(""), head)
+        assertEquals(source.takeLast(27).joinToString(""), tail)
+    }
+
     @Test
     fun shortTextShowsFullWithNoDots() {
         val r = build("نص قصير")
@@ -187,14 +202,17 @@ class CompactPreviewTest {
     }
 
     @Test
-    fun midWordCutPrefersWordBoundaryWithinFiveClusters() {
+    fun midWordCutsKeepAllTwentySevenClustersInsteadOfRetreatingToWordBoundaries() {
         val text = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau upsilon phi chi psi omega"
-        val v = visible(build(text).text)
-        val left = v.substringBefore("...")
+        val source = CompactPreview.clusters(CompactPreview.normalize(text))
+        val shown = visible(build(text).text)
+        val head = shown.substringBefore("...")
+        val tail = shown.substringAfter("...")
 
-        assertTrue(left.length <= 27)
-        assertTrue(text.startsWith(left))
-        assertTrue(text.substring(left.length).startsWith(" "))
+        assertEquals(27, CompactPreview.clusters(head).size)
+        assertEquals(27, CompactPreview.clusters(tail).size)
+        assertEquals(source.take(27).joinToString(""), head)
+        assertEquals(source.takeLast(27).joinToString(""), tail)
     }
 
     @Test
@@ -346,4 +364,57 @@ class CompactPreviewTest {
         assertTrue(CompactPreview.clusters(visibleResult.substringAfter("...")).all { it == flag })
     }
 
+
+    @Test
+    fun arabicConnectedWordsAndSpacesUseExactlyTwentySevenClustersPerSide() {
+        val text = "بداية عربية متصلة بالكلمات والمسافات بين العبارات ".repeat(12) + "خاتمة مختلفة"
+        assertExactTwentySevenSides(text)
+    }
+
+    @Test
+    fun arabicCombiningMarksRemainWholeAcrossExactTwentySevenClusterCuts() {
+        val marked = "بَتُثِجُحَخِدُرَزِسُشَصِضُطَظِعُغَفِقُكَلَمُهَوِي".repeat(5)
+        assertExactTwentySevenSides(marked)
+    }
+
+    @Test
+    fun englishWordsUseExactlyTwentySevenClustersEvenWhenCuttingInsideWords() {
+        val text = "BEGIN alpha beta gamma delta epsilon zeta eta theta iota kappa ".repeat(8) + "FINISH omega sigma"
+        assertExactTwentySevenSides(text)
+    }
+
+    @Test
+    fun mixedArabicAndEnglishUseExactlyTwentySevenClustersPerSide() {
+        val text = "بداية Start words ومقاطع ".repeat(20) + "نهاية End segments"
+        assertExactTwentySevenSides(text)
+    }
+
+    @Test
+    fun punctuationAndSymbolsUseExactlyTwentySevenClustersPerSide() {
+        val text = "!؟،؛:()[]{}<>—…@#%&+=_/ ".repeat(12) + "نهاية!!!"
+        assertExactTwentySevenSides(text)
+    }
+
+    @Test
+    fun compositeEmojiUseExactlyTwentySevenWholeClustersPerSide() {
+        val family = "\uD83D\uDC68\u200D\uD83D\uDC69\u200D\uD83D\uDC67"
+        val flag = "\uD83C\uDDF8\uD83C\uDDE6"
+        val text = family.repeat(40) + " " + flag.repeat(40)
+        assertExactTwentySevenSides(text)
+    }
+
+    @Test
+    fun measuredTextViewContentWidthIsExactlyTheWidthPassedToFits() {
+        val measuredViewWidth = 188
+        val paddingLeft = 12
+        val paddingRight = 16
+        val available = CompactPreview.textContentWidth(measuredViewWidth, paddingLeft, paddingRight)
+
+        assertEquals(160, available)
+        val measure = { candidate: String -> candidate.length * 3f }
+        val fits = CompactPreview.Fits { candidate -> measure(candidate) <= available.toFloat() }
+
+        assertTrue(fits.fits("x".repeat(53)))
+        assertFalse(fits.fits("x".repeat(54)))
+    }
 }
