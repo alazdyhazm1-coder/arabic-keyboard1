@@ -526,6 +526,11 @@ class ClipPanelStructureTest {
         val refreshState = section(panel, "private fun refreshOptionsState()", "private fun clearOptionHint()")
         val close = section(panel, "private fun closeOptions()", "private fun refreshOptionsState()")
         val hiddenPosition = section(panel, "private fun updateOptionsBarPosition()", "private fun onBarAction(")
+        val anchorCheck = section(
+            hiddenPosition,
+            "fun isCurrentOptionsAnchor(candidate: View?)",
+            "val anchor: View ="
+        )
         val open = section(panel, "private fun openOptions(id: Long, anchor: View)", "private fun updateOptionsBarPosition()")
         val vaultLock = section(panel, "private val vaultLockListener:", "private lateinit var manageButton")
 
@@ -559,7 +564,10 @@ class ClipPanelStructureTest {
         assertTrue(hidden.contains("layer.visibility = View.GONE"))
         assertTrue(hidden.contains("return"))
         assertFalse(hidden.contains("closeOptions"))
-        assertTrue(hiddenPosition.contains("listView.getPositionForView(it) >= 0"))
+        assertTrue(anchorCheck.contains("val position = listView.getPositionForView(current)"))
+        assertTrue(anchorCheck.contains(
+            "return position >= 0 && items.getOrNull(position)?.id == clipId"
+        ))
         assertTrue(vaultLock.contains("closeOptions()"))
     }
 }
