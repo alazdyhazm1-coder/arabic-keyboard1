@@ -57,6 +57,14 @@ import com.arabicsmart.keyboard.clip.ShareReturn
 import com.arabicsmart.keyboard.clip.ClipShareMessages
 import java.io.File
 
+internal object ImeWindowSecurityPolicy {
+    fun requiresSecureFlag(
+        clipboardPanelVisible: Boolean,
+        panelOpen: Boolean,
+        exclusiveOpen: Boolean
+    ): Boolean = exclusiveOpen || (panelOpen && !clipboardPanelVisible)
+}
+
 class ArabicImeService : InputMethodService(), KeyboardView.Listener {
 
     private enum class Language { ARABIC, ENGLISH }
@@ -213,11 +221,20 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
     private fun syncClipboardWindowSecurity() {
         val imeWindow = getWindow().window ?: return
         val keyboard = keyboardView
-        val sensitiveSurfaceOpen = keyboard?.let {
-            it.isPanelOpen() || it.isExclusiveOpen()
+        val clipboardPanelVisible = clipboardPanel?.let { panel ->
+            keyboard != null &&
+                keyboard.isPanelOpen() &&
+                !keyboard.isExclusiveOpen() &&
+                panel.view.parent === keyboard &&
+                panel.view.visibility == View.VISIBLE
         } == true
+        val secure = ImeWindowSecurityPolicy.requiresSecureFlag(
+            clipboardPanelVisible = clipboardPanelVisible,
+            panelOpen = keyboard?.isPanelOpen() == true,
+            exclusiveOpen = keyboard?.isExclusiveOpen() == true
+        )
 
-        if (sensitiveSurfaceOpen) {
+        if (secure) {
             imeWindow.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         } else {
             imeWindow.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)

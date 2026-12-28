@@ -91,6 +91,15 @@ class ClipPanelStructureTest {
         assertTrue(card.contains("scroll.overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS"))
         assertTrue(card.contains("LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)"))
         assertTrue(card.contains("refreshOptionsBody(current)"))
+
+        val actions = section(card, "val actions = LinearLayout(context)", "val scroll = ScrollView(context)")
+        assertTrue(actions.contains("actions.orientation = LinearLayout.HORIZONTAL"))
+        assertTrue(actions.contains("actions.layoutDirection = View.LAYOUT_DIRECTION_LTR"))
+        assertTrue(actions.contains("for (action in ordered)"))
+        assertTrue(actions.contains("actions.addView(button"))
+        assertFalse(actions.contains("step 3"))
+        assertFalse(actions.contains("val row = LinearLayout(context)"))
+        assertTrue(card.indexOf("box.addView(scroll") < card.indexOf("box.addView(\\n            actions"))
     }    @Test
     fun staleCardTextIsInvalidatedWhenCardOrPanelClosesOrIsHidden() {
         val panel = read("clip/ClipboardPanel.kt")
@@ -177,8 +186,18 @@ class ClipPanelStructureTest {
         assertFalse(deniedPath.contains("manager.run"))
 
         assertTrue(denial.contains("المقطع محمي، ألغ قفله ثم حاول مجددًا"))
-        assertTrue(bar.contains("button.isEnabled = barActionAllowed(current, action)"))
-        assertTrue(bar.contains("button.alpha = if (button.isEnabled) 1f else LOCKED_ACTION_ALPHA"))
+        assertTrue(bar.contains("button.isEnabled = action == BarAction.LOCK_UNLOCK || barActionAllowed(current, action)"))
+        assertTrue(bar.contains("button.alpha = if (barActionAllowed(current, action)) 1f else LOCKED_ACTION_ALPHA"))
+        val barAction = section(panel, "private fun onBarAction(action: BarAction)", "private fun openCard(id: Long)")
+        assertTrue(barAction.contains("lockActionDenialMessage(current)"))
+        assertTrue(barAction.indexOf("if (!barActionAllowed(current, action))") < barAction.indexOf("when (action)"))
+
+        val lockDenial = section(panel, "private fun lockActionDenialMessage(", "private fun showOptionDenial(")
+        assertTrue(lockDenial.contains("StorageState.LEGACY_PLAINTEXT"))
+        assertTrue(lockDenial.contains("يلزم تهيئة الخزنة وترحيل هذا المقطع قبل قفله."))
+        assertTrue(lockDenial.contains("StorageState.PENDING"))
+        assertTrue(lockDenial.contains("المقطع قيد التهيئة، أعد المحاولة بعد اكتمالها."))
+        assertTrue(lockDenial.contains("لا يمكن تغيير حماية هذا المقطع حاليًا."))
     }    @Test
     fun optionOrderIsDeleteShareEditPinSendThenLockUnlock() {
         val panel = read("clip/ClipboardPanel.kt")
@@ -334,7 +353,7 @@ class ClipPanelStructureTest {
     }
 
     @Test
-    fun floatingBarHasFivePolicyGatedActionsAnchoredToTheInvokingRowAndVisibleButtonEdge() {
+    fun floatingBarUsesSharedRootVisibleRectsAndNeverMixesScreenCoordinates() {
         val panel = read("clip/ClipboardPanel.kt")
         val bar = section(panel, "private fun openOptions(id: Long, anchor: View)", "private fun updateOptionsBarPosition()")
         val position = section(panel, "private fun updateOptionsBarPosition()", "private fun onBarAction(")
@@ -347,19 +366,21 @@ class ClipPanelStructureTest {
             assertTrue("$name must follow the prior action", next > cursor)
             cursor = next
         }
-        assertTrue(bar.contains("button.isEnabled = barActionAllowed(current, action)"))
-        assertTrue(bar.contains("button.alpha = if (button.isEnabled) 1f else LOCKED_ACTION_ALPHA"))
-        assertTrue(position.contains("anchor.getGlobalVisibleRect(visible)"))
-        assertTrue(position.contains("visible.top - panelScreenLocation[1]"))
-        assertTrue(position.contains("view.getLocationOnScreen(panelScreenLocation)"))
-        assertTrue(position.contains("anchor.getLocationInWindow(anchorWindowLocation)"))
-        assertTrue(position.contains("listView.getPositionForView(anchor)"))
-        assertTrue(position.contains("(anchor.tag as? Long) != cardClipId"))
+        assertTrue(bar.contains("button.isEnabled = action == BarAction.LOCK_UNLOCK || barActionAllowed(current, action)"))
+        assertTrue(position.contains("anchor.getGlobalVisibleRect(anchorVisible)"))
+        assertTrue(position.contains("view.getGlobalVisibleRect(panelVisible)"))
+        assertTrue(position.contains("anchor.rootView !== root"))
+        assertTrue(position.contains("anchorVisible.top - panelVisible.top"))
+        assertTrue(position.contains("anchorVisible.centerX() - hostVisible.left"))
+        assertTrue(position.contains("panelVisible.left - hostVisible.left"))
+        assertTrue(position.contains("view.rootView"))
         assertTrue(position.contains("val height = dp(48)"))
-        assertTrue(position.contains("bar.layoutParams = params"))
+        assertTrue(position.contains("listView.getPositionForView(anchor)"))
+        assertTrue(position.contains("(anchor.tag as? Long) != clipId"))
+        assertFalse(position.contains("getLocationOnScreen"))
+        assertFalse(position.contains("getLocationInWindow"))
         assertTrue(scroll.contains("updateOptionsBarPosition()"))
-        assertFalse(position.contains("anchorLocation[1]"))
-        assertFalse(position.contains("Gravity.CENTER"))
+        assertTrue(position.contains("layer.bringToFront()"))
     }
 
     @Test
@@ -414,10 +435,13 @@ class ClipPanelStructureTest {
         val panel = read("clip/ClipboardPanel.kt")
         val card = section(panel, "private fun openCard(id: Long)", "private fun showLockedPreviewLimit()")
 
-        assertTrue(card.contains("color(ThemeSlot.POPUP_BG)"))
+        assertTrue(card.contains("rounded(CARD_SURFACE_COLOR, 4)"))
+        assertTrue(panel.contains("CARD_SURFACE_COLOR = 0xFF37474F.toInt()"))
+        assertTrue(card.contains("preview.setTextColor(0xFFFFFFFF.toInt())"))
         assertTrue(card.contains("text(14f, ThemeSlot.POPUP_TEXT)"))
         assertTrue(card.contains("preview.gravity = Gravity.START"))
         assertTrue(card.contains("val close = iconButton(R.drawable.ic_clip_close"))
+        assertTrue(card.contains("close.setColorFilter(0xFFFFFFFF.toInt())"))
         assertTrue(card.contains("header.layoutDirection = View.LAYOUT_DIRECTION_RTL"))
         assertTrue(card.contains("(view.width * 0.80f)"))
         assertTrue(card.contains("layer.setOnClickListener { closeOptions() }"))
@@ -463,12 +487,17 @@ class ClipPanelStructureTest {
     }
 
     @Test
-    fun sensitiveImeSurfacesKeepFlagSecureWithoutViewerOverlayState() {
+    fun windowSecuritySyncUsesTheRealClipboardPanelAndChangesImeWindowFlags() {
         val service = read("ime/ArabicImeService.kt")
         val sync = section(service, "private fun syncClipboardWindowSecurity()", "private fun closeExclusiveAndSync()")
 
-        assertTrue(sync.contains("it.isPanelOpen() || it.isExclusiveOpen()"))
-        assertTrue(sync.contains("FLAG_SECURE"))
+        assertTrue(sync.contains("clipboardPanel?.let"))
+        assertTrue(sync.contains("panel.view.parent === keyboard"))
+        assertTrue(sync.contains("panel.view.visibility == View.VISIBLE"))
+        assertTrue(sync.contains("ImeWindowSecurityPolicy.requiresSecureFlag("))
+        assertTrue(sync.contains("imeWindow.addFlags(WindowManager.LayoutParams.FLAG_SECURE)"))
+        assertTrue(sync.contains("imeWindow.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)"))
+        assertFalse(sync.contains("it.isPanelOpen() || it.isExclusiveOpen()"))
         assertFalse(sync.contains("isOverlayOpen"))
         assertTrue(service.contains("syncClipboardWindowSecurity()"))
     }

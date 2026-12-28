@@ -10,6 +10,7 @@ import com.arabicsmart.keyboard.clip.ClipSource
 import com.arabicsmart.keyboard.clip.OneShot
 import com.arabicsmart.keyboard.clip.SaveResult
 import com.arabicsmart.keyboard.clip.ClipShareMessages
+import com.arabicsmart.keyboard.ime.ImeWindowSecurityPolicy
 import java.io.File
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -377,4 +378,67 @@ class ClipLiveRefreshTest {
             assertFalse(path, Regex("\\bLog\\.").containsMatchIn(read(path)))
         }
     }
+    @Test
+    fun clipboardWindowCapturePolicyAllowsClipboardButProtectsPinShareAndOtherPanels() {
+        assertFalse(ImeWindowSecurityPolicy.requiresSecureFlag(
+            clipboardPanelVisible = true, panelOpen = true, exclusiveOpen = false
+        ))
+        assertTrue(ImeWindowSecurityPolicy.requiresSecureFlag(
+            clipboardPanelVisible = false, panelOpen = true, exclusiveOpen = false
+        ))
+        assertTrue(ImeWindowSecurityPolicy.requiresSecureFlag(
+            clipboardPanelVisible = true, panelOpen = true, exclusiveOpen = true
+        ))
+        assertTrue(ImeWindowSecurityPolicy.requiresSecureFlag(
+            clipboardPanelVisible = false, panelOpen = false, exclusiveOpen = true
+        ))
+        assertFalse(ImeWindowSecurityPolicy.requiresSecureFlag(
+            clipboardPanelVisible = false, panelOpen = false, exclusiveOpen = false
+        ))
+
+        val service = read("ime/ArabicImeService.kt")
+        val sync = section(service, "private fun syncClipboardWindowSecurity()", "private fun closeExclusiveAndSync()")
+        assertTrue(sync.contains("ImeWindowSecurityPolicy.requiresSecureFlag("))
+        assertTrue(sync.contains("imeWindow.addFlags(WindowManager.LayoutParams.FLAG_SECURE)"))
+        assertTrue(sync.contains("imeWindow.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)"))
+
+        val pin = section(service, "private fun showVaultPin(", "private fun beginDeviceVerifiedReset(")
+        val share = section(service, "private fun requestShare(", "private fun startShare(")
+        assertTrue(pin.contains("keyboard.showExclusive(panel.view)"))
+        assertTrue(pin.contains("syncClipboardWindowSecurity()"))
+        assertTrue(share.contains("view.showExclusive(panel.view)"))
+        assertTrue(share.contains("syncClipboardWindowSecurity()"))
+        assertTrue(share.contains("view.closeExclusive()"))
+    }
+
+    @Test
+    fun clipboardLegacyMigrationOnlyRunsAfterReconcileAndWithAnOpenSession() {
+        val manager = read("clip/ClipManager.kt")
+        val router = read("clip/ClipOperationRouter.kt")
+        val maintenance = read("clip/ClipMigrationMaintenance.kt")
+        val panel = read("clip/ClipboardPanel.kt")
+
+        val start = section(manager, "fun start()", "private fun requestMaintenance()")
+        val request = section(manager, "private fun requestMaintenance()", "internal fun executeDraftIo")
+        val operations = section(manager, "private fun operations()", "internal fun issueClipOperation")
+        val session = section(router, "override fun migrationSessionOpen()", "override fun legacyMigrationCandidates()")
+        val runnerIndex = maintenance.indexOf("object ClipMigrationBatchRunner")
+        assertTrue(runnerIndex >= 0)
+        val runner = maintenance.substring(runnerIndex)
+
+        assertTrue(start.contains("requestMaintenance()"))
+        assertTrue(operations.contains("onVaultStateChanged = {"))
+        assertTrue(operations.contains("notifyChanged()"))
+        assertTrue(operations.contains("requestMaintenance()"))
+        assertTrue(request.indexOf("current.reconcile()") < request.indexOf("current.migrationSessionOpen()"))
+        assertTrue(request.contains("ClipMigrationBatchRunner.run(current)"))
+        assertTrue(request.contains("if (report.migratedCount > 0)"))
+        assertTrue(session.contains("if (!gate.encryptionStarted()) return false"))
+        assertTrue(session.contains("gate.session()?.isOpen == true"))
+        assertTrue(runner.contains("if (!operations.migrationSessionOpen())"))
+        assertTrue(runner.contains("operations.migrateLegacyOne(id)"))
+        assertFalse(panel.contains("migrateLegacyOne("))
+        assertFalse(panel.contains("requestMaintenance()"))
+    }
+
 }
