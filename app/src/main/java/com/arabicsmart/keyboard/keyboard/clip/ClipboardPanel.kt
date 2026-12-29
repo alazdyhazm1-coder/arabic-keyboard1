@@ -9,6 +9,7 @@ import android.text.format.DateUtils
 import android.view.Gravity
 import android.view.MotionEvent
 import android.graphics.Rect
+import android.graphics.Color
 import android.view.View
 import android.view.ViewGroup
 import android.view.ViewTreeObserver
@@ -36,7 +37,9 @@ class ClipboardPanel(
     private val context: Context,
     private val themeProvider: () -> KeyboardTheme,
     private val manager: ClipManager,
-    private val callbacks: Callbacks
+    private val callbacks: Callbacks,
+    private val imeOverlayHost: FrameLayout,
+    private val imeOverlayLayer: FrameLayout
 ) {
 
     interface Callbacks {
@@ -63,10 +66,11 @@ class ClipboardPanel(
 
             if (visibility != View.VISIBLE) {
                 invalidateCardText()
-                cardLayer?.visibility = View.GONE
+                if (imeOverlayLayer.tag === this@ClipboardPanel) imeOverlayLayer.visibility = View.INVISIBLE
             } else {
-                // عند وجود شريط خيارات، لا نكشف طبقته قبل إعادة ربطها بصف ListView الحالي.
-                if (optionsBar == null) cardLayer?.visibility = View.VISIBLE
+                if (imeOverlayLayer.tag === this@ClipboardPanel && optionsBar == null) {
+                    imeOverlayLayer.visibility = View.VISIBLE
+                }
                 main.post {
                     if (!disposed && cardLayer != null && isShown) reload()
                 }
@@ -107,6 +111,9 @@ class ClipboardPanel(
     private var lockedScrollAttempt = false
 
     private val reloadGate = RequestGate()
+    private var reloadDispatchPending = false
+    private var reloadInFlight = false
+    private var reloadRequested = false
 
     // يُسجَّل عند ارتباط اللوحة بالنافذة ويُلغى عند فصلها (تحديث القائمة بعد تعديل خارجي).
     private val changeListener: () -> Unit = {
@@ -119,7 +126,8 @@ class ClipboardPanel(
     /** لا تبقى بطاقة/معاينة/تحديد قديم ظاهرًا بعد القفل، حتى قبل اكتمال إعادة تحميل القائمة. */
     private val vaultLockListener: () -> Unit = {
         reloadGate.next()
-        
+        reloadRequested = false
+
         closeOptions()
         closeConfirm()
         selected.clear()
@@ -149,6 +157,9 @@ class ClipboardPanel(
     private lateinit var manageBar: LinearLayout
 
     init {
+        require(imeOverlayLayer.parent === imeOverlayHost) {
+            "imeOverlayLayer must remain a child of imeOverlayHost"
+        }
         build()
         reload()
     }
@@ -186,6 +197,7 @@ class ClipboardPanel(
     fun dispose() {
         if (disposed) return
         disposed = true
+        reloadRequested = false
         reloadGate.next()
         manager.removeChangeListener(changeListener)
         manager.removeVaultLockListener(vaultLockListener)
@@ -576,12 +588,13 @@ class ClipboardPanel(
     }
 
     /**
-     * صلاحية جلسة الخيارات مستقلة عن ظهور الطبقة واتصالها المؤقت بشجرة العرض.
-     * قد تُخفى الحافظة خلف PIN أو يُنقل شريطها إلى جذر النافذة دون إبطال الطلب.
+     * صلاحية جلسة الخيارات مستقلة عن ظهور المضيف؛ يُخفى المضيف أثناء PIN
+     * وتبقى الطبقة في مكانها الثابت حتى تعود الحافظة وتُعاد محاذاتها.
      */
     private fun hasCurrentOptionsWindow(clipId: Long): Boolean =
         !disposed &&
             cardClipId == clipId &&
+            imeOverlayLayer.tag === this &&
             optionsSession.tokenFor(clipId) != null
 
     fun optionsSessionTokenForPin(clipId: Long): Long? {
@@ -594,28 +607,38 @@ class ClipboardPanel(
 
     fun reload() {
         if (disposed) return
-        val token = reloadGate.next()
-        manager.run({ it.snapshot() }) { snapshot ->
-            if (!disposed && reloadGate.isCurrent(token) && snapshot != null) {
-                // القائمة عند أعلاها: يبقى أعلاها ظاهرًا فيظهر العنصر الجديد (يُدرج في المقدمة)؛ وإلا
-                // يحتفظ ListView بالعنصر الظاهر نفسه (بمعرّفه) فلا تقفز القائمة.
-                val first = listView.getChildAt(0)
-                val atTop = listView.firstVisiblePosition == 0 &&
-                    (first == null || first.top >= listView.paddingTop)
+        reloadRequested = true
+        if (reloadInFlight) reloadGate.next()
+        scheduleReload()
+    }
 
-                items = snapshot.items
-                // المقاطع المقفلة تبقى خارج وضع الإدارة؛ لا يوجد وصول جسمي مؤقت.
-                selected.retainAll(items.filterNot { isAccessProtected(it) }.map { it.id }.toSet())
-                applySnapshot(snapshot)
-                refreshChrome()
-                adapter.notifyDataSetChanged()
+    private fun scheduleReload() {
+        if (disposed || reloadDispatchPending || reloadInFlight || !reloadRequested) return
+        reloadDispatchPending = true
+        main.post {
+            reloadDispatchPending = false
+            if (disposed || !reloadRequested) return@post
 
-                if (atTop) {
-                    listView.setSelection(0)
+            reloadRequested = false
+            reloadInFlight = true
+            val token = reloadGate.next()
+            manager.run({ it.snapshot() }) { snapshot ->
+                reloadInFlight = false
+                if (!disposed && reloadGate.isCurrent(token) && snapshot != null) {
+                    val first = listView.getChildAt(0)
+                    val atTop = listView.firstVisiblePosition == 0 &&
+                        (first == null || first.top >= listView.paddingTop)
+
+                    items = snapshot.items
+                    selected.retainAll(items.filterNot { isAccessProtected(it) }.map { it.id }.toSet())
+                    applySnapshot(snapshot)
+                    refreshChrome()
+                    adapter.notifyDataSetChanged()
+
+                    if (atTop) listView.setSelection(0)
+                    refreshOptionsState()
                 }
-
-                refreshOptionsState()
-                
+                if (!disposed && reloadRequested) scheduleReload()
             }
         }
     }
@@ -1225,9 +1248,12 @@ class ClipboardPanel(
         optionsAnchor = anchor
         cardDeleteArmed = false
 
-        val layer = FrameLayout(context)
+        val layer = imeOverlayLayer
+        layer.tag = this
+        layer.removeAllViews()
+        layer.setBackgroundColor(Color.TRANSPARENT)
         layer.isClickable = true
-        layer.setOnClickListener { closeOptions() }
+        layer.setOnClickListener { if (layer.tag === this) closeOptions() }
 
         val bar = LinearLayout(context)
         bar.orientation = LinearLayout.HORIZONTAL
@@ -1263,8 +1289,7 @@ class ClipboardPanel(
             if (action == BarAction.DELETE) cardDeleteButton = button
             bar.addView(button, LinearLayout.LayoutParams(0, dp(48), 1f))
         }
-        layer.addView(bar)
-        view.addView(layer, FrameLayout.LayoutParams(
+        layer.addView(bar, FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.MATCH_PARENT
         ))
@@ -1281,20 +1306,25 @@ class ClipboardPanel(
             closeOptions()
             return
         }
-        // الإخفاء المؤقت للحافظة حالة عرض، ولا يستدعي closeOptions.
         if (!view.isShown) {
-            layer.visibility = View.GONE
+            if (layer.tag === this) layer.visibility = View.INVISIBLE
+            return
+        }
+        if (layer !== imeOverlayLayer ||
+            layer.parent !== imeOverlayHost ||
+            layer.tag !== this
+        ) {
+            closeOptions()
             return
         }
 
-        // ListView قد ينشئ مرساة جديدة بعد العودة؛ افحص النوع والصف الفعلي قبل اعتمادها.
         val reboundAnchor: View? = listView.findViewWithTag<View>(clipId)
         fun isCurrentOptionsAnchor(candidate: View?): Boolean {
             val current = candidate ?: return false
             if (!current.isShown ||
                 (current.tag as? Long) != clipId ||
                 current.contentDescription != "خيارات المقطع" ||
-                current.rootView !== view.rootView
+                current.rootView !== imeOverlayHost.rootView
             ) return false
 
             val position = listView.getPositionForView(current)
@@ -1312,15 +1342,12 @@ class ClipboardPanel(
             return
         }
 
-        val root = view.rootView
-        if (anchor.rootView !== root) {
-            closeOptions()
-            return
-        }
         val anchorVisible = Rect()
         val panelVisible = Rect()
+        val hostVisible = Rect()
         if (!anchor.getGlobalVisibleRect(anchorVisible) ||
             !view.getGlobalVisibleRect(panelVisible) ||
+            !imeOverlayHost.getGlobalVisibleRect(hostVisible) ||
             !Rect.intersects(anchorVisible, panelVisible)
         ) {
             closeOptions()
@@ -1328,69 +1355,26 @@ class ClipboardPanel(
         }
 
         val height = dp(48)
-        val panelSpaceAbove = anchorVisible.top - panelVisible.top
-        val host: ViewGroup
-        val hostVisible: Rect
-        if (panelSpaceAbove >= height) {
-            host = view
-            hostVisible = panelVisible
-        } else {
-            // At the panel edge, use the IME window root so the bar remains above (not over) the row.
-            host = root as? ViewGroup ?: run { closeOptions(); return }
-            if (host.rootView !== root) {
-                closeOptions()
-                return
-            }
-            val visibleRoot = Rect()
-            if (!host.getGlobalVisibleRect(visibleRoot) ||
-                anchorVisible.top - visibleRoot.top < height
-            ) {
-                closeOptions()
-                return
-            }
-            hostVisible = visibleRoot
-        }
-
         val width = minOf(dp(260), panelVisible.width() - dp(12))
         if (width <= 0 || hostVisible.width() < width) {
             closeOptions()
             return
         }
 
-        if (layer.parent !== host) {
-            (layer.parent as? ViewGroup)?.removeView(layer)
-            if (host is FrameLayout) {
-                host.addView(layer, FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.MATCH_PARENT
-                ))
-            } else {
-                host.addView(layer, ViewGroup.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.MATCH_PARENT
-                ))
-            }
-            layer.bringToFront()
-        }
-
         val minLeft = panelVisible.left - hostVisible.left
         val maxLeft = panelVisible.right - hostVisible.left - width
-        if (maxLeft < minLeft) {
-            closeOptions()
-            return
-        }
-        val x = (anchorVisible.centerX() - hostVisible.left - width / 2)
-            .coerceIn(minLeft, maxLeft)
         val y = anchorVisible.top - hostVisible.top - height
-        if (y < 0) {
+        if (maxLeft < minLeft || y < 0 || y + height > hostVisible.height()) {
             closeOptions()
             return
         }
 
-        val params = FrameLayout.LayoutParams(width, height)
-        params.leftMargin = x
-        params.topMargin = y
-        bar.layoutParams = params
+        val x = (anchorVisible.centerX() - hostVisible.left - width / 2)
+            .coerceIn(minLeft, maxLeft)
+        bar.layoutParams = FrameLayout.LayoutParams(width, height).also {
+            it.leftMargin = x
+            it.topMargin = y
+        }
         bar.minimumHeight = height
         bar.requestLayout()
         layer.visibility = View.VISIBLE
@@ -1429,10 +1413,12 @@ class ClipboardPanel(
         optionsSession.open(id)
         cardDeleteArmed = false
 
-        val layer = FrameLayout(context)
+        val layer = imeOverlayLayer
+        layer.tag = this
+        layer.removeAllViews()
         layer.setBackgroundColor(SCRIM_COLOR)
         layer.isClickable = true
-        layer.setOnClickListener { closeOptions() }
+        layer.setOnClickListener { if (layer.tag === this) closeOptions() }
 
         val box = LinearLayout(context)
         box.orientation = LinearLayout.VERTICAL
@@ -1520,18 +1506,32 @@ class ClipboardPanel(
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
         )
 
-        val cardWidth = (view.width * 0.80f).toInt().coerceAtLeast(dp(180))
-        val cardHeight = (view.height * 0.76f).toInt().coerceAtLeast(dp(220))
-        layer.addView(box, FrameLayout.LayoutParams(
-            minOf(cardWidth, view.width - dp(24)),
-            minOf(cardHeight, view.height - dp(24)),
-            Gravity.CENTER
-        ))
-        view.addView(layer, FrameLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT,
-            ViewGroup.LayoutParams.MATCH_PARENT
-        ))
+        val panelVisible = Rect()
+        val hostVisible = Rect()
+        if (!view.getGlobalVisibleRect(panelVisible) ||
+            !imeOverlayHost.getGlobalVisibleRect(hostVisible)
+        ) {
+            closeOptions()
+            return
+        }
+        val cardWidth = minOf(
+            (view.width * 0.80f).toInt().coerceAtLeast(dp(180)),
+            panelVisible.width() - dp(24)
+        )
+        val cardHeight = minOf(
+            (view.height * 0.76f).toInt().coerceAtLeast(dp(220)),
+            panelVisible.height() - dp(24)
+        )
+        if (cardWidth <= 0 || cardHeight <= 0) {
+            closeOptions()
+            return
+        }
+        layer.addView(box, FrameLayout.LayoutParams(cardWidth, cardHeight).also {
+            it.leftMargin = panelVisible.centerX() - hostVisible.left - cardWidth / 2
+            it.topMargin = panelVisible.centerY() - hostVisible.top - cardHeight / 2
+        })
         cardLayer = layer
+        layer.visibility = View.VISIBLE
         refreshOptionsBody(current)
     }
 
@@ -1542,7 +1542,14 @@ class ClipboardPanel(
     private fun closeOptions() {
         optionsSession.close()
         invalidateCardText()
-        cardLayer?.let { layer -> (layer.parent as? ViewGroup)?.removeView(layer) }
+        if (imeOverlayLayer.tag === this) {
+            imeOverlayLayer.removeAllViews()
+            imeOverlayLayer.setBackgroundColor(Color.TRANSPARENT)
+            imeOverlayLayer.setOnClickListener(null)
+            imeOverlayLayer.isClickable = false
+            imeOverlayLayer.visibility = View.INVISIBLE
+            imeOverlayLayer.tag = null
+        }
         cardLayer = null
         cardBody = null
         cardHint = null
@@ -1567,10 +1574,13 @@ class ClipboardPanel(
 
         // لا نقرأ جسم البطاقة ولا نغلق الجلسة أثناء إخفاء الحافظة خلف PIN.
         if (!view.isShown) {
-            layer.visibility = View.GONE
+            layer.visibility = View.INVISIBLE
             return
         }
-        if (layer.parent !is ViewGroup || layer.rootView !== view.rootView) {
+        if (layer !== imeOverlayLayer ||
+            layer.parent !== imeOverlayHost ||
+            layer.tag !== this
+        ) {
             closeOptions()
             return
         }

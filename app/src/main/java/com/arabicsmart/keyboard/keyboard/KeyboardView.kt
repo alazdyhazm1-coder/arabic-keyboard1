@@ -31,7 +31,8 @@ data class ToolbarState(
 
 class KeyboardView(
     context: Context,
-    private val listener: Listener
+    private val listener: Listener,
+    private val imeOverlayHost: View? = null
 ) : LinearLayout(context) {
 
     interface Listener {
@@ -127,7 +128,8 @@ class KeyboardView(
 
     // شاشة مستقلة تحجب كل ما سواها (تأكيد المشاركة): ما كان ظاهرًا يُخفى ويُستعاد كما هو.
     private var exclusiveView: View? = null
-    private val exclusiveHidden = ArrayList<View>()
+    private val exclusiveHidden = LinkedHashMap<View, Int>()
+    private var overlayVisibilityBeforeExclusive: Int? = null
 
     private var enterView: TextView? = null
     private var enterBaseLabel = ""
@@ -335,12 +337,10 @@ class KeyboardView(
         dismissPopup()
 
         val total = height
-
         for (i in 0 until childCount) {
             val child = getChildAt(i)
-
             if (child.visibility != View.GONE) {
-                exclusiveHidden.add(child)
+                exclusiveHidden[child] = child.visibility
                 child.visibility = View.GONE
             }
         }
@@ -352,23 +352,42 @@ class KeyboardView(
                 if (total > 0) total else dp(260)
             )
         )
-
         exclusiveView = content
-    }
 
-    /** يُزيل الشاشة المستقلة ويعيد ظهور ما أُخفي لها كما كان. */
-    fun closeExclusive() {
-        val content = exclusiveView ?: return
-
-        removeView(content)
-        exclusiveView = null
-
-        for (child in exclusiveHidden) {
-            child.visibility = View.VISIBLE
+        imeOverlayHost?.let { host ->
+            overlayVisibilityBeforeExclusive = host.visibility
+            host.visibility = View.GONE
         }
-
-        exclusiveHidden.clear()
     }
+
+    /** الإغلاق العام مقصود فقط عند إنهاء الشاشة الحصرية الحالية. */
+    fun closeExclusive(): Boolean = closeExclusiveInternal(null)
+
+    /** لا تسمح لنتيجة شاشة قديمة بإغلاق شاشة حصرية أحدث. */
+    fun closeExclusive(expectedView: View): Boolean = closeExclusiveInternal(expectedView)
+
+    private fun closeExclusiveInternal(expectedView: View?): Boolean {
+        val current = exclusiveView ?: return false
+        if (expectedView != null && current !== expectedView) return false
+
+        exclusiveView = null
+        if (current.parent === this) removeView(current)
+
+        for ((child, previousVisibility) in exclusiveHidden) {
+            if (child.parent === this) child.visibility = previousVisibility
+        }
+        exclusiveHidden.clear()
+
+        val previousOverlayVisibility = overlayVisibilityBeforeExclusive
+        overlayVisibilityBeforeExclusive = null
+        if (previousOverlayVisibility != null) {
+            imeOverlayHost?.visibility = previousOverlayVisibility
+        }
+        return true
+    }
+
+    fun isExclusiveShowing(content: View): Boolean =
+        exclusiveView === content && content.parent === this
 
     fun isExclusiveOpen(): Boolean = exclusiveView != null
 

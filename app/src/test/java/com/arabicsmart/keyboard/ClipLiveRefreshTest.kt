@@ -354,12 +354,15 @@ class ClipLiveRefreshTest {
     @Test
     fun sourceExclusiveLayerHidesWithoutRemovingAndRestoresAndSharesNoNewMechanism() {
         val view = read("KeyboardView.kt")
-        val show = section(view, "    fun showExclusive", "    /** يُزيل الشاشة المستقلة")
-        val close = section(view, "    fun closeExclusive", "    fun isExclusiveOpen")
+        val show = section(view, "    fun showExclusive", "    fun closeExclusive(): Boolean")
+        val close = section(view, "    private fun closeExclusiveInternal(", "    fun isExclusiveShowing")
 
+        assertTrue(show.contains("exclusiveHidden[child] = child.visibility"))
         assertTrue(show.contains("child.visibility = View.GONE"))
+        assertTrue(show.contains("host.visibility = View.GONE"))
         assertFalse(show.contains("removeView("))
-        assertTrue(close.contains("child.visibility = View.VISIBLE"))
+        assertTrue(close.contains("child.parent === this"))
+        assertTrue(close.contains("previousVisibility"))
         assertTrue(close.contains("exclusiveHidden.clear()"))
     }
 
@@ -462,4 +465,33 @@ class ClipLiveRefreshTest {
         session.close()
         assertFalse(session.isCurrent(42L, secondToken))
     }
+    @Test
+    fun clipboardRefreshRequestsCoalesceAndNewerRequestsInvalidateInFlightSnapshots() {
+        val panel = read("clip/ClipboardPanel.kt")
+        val reload = section(panel, "fun reload()", "private fun scheduleReload()")
+        assertTrue(reload.contains("reloadRequested = true"))
+        assertTrue(reload.contains("if (reloadInFlight) reloadGate.next()"))
+        assertTrue(reload.contains("scheduleReload()"))
+
+        val schedule = section(panel, "private fun scheduleReload()", "private fun applySnapshot")
+        assertTrue(schedule.contains("reloadDispatchPending"))
+        assertTrue(schedule.contains("reloadInFlight = true"))
+        assertTrue(schedule.contains("val token = reloadGate.next()"))
+        assertTrue(schedule.contains("reloadGate.isCurrent(token)"))
+        assertTrue(schedule.contains("if (!disposed && reloadRequested) scheduleReload()"))
+        assertTrue(panel.contains("if (!hasCurrentOptionsWindow(clipId)) return"))
+    }
+
+    @Test
+    fun exclusiveOverlayHostVisibilityRestoresPriorStateOnlyForTheCurrentScreen() {
+        val keyboard = read("KeyboardView.kt")
+        val show = section(keyboard, "fun showExclusive(content: View)", "fun closeExclusive(): Boolean")
+        val close = section(keyboard, "private fun closeExclusiveInternal(", "fun isExclusiveShowing(")
+        assertTrue(show.contains("overlayVisibilityBeforeExclusive = host.visibility"))
+        assertTrue(show.contains("host.visibility = View.GONE"))
+        assertTrue(close.contains("if (expectedView != null && current !== expectedView) return false"))
+        assertTrue(close.contains("if (child.parent === this) child.visibility = previousVisibility"))
+        assertTrue(close.contains("imeOverlayHost?.visibility = previousOverlayVisibility"))
+    }
+
 }

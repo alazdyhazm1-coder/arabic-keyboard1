@@ -11,7 +11,9 @@ import android.os.Looper
 import android.os.SystemClock
 import android.text.InputType
 import android.view.View
+import android.view.ViewGroup
 import android.view.WindowManager
+import android.widget.FrameLayout
 import android.view.inputmethod.EditorInfo
 import com.arabicsmart.keyboard.display.CompatibilityProfile
 import com.arabicsmart.keyboard.display.Strategy
@@ -71,6 +73,9 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
     private enum class FixOutcome { FIXED, NOTHING, FAILED, SELECTION, EMPTY }
 
     private var keyboardView: KeyboardView? = null
+    private var imeOverlayHost: FrameLayout? = null
+    private var imeOverlayLayer: FrameLayout? = null
+    private var serviceDestroyed = false
     private lateinit var input: InputConnectionManager
     private lateinit var editor: FieldTextEditor
     private lateinit var store: AppSettingsStore
@@ -203,16 +208,51 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
     }
 
     override fun onCreateInputView(): View {
-        val view = KeyboardView(this, this)
+        val overlayHost = FrameLayout(this).apply {
+            isClickable = false
+            isFocusable = false
+        }
+        val overlayLayer = FrameLayout(this).apply {
+            visibility = View.INVISIBLE
+            isClickable = false
+            isFocusable = false
+        }
+        overlayHost.addView(
+            overlayLayer,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        )
+
+        val view = KeyboardView(this, this, overlayHost)
         view.applyTheme(themeStore.load())
         view.applySizes(layoutPrefs.load(resources.configuration.orientation))
         keyboardView = view
+        imeOverlayHost = overlayHost
+        imeOverlayLayer = overlayLayer
+
+        val inputRoot = FrameLayout(this)
+        inputRoot.addView(
+            view,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        )
+        inputRoot.addView(
+            overlayHost,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        )
 
         render()
         refreshToolbar()
         syncClipboardWindowSecurity()
 
-        return view
+        return inputRoot
     }
 
     /**
@@ -244,6 +284,11 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
 
     private fun closeExclusiveAndSync() {
         keyboardView?.closeExclusive()
+        syncClipboardWindowSecurity()
+    }
+
+    private fun closeExclusiveAndSync(expectedView: View) {
+        keyboardView?.closeExclusive(expectedView)
         syncClipboardWindowSecurity()
     }
 
@@ -302,10 +347,12 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
         if (pendingClipPinAction != null) {
             pendingClipPinAction = null
             if (!deviceAuthInProgress) {
-                vaultPinPanel?.dispose()
-                vaultPinPanel = null
-                keyboardView?.closeExclusive()
-                syncClipboardWindowSecurity()
+                val pendingPinPanel = vaultPinPanel
+                pendingPinPanel?.dispose()
+                if (vaultPinPanel === pendingPinPanel) vaultPinPanel = null
+                pendingVaultAction = null
+                if (pendingPinPanel != null) closeExclusiveAndSync(pendingPinPanel.view)
+                else syncClipboardWindowSecurity()
             }
         }
 
@@ -817,12 +864,15 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
         pendingClipPinAction = null
 
         // إغلاق لوحة المفاتيح لا يمس سجل المهلة الدائم؛ ينظف فقط الواجهة والعملية المعلقة.
-        if (!deviceAuthInProgress && vaultPinPanel != null) {
-            vaultPinPanel?.dispose()
-            vaultPinPanel = null
-            pendingVaultAction = null
-            VaultImeBridge.cancelPendingReset()
-            closeExclusiveAndSync()
+        if (!deviceAuthInProgress) {
+            val activePinPanel = vaultPinPanel
+            if (activePinPanel != null) {
+                activePinPanel.dispose()
+                if (vaultPinPanel === activePinPanel) vaultPinPanel = null
+                pendingVaultAction = null
+                VaultImeBridge.cancelPendingReset()
+                closeExclusiveAndSync(activePinPanel.view)
+            }
         }
         // لا يُمسح العلم لمجرد إخفاء نافذة IME: تُفحص الأسطح الباقية فعليًا.
         syncClipboardWindowSecurity()
@@ -835,10 +885,13 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
     }
 
     override fun onDestroy() {
+        serviceDestroyed = true
+        val activePinPanel = vaultPinPanel
+        activePinPanel?.dispose()
+        vaultPinPanel = null
+        if (activePinPanel != null) keyboardView?.closeExclusive(activePinPanel.view)
         clipManager.removeDenialListener(clipDenialListener)
         clipManager.removeVaultLockListener(vaultLockListener)
-        vaultPinPanel?.dispose()
-        vaultPinPanel = null
         pendingVaultAction = null
         pendingClipPinAction = null
         deviceAuthInProgress = false
@@ -850,6 +903,12 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
         }
         clipPaster.stop()
         clipCapture.stop()
+        imeOverlayLayer?.removeAllViews()
+        imeOverlayLayer?.visibility = View.INVISIBLE
+        imeOverlayHost?.visibility = View.GONE
+        keyboardView = null
+        imeOverlayLayer = null
+        imeOverlayHost = null
         super.onDestroy()
     }
 
@@ -871,7 +930,7 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
 
     /** يبدأ PIN فرديًا بعد التحقق من UNLOCKED والجلسة الحية ونافذة الخيارات المالكة للطلب. */
     private fun requestClipPinAction(id: Long, action: ClipPinAction) {
-        if (passwordField) {
+        if (serviceDestroyed || passwordField) {
             setStatus(ClipMessages.PASSWORD_BLOCKED, true)
             return
         }
@@ -918,7 +977,8 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
         request: PendingClipPinAction,
         keyboard: KeyboardView
     ): Boolean =
-        pendingClipPinAction === request &&
+        !serviceDestroyed &&
+            pendingClipPinAction === request &&
             request.inputToken == inputToken &&
             !passwordField &&
             keyboardView === keyboard &&
@@ -933,12 +993,13 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
         request: PendingClipPinAction,
         panel: VaultPinPanel
     ): Boolean =
-        pendingClipPinAction === request &&
+        !serviceDestroyed &&
+            pendingClipPinAction === request &&
             vaultPinPanel === panel &&
             request.inputToken == inputToken &&
             !passwordField &&
             keyboardView === request.keyboard &&
-            request.keyboard.isExclusiveOpen() &&
+            request.keyboard.isExclusiveShowing(panel.view) &&
             clipboardPanel?.isOptionsSessionCurrent(
                 request.clipId,
                 request.optionsSessionToken
@@ -953,7 +1014,6 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
             pin.fill('\u0000')
             if (pendingClipPinAction === request && vaultPinPanel === panel) {
                 pendingClipPinAction = null
-                panel.showMessage("انتهى إجراء هذا المقطع. اختر إجراء القفل أو الفتح مجددًا.", true)
             }
             return
         }
@@ -972,7 +1032,7 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
                     pendingClipPinAction = null
                     panel.dispose()
                     if (vaultPinPanel === panel) vaultPinPanel = null
-                    closeExclusiveAndSync()
+                    closeExclusiveAndSync(panel.view)
                     clipboardPanel?.refreshOptionsAfterPin(request.clipId)
                 }
                 ClipPinResult.NotApplicable ->
@@ -1000,6 +1060,7 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
         pendingClipPinAction = null
         pendingVaultAction = PendingVaultAction.OpenClipboard
         VaultImeBridge.refresh(this) { outcome ->
+            if (serviceDestroyed) return@refresh
             when (outcome.state.phase) {
                 VaultPhase.UNLOCKED, VaultPhase.UNINITIALIZED -> resumePendingVaultAction()
                 VaultPhase.LOCKED -> showVaultPin(outcome)
@@ -1025,6 +1086,7 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
     }
 
     private fun showVaultPin(initial: VaultOutcome) {
+        if (serviceDestroyed) return
         val keyboard = keyboardView ?: return
         val individualPinRequest = pendingClipPinAction
         vaultPinPanel?.dispose()
@@ -1035,7 +1097,10 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
             { keyboardView?.currentTheme() ?: KeyboardTheme.DEFAULT },
             object : VaultPinPanel.Callbacks {
                 override fun onUnlock(pin: CharArray) {
-                    if (vaultPinPanel !== panel) {
+                    if (serviceDestroyed ||
+                        vaultPinPanel !== panel ||
+                        !keyboard.isExclusiveShowing(panel.view)
+                    ) {
                         pin.fill('\u0000')
                         return
                     }
@@ -1049,11 +1114,14 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
                     }
 
                     VaultImeBridge.unlock(this@ArabicImeService, pin) { outcome ->
-                        if (vaultPinPanel === panel) {
+                        if (!serviceDestroyed &&
+                            vaultPinPanel === panel &&
+                            keyboard.isExclusiveShowing(panel.view)
+                        ) {
                             if (outcome.ok) {
                                 panel.dispose()
                                 vaultPinPanel = null
-                                closeExclusiveAndSync()
+                                closeExclusiveAndSync(panel.view)
                                 resumePendingVaultAction()
                             } else {
                                 panel.showOutcome(outcome)
@@ -1063,7 +1131,10 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
                 }
 
                 override fun onReset(pin: CharArray) {
-                    if (vaultPinPanel !== panel) {
+                    if (serviceDestroyed ||
+                        vaultPinPanel !== panel ||
+                        !keyboard.isExclusiveShowing(panel.view)
+                    ) {
                         pin.fill('\u0000')
                         return
                     }
@@ -1071,20 +1142,29 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
                 }
 
                 override fun onBack() {
-                    if (vaultPinPanel !== panel) return
+                    if (serviceDestroyed ||
+                        vaultPinPanel !== panel ||
+                        !keyboard.isExclusiveShowing(panel.view)
+                    ) return
                     VaultImeBridge.cancelPendingReset()
                     deviceAuthInProgress = false
                     pendingClipPinAction = null
                     panel.dispose()
                     vaultPinPanel = null
                     pendingVaultAction = null
-                    closeExclusiveAndSync()
+                    closeExclusiveAndSync(panel.view)
                 }
 
                 override fun onRetryWindowEnded() {
-                    if (vaultPinPanel !== panel) return
+                    if (serviceDestroyed ||
+                        vaultPinPanel !== panel ||
+                        !keyboard.isExclusiveShowing(panel.view)
+                    ) return
                     VaultImeBridge.refresh(this@ArabicImeService) { latest ->
-                        if (vaultPinPanel === panel) panel.showState(latest.state)
+                        if (!serviceDestroyed &&
+                            vaultPinPanel === panel &&
+                            keyboard.isExclusiveShowing(panel.view)
+                        ) panel.showState(latest.state)
                     }
                 }
             }
@@ -1102,7 +1182,10 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
         deviceAuthInProgress = true
         VaultImeBridge.requestDeviceVerifiedReset(this, pin) { result ->
             deviceAuthInProgress = false
-            if (vaultPinPanel !== panel) return@requestDeviceVerifiedReset
+            if (serviceDestroyed ||
+                vaultPinPanel !== panel ||
+                keyboardView?.isExclusiveShowing(panel.view) != true
+            ) return@requestDeviceVerifiedReset
             val auth = result.authOutcome
             if (auth != null) {
                 panel.showMessage(
@@ -1120,7 +1203,7 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
             } else if (outcome.ok) {
                 panel.dispose()
                 if (vaultPinPanel === panel) vaultPinPanel = null
-                closeExclusiveAndSync()
+                closeExclusiveAndSync(panel.view)
                 // لا يُنفَّذ القفل/الفتح الفردي بعد إعادة تعيين PIN؛ يلزم اختيار وإدخال جديدان.
                 resumePendingVaultAction()
             } else {
@@ -1172,7 +1255,9 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
                 override fun onUnlock(id: Long) {
                     requestClipPinAction(id, ClipPinAction.UNLOCK)
                 }
-            }
+            },
+            imeOverlayHost ?: return,
+            imeOverlayLayer ?: return
         )
 
         clipboardPanel = panel

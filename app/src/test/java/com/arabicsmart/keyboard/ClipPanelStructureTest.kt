@@ -193,9 +193,9 @@ class ClipPanelStructureTest {
         val pin = section(service, "private fun submitPendingClipPin(", "private fun requestClipboardAccess(")
         val panel = read("clip/ClipboardPanel.kt")
 
-        assertTrue(pin.contains("closeExclusiveAndSync()"))
+        assertTrue(pin.contains("closeExclusiveAndSync(panel.view)"))
         assertTrue(pin.contains("clipboardPanel?.refreshOptionsAfterPin(request.clipId)"))
-        assertTrue(pin.indexOf("closeExclusiveAndSync()") < pin.indexOf("clipboardPanel?.refreshOptionsAfterPin(request.clipId)"))
+        assertTrue(pin.indexOf("closeExclusiveAndSync(panel.view)") < pin.indexOf("clipboardPanel?.refreshOptionsAfterPin(request.clipId)"))
         val refresh = section(panel, "fun refreshOptionsAfterPin(clipId: Long)", "fun optionsSessionTokenForPin(")
         assertTrue(refresh.contains("hasCurrentOptionsWindow(clipId)"))
         assertFalse(refresh.contains("optionsSession.close()"))
@@ -227,7 +227,7 @@ class ClipPanelStructureTest {
         assertTrue(currentGuard.contains("pendingClipPinAction === request"))
         assertTrue(currentGuard.contains("vaultPinPanel === panel"))
         assertTrue(currentGuard.contains("request.inputToken == inputToken"))
-        assertTrue(currentGuard.contains("request.keyboard.isExclusiveOpen()"))
+        assertTrue(currentGuard.contains("request.keyboard.isExclusiveShowing(panel.view)"))
         assertTrue(currentGuard.contains("clipboardPanel?.isOptionsSessionCurrent"))
         assertFalse(currentGuard.contains("isAttachedToWindow"))
         assertFalse(currentGuard.contains("isShown"))
@@ -239,14 +239,14 @@ class ClipPanelStructureTest {
         assertTrue(pinScreen.contains("keyboard.showExclusive(panel.view)"))
         val onBack = pinScreen.substring(pinScreen.indexOf("override fun onBack()"))
         assertTrue(onBack.contains("pendingClipPinAction = null"))
-        assertTrue(onBack.contains("closeExclusiveAndSync()"))
+        assertTrue(onBack.contains("closeExclusiveAndSync(panel.view)"))
 
         assertTrue(submit.contains("if (!isCurrentClipPinRequest(request, panel))"))
         assertTrue(submit.contains("request.pinOperationInFlight"))
         assertTrue(submit.indexOf("if (request.pinOperationInFlight)") < submit.indexOf("clipManager.runPinOperation"))
         assertTrue(submit.contains("request.pinOperationInFlight = false"))
         assertTrue(submit.contains("pendingClipPinAction = null"))
-        assertTrue(submit.contains("انتهى إجراء هذا المقطع. اختر إجراء القفل أو الفتح مجددًا."))
+        assertFalse(submit.contains("انتهى إجراء هذا المقطع. اختر إجراء القفل أو الفتح مجددًا."))
         assertTrue(submit.contains("clipManager.runPinOperation(request.clipId, request.action, pin)"))
         assertTrue(submit.indexOf("isCurrentClipPinRequest(request, panel)") < submit.indexOf("clipManager.runPinOperation"))
     }
@@ -278,13 +278,20 @@ class ClipPanelStructureTest {
         val close = section(panel, "private fun closeOptions()", "private fun refreshOptionsState()")
 
         assertTrue(bar.contains("optionsSession.open(id)"))
-        assertTrue(bar.contains("layer.setOnClickListener { closeOptions() }"))
-        assertTrue(bar.contains("view.addView(layer"))
-        assertTrue(card.contains("layer.setOnClickListener { closeOptions() }"))
+        assertTrue(bar.contains("val layer = imeOverlayLayer"))
+        assertTrue(bar.contains("layer.addView(bar"))
+        assertTrue(bar.contains("layer.setOnClickListener"))
+        assertFalse(bar.contains("view.addView(layer"))
+        assertTrue(card.contains("val layer = imeOverlayLayer"))
+        assertTrue(card.contains("layer.setOnClickListener"))
         assertTrue(card.contains("box.isClickable = true"))
         assertTrue(card.contains("box.setOnClickListener"))
+        assertFalse(card.contains("view.addView(layer"))
         assertTrue(close.contains("optionsSession.close()"))
         assertTrue(close.contains("invalidateCardText()"))
+        assertTrue(close.contains("imeOverlayLayer.removeAllViews()"))
+        assertTrue(close.contains("imeOverlayLayer.visibility = View.INVISIBLE"))
+        assertFalse(close.contains("removeView("))
         assertTrue(panel.contains("optionsSession.isCurrent(clipId, token)"))
     }    @Test
     fun pinButtonRemainsIndependentFromTheThreeDotsOptionsButton() {
@@ -338,7 +345,7 @@ class ClipPanelStructureTest {
     }
 
     @Test
-    fun floatingBarUsesSharedRootVisibleRectsAndNeverMixesScreenCoordinates() {
+    fun floatingBarUsesOnlyThePermanentImeOverlayHostAndNeverMovesItsLayer() {
         val panel = read("clip/ClipboardPanel.kt")
         val bar = section(panel, "private fun openOptions(id: Long, anchor: View)", "private fun updateOptionsBarPosition()")
         val position = section(panel, "private fun updateOptionsBarPosition()", "private fun onBarAction(")
@@ -353,13 +360,17 @@ class ClipPanelStructureTest {
             cursor = next
         }
         assertTrue(bar.contains("button.isEnabled = action == BarAction.LOCK_UNLOCK || barActionAllowed(current, action)"))
+        assertTrue(bar.contains("val layer = imeOverlayLayer"))
+        assertTrue(position.contains("imeOverlayHost.getGlobalVisibleRect(hostVisible)"))
         assertTrue(position.contains("anchor.getGlobalVisibleRect(anchorVisible)"))
         assertTrue(position.contains("view.getGlobalVisibleRect(panelVisible)"))
-        assertTrue(position.contains("anchor.rootView !== root"))
-        assertTrue(position.contains("anchorVisible.top - panelVisible.top"))
-        assertTrue(position.contains("anchorVisible.centerX() - hostVisible.left"))
+        assertTrue(position.contains("layer.parent !== imeOverlayHost"))
+        assertTrue(position.contains("anchorVisible.top - hostVisible.top - height"))
+        assertTrue(position.contains("anchorVisible.centerX() - hostVisible.left - width / 2"))
         assertTrue(position.contains("panelVisible.left - hostVisible.left"))
-        assertTrue(position.contains("view.rootView"))
+        assertFalse(position.contains("view.rootView"))
+        assertFalse(position.contains("root as? ViewGroup"))
+        assertFalse(position.contains("removeView("))
         assertTrue(position.contains("val height = dp(48)"))
         assertTrue(position.contains("listView.getPositionForView(anchor)"))
         assertTrue(position.contains("val reboundAnchor: View? = listView.findViewWithTag<View>(clipId)"))
@@ -370,13 +381,13 @@ class ClipPanelStructureTest {
         assertTrue(anchorCheck.contains("!current.isShown"))
         assertTrue(anchorCheck.contains("(current.tag as? Long) != clipId"))
         assertTrue(anchorCheck.contains("current.contentDescription != \"خيارات المقطع\""))
-        assertTrue(anchorCheck.contains("current.rootView !== view.rootView"))
+        assertTrue(anchorCheck.contains("current.rootView !== imeOverlayHost.rootView"))
         assertTrue(anchorCheck.contains("val position = listView.getPositionForView(current)"))
         assertTrue(anchorCheck.contains("return position >= 0 && items.getOrNull(position)?.id == clipId"))
         assertFalse(position.contains("getLocationOnScreen"))
         assertFalse(position.contains("getLocationInWindow"))
         assertTrue(scroll.contains("updateOptionsBarPosition()"))
-        assertTrue(position.contains("layer.bringToFront()"))
+        assertFalse(position.contains("layer.bringToFront()"))
     }
 
     @Test
@@ -534,7 +545,7 @@ class ClipPanelStructureTest {
         val open = section(panel, "private fun openOptions(id: Long, anchor: View)", "private fun updateOptionsBarPosition()")
         val vaultLock = section(panel, "private val vaultLockListener:", "private lateinit var manageButton")
 
-        assertTrue(visibility.contains("cardLayer?.visibility = View.GONE"))
+        assertTrue(visibility.contains("imeOverlayLayer.visibility = View.INVISIBLE"))
         assertTrue(visibility.contains("optionsBar == null"))
         assertFalse(visibility.contains("closeOptions()"))
         assertTrue(active.contains("!disposed"))
@@ -548,10 +559,11 @@ class ClipPanelStructureTest {
         assertTrue(refresh.contains("hasCurrentOptionsWindow(clipId)"))
         assertTrue(refresh.contains("reload()"))
         assertTrue(refreshState.contains("if (!view.isShown)"))
-        assertTrue(refreshState.contains("layer.visibility = View.GONE"))
+        assertTrue(refreshState.contains("layer.visibility = View.INVISIBLE"))
+        assertTrue(refreshState.contains("layer.parent !== imeOverlayHost"))
         assertFalse(refreshState.substring(
             refreshState.indexOf("if (!view.isShown)"),
-            refreshState.indexOf("if (layer.parent !is ViewGroup")
+            refreshState.indexOf("if (layer !== imeOverlayLayer")
         ).contains("closeOptions"))
         assertTrue(close.contains("optionsSession.close()"))
         assertTrue(close.contains("cardClipId = NONE"))
@@ -561,7 +573,7 @@ class ClipPanelStructureTest {
             hiddenPosition.indexOf("if (!view.isShown)"),
             hiddenPosition.indexOf("val reboundAnchor: View? =")
         )
-        assertTrue(hidden.contains("layer.visibility = View.GONE"))
+        assertTrue(hidden.contains("layer.visibility = View.INVISIBLE"))
         assertTrue(hidden.contains("return"))
         assertFalse(hidden.contains("closeOptions"))
         assertTrue(anchorCheck.contains("val position = listView.getPositionForView(current)"))
@@ -570,4 +582,46 @@ class ClipPanelStructureTest {
         ))
         assertTrue(vaultLock.contains("closeOptions()"))
     }
+    @Test
+    fun imeRootKeepsKeyboardOverlayHostAndOverlayLayerAttachedOnce() {
+        val service = read("ime/ArabicImeService.kt")
+        val create = section(service, "override fun onCreateInputView()", "private fun syncClipboardWindowSecurity()")
+        val keyboard = read("KeyboardView.kt")
+        val pin = section(keyboard, "fun showExclusive(content: View)", "fun closeExclusive(): Boolean")
+
+        assertTrue(create.contains("val inputRoot = FrameLayout(this)"))
+        assertTrue(create.contains("inputRoot.addView(\n            view,"))
+        assertTrue(create.contains("inputRoot.addView(\n            overlayHost,"))
+        assertTrue(create.contains("overlayHost.addView(\n            overlayLayer,"))
+        assertTrue(create.contains("KeyboardView(this, this, overlayHost)"))
+        assertTrue(create.contains("imeOverlayLayer = overlayLayer"))
+        assertFalse(create.contains("return view"))
+        assertTrue(keyboard.contains("private val imeOverlayHost: View? = null"))
+        assertTrue(pin.contains("overlayVisibilityBeforeExclusive = host.visibility"))
+        assertTrue(pin.contains("host.visibility = View.GONE"))
+    }
+
+    @Test
+    fun anOldExclusiveScreenCannotCloseOrRestoreOverANewerPinScreen() {
+        val keyboard = read("KeyboardView.kt")
+        val close = section(keyboard, "private fun closeExclusiveInternal(", "fun isExclusiveShowing(")
+        assertTrue(close.contains("if (expectedView != null && current !== expectedView) return false"))
+        assertTrue(close.contains("child.parent === this"))
+        assertTrue(close.contains("imeOverlayHost?.visibility = previousOverlayVisibility"))
+        assertTrue(keyboard.contains("fun isExclusiveShowing(content: View)"))
+    }
+
+    @Test
+    fun pinCallbacksRequireTheMatchingExclusiveViewAndCannotRunAfterDestroy() {
+        val service = read("ime/ArabicImeService.kt")
+        val guard = section(service, "private fun isCurrentClipPinRequest(", "private fun submitPendingClipPin(")
+        val submit = section(service, "private fun submitPendingClipPin(", "private fun requestClipboardAccess(")
+        val destroy = section(service, "override fun onDestroy()", "override fun onClipboardClick()")
+        assertTrue(guard.contains("!serviceDestroyed"))
+        assertTrue(guard.contains("isExclusiveShowing(panel.view)"))
+        assertTrue(submit.contains("closeExclusiveAndSync(panel.view)"))
+        assertTrue(destroy.contains("serviceDestroyed = true"))
+        assertTrue(destroy.contains("keyboardView?.closeExclusive(activePinPanel.view)"))
+    }
+
 }
