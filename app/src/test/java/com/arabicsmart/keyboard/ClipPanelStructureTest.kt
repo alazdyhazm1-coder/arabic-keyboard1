@@ -455,13 +455,34 @@ class ClipPanelStructureTest {
         assertTrue(card.contains("header.layoutDirection = View.LAYOUT_DIRECTION_RTL"))
         assertTrue(card.contains("(view.width * 0.80f)"))
         val layerClickListener = Regex(
-            """layer\\.setOnClickListener\\s*\\{\\s*if\\s*\\(\\s*layer\\.tag\\s*===\\s*this\\s*\\)\\s*closeOptions\\s*\\(\\s*\\)\\s*\\}"""
+            """layer\.setOnClickListener\s*\{\s*if\s*\(\s*layer\.tag\s*===\s*this\s*\)\s*closeOptions\s*\(\s*\)\s*\}"""
         )
-        assertTrue("layer click listener must exist", layerClickListener.containsMatchIn(card))
-        assertTrue("closeOptions() must be guarded by layer ownership", layerClickListener.containsMatchIn(card))
-        assertFalse("unguarded closeOptions() listener must be rejected", Regex(
-            """layer\\.setOnClickListener\\s*\\{\\s*closeOptions\\s*\\(\\s*\\)\\s*\\}"""
-        ).containsMatchIn(card))
+
+        assertTrue(
+            "layer click listener must exist and be guarded by layer ownership",
+            layerClickListener.containsMatchIn(card)
+        )
+
+        val unguardedLayerClickListener = Regex(
+            """layer\.setOnClickListener\s*\{\s*closeOptions\s*\(\s*\)\s*\}"""
+        )
+
+        assertFalse(
+            "unguarded closeOptions() listener must be rejected",
+            unguardedLayerClickListener.containsMatchIn(card)
+        )
+
+        assertTrue(
+            layerClickListener.containsMatchIn(
+                "layer.setOnClickListener { if (layer.tag === this) closeOptions() }"
+            )
+        )
+
+        assertFalse(
+            layerClickListener.containsMatchIn(
+                "layer.setOnClickListener { closeOptions() }"
+            )
+        )
     }
 
     @Test
