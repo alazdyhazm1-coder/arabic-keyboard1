@@ -1097,7 +1097,9 @@ class ClipboardPanel(
         !disposed &&
             view.isAttachedToWindow &&
             view.isShown &&
-            cardLayer?.parent === view &&
+            cardLayer === imeOverlayLayer &&
+            cardLayer?.parent === imeOverlayHost &&
+            imeOverlayLayer.tag === this &&
             cardClipId == clipId &&
             cardTextRequest == requestToken &&
             optionsSession.isCurrent(clipId, sessionToken) &&
