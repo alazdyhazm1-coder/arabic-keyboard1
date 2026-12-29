@@ -286,7 +286,7 @@ class ClipPanelStructureTest {
         assertTrue(bar.contains("layer.setOnClickListener"))
         assertFalse(bar.contains("view.addView(layer"))
         assertTrue(card.contains("val layer = imeOverlayLayer"))
-        assertTrue(card.contains("layer.setOnClickListener"))
+        assertTrue(card.contains("layer.setOnClickListener { if (layer.tag === this) closeOptions() }"))
         assertTrue(card.contains("box.isClickable = true"))
         assertTrue(card.contains("box.setOnClickListener"))
         assertFalse(card.contains("view.addView(layer"))
@@ -574,7 +574,7 @@ class ClipPanelStructureTest {
         assertTrue(hiddenPosition.indexOf("if (!view.isShown)") < hiddenPosition.indexOf("val reboundAnchor: View? ="))
         val hidden = hiddenPosition.substring(
             hiddenPosition.indexOf("if (!view.isShown)"),
-            hiddenPosition.indexOf("val reboundAnchor: View? =")
+            hiddenPosition.indexOf("if (layer !== imeOverlayLayer")
         )
         assertTrue(hidden.contains("layer.visibility = View.INVISIBLE"))
         assertTrue(hidden.contains("return"))

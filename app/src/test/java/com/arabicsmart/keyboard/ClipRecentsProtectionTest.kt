@@ -133,10 +133,10 @@ class ClipRecentsProtectionTest {
         val reset = section(service, "private fun beginDeviceVerifiedReset(", "private fun showClipList()")
         val vaultLock = section(service, "private val vaultLockListener:", "private var inputToken")
 
-        assertTrue(pin.contains("closeExclusiveAndSync()"))
+        assertTrue(pin.contains("closeExclusiveAndSync(panel.view)"))
         assertTrue(pin.contains("override fun onBack()"))
-        assertTrue(pinOperation.contains("closeExclusiveAndSync()"))
-        assertTrue(reset.contains("closeExclusiveAndSync()"))
+        assertTrue(pinOperation.contains("closeExclusiveAndSync(panel.view)"))
+        assertTrue(reset.contains("closeExclusiveAndSync(panel.view)"))
         assertTrue(vaultLock.contains("closeExclusiveAndSync()"))
     }
 
@@ -149,11 +149,8 @@ class ClipRecentsProtectionTest {
         val abort = section(service, "private fun abortShare(", "private fun pasteClip(")
 
         assertTrue(finish.contains("syncClipboardWindowSecurity()"))
-        assertTrue(finish.contains("closeExclusiveAndSync()"))
-        val pinClose = pinCleanup.indexOf("keyboardView?.closeExclusive()")
-        val pinSync = pinCleanup.indexOf("syncClipboardWindowSecurity()", pinClose)
-        assertTrue(pinClose >= 0)
-        assertTrue(pinSync > pinClose)
+        assertTrue(finish.contains("closeExclusiveAndSync(activePinPanel.view)"))
+        assertTrue(pinCleanup.contains("closeExclusiveAndSync(pendingPinPanel.view)"))
         assertTrue(start.contains("closeExclusiveAndSync()"))
         assertTrue(cancel.contains("if (shareFlow.cancel())"))
         assertTrue(cancel.contains("view.closeExclusive()"))
