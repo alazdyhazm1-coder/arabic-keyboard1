@@ -454,7 +454,14 @@ class ClipPanelStructureTest {
         assertTrue(card.contains("close.setColorFilter(0xFFFFFFFF.toInt())"))
         assertTrue(card.contains("header.layoutDirection = View.LAYOUT_DIRECTION_RTL"))
         assertTrue(card.contains("(view.width * 0.80f)"))
-        assertTrue(card.contains("layer.setOnClickListener { closeOptions() }"))
+        val layerClickListener = Regex(
+            """layer\\.setOnClickListener\\s*\\{\\s*if\\s*\\(\\s*layer\\.tag\\s*===\\s*this\\s*\\)\\s*closeOptions\\s*\\(\\s*\\)\\s*\\}"""
+        )
+        assertTrue("layer click listener must exist", layerClickListener.containsMatchIn(card))
+        assertTrue("closeOptions() must be guarded by layer ownership", layerClickListener.containsMatchIn(card))
+        assertFalse("unguarded closeOptions() listener must be rejected", Regex(
+            """layer\\.setOnClickListener\\s*\\{\\s*closeOptions\\s*\\(\\s*\\)\\s*\\}"""
+        ).containsMatchIn(card))
     }
 
     @Test
