@@ -27,6 +27,12 @@ sealed class ClipPinResult {
  */
 class ClipManager private constructor(context: Context) {
 
+    /** منشئ حقن معزول لاختبارات androidTest؛ لا يلمس singleton الإنتاج. */
+    internal constructor(context: Context, injectedOperations: ClipOperations) : this(context) {
+        ops = injectedOperations
+        authorizedOps = injectedOperations as? ClipAuthorizedOperations
+    }
+
     private val appContext = context.applicationContext
     private val main = Handler(Looper.getMainLooper())
 
