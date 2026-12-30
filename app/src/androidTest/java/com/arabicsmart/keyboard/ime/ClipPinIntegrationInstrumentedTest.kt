@@ -1,10 +1,8 @@
 package com.arabicsmart.keyboard.ime
 
-import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.Intent
-import android.os.Bundle
 import android.os.Looper
 import android.os.SystemClock
 import android.view.View
@@ -71,29 +69,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 
-/**
- * تكامل واجهة PIN الفعلية مع ClipManager/Router وSQLite والتشفير.
- * لا يشغّل ArabicImeService ولا يدّعي اختبار دورة حياة InputMethodService.
- */
-class PinIntegrationHostActivity : Activity() {
-    lateinit var inputRoot: FrameLayout
-        private set
 
-    override fun onCreate(savedInstanceState: Bundle?) {
-        super.onCreate(savedInstanceState)
-        inputRoot = FrameLayout(this).apply {
-            clipChildren = false
-            clipToPadding = false
-        }
-        setContentView(
-            inputRoot,
-            ViewGroup.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT
-            )
-        )
-    }
-}
 
 private const val TEST_PIN = "864209"
 private const val WRONG_PIN = "111111"
@@ -122,7 +98,7 @@ class ClipPinIntegrationInstrumentedTest {
     @Test
     fun realClipboardAndPinUiRunThreeEncryptedLockUnlockCycles() {
         val activity = instrumentation.startActivitySync(
-            Intent(instrumentation.context, PinIntegrationHostActivity::class.java)
+            Intent(instrumentation.targetContext, PinIntegrationHostActivity::class.java)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         ) as PinIntegrationHostActivity
 

@@ -4,10 +4,6 @@
         <package android:name="com.arabicsmart.keyboard" />
     </queries>
     <application>
-        <activity
-            android:name="com.arabicsmart.keyboard.ime.PinIntegrationHostActivity"
-            android:exported="false"
-            android:theme="@android:style/Theme.Material.Light.NoActionBar" />
         <uses-library android:name="android.test.runner" />
 
         <activity
