@@ -34,6 +34,33 @@ object VaultImeBridge {
         VaultManager.get(context.applicationContext).unlock(pin, callback)
     }
 
+    fun verifyPinForCurrentSession(context: Context, pin: CharArray, callback: (VaultOutcome) -> Unit) {
+        VaultManager.get(context.applicationContext).verifyPinForCurrentSession(pin, callback)
+    }
+
+    /** تملك هذه البوابة مرجع Activity؛ تبقى خدمة IME منفصلة عن شاشة الإعدادات. */
+    fun openProtectionSettings(context: Context) {
+        val intent = Intent(context, ProtectionActivity::class.java)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        context.startActivity(intent)
+    }
+
+    fun blockAccessUntilLock(context: Context, preserveOnFailure: Boolean = true): Boolean =
+        VaultManager.get(context.applicationContext).blockAccessUntilLock(preserveOnFailure)
+
+    fun isAccessBlockedUntilLock(context: Context): Boolean =
+        VaultManager.get(context.applicationContext).isAccessBlockedUntilLock()
+
+    fun clearAccessBlockAfterRejectedManualLock(context: Context): Boolean =
+        VaultManager.get(context.applicationContext).clearAccessBlockAfterRejectedManualLock()
+
+    fun shouldPreserveAccessBlockOnLockFailure(context: Context): Boolean =
+        VaultManager.get(context.applicationContext).shouldPreserveAccessBlockOnLockFailure()
+
+    fun lock(context: Context, callback: (VaultOutcome) -> Unit) {
+        VaultManager.get(context.applicationContext).lock(callback)
+    }
+
     /** يحتفظ بنسخة مؤقتة من PIN ثم يفتح Activity الموجودة لمصادقة النظام فقط. */
     fun requestDeviceVerifiedReset(
         context: Context,

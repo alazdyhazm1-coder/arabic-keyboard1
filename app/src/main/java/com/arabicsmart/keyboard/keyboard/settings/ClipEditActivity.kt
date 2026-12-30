@@ -938,6 +938,16 @@ class ClipEditActivity : Activity(), EditRequestTarget, ClipDraftCoordinator.Edi
         super.onResume()
 
         resumed = true
+        if (::editText.isInitialized) {
+            val blocked = (application as ArabicSmartKeyboardApplication).vaultManager.isAccessBlockedUntilLock()
+            if (blocked) {
+                draftFrozenForLock = true
+                setEditable(false)
+                editText.visibility = View.INVISIBLE
+            } else {
+                editText.visibility = View.VISIBLE
+            }
+        }
 
         val id = deferredRequestId
 

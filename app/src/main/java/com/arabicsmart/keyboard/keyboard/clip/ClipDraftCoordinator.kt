@@ -373,19 +373,27 @@ class ClipDraftCoordinator(
     ) {
         // إعادة فتح المحررات وحدها لا تكفي: قد تكون جدولة autosave قد أزيلت قبل فشل
         // التحقق/الكتابة، لذلك أعد جدولة كل جيل ما زال غير محفوظ بعد فك التجميد.
+        val preserveForScreenLock = vaultManager.shouldPreserveAccessBlockOnLockFailure()
         val retry = synchronized(lock) {
             lockPreparationActive = false
             records.values.mapNotNull { record ->
-                record.frozen = false
-                if (record.snapshot != null && record.generation > record.savedGeneration) {
+                if (!preserveForScreenLock) record.frozen = false
+                if (!preserveForScreenLock && record.snapshot != null &&
+                    record.generation > record.savedGeneration
+                ) {
                     record.sessionId to record.generation
                 } else {
                     null
                 }
             }
         }
-        resumeAfterRejectedLock(targets)
-        retry.forEach { (sessionId, generation) -> schedule(sessionId, generation) }
+        // بعد حدث قفل الشاشة يبقى حاجز الوصول قائمًا؛ لا نعيد إظهار محرر قديم.
+        if (!preserveForScreenLock) {
+            // ارفع حاجز القفل اليدوي قبل إعادة تفعيل المحررات؛ يظل حاجز قفل الشاشة دائمًا.
+            vaultManager.clearAccessBlockAfterRejectedManualLock()
+            resumeAfterRejectedLock(targets)
+            retry.forEach { (sessionId, generation) -> schedule(sessionId, generation) }
+        }
     }
 
     private fun resumeAfterRejectedLock(

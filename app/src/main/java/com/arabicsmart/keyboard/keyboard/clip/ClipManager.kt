@@ -50,6 +50,7 @@ class ClipManager private constructor(context: Context) {
     internal val rotationGate = ClipDekRotationGate()
 
     val settings = ClipSettings(File(ClipPaths.root(appContext), "settings.properties"))
+    val pinPolicyStore = ClipboardPinPolicyStore(File(ClipPaths.root(appContext), "pin-policy.properties"))
 
     // مراقبو تغيّر بيانات الحافظة (تُستدعى على الخيط الرئيسي).
     private val changeListeners = CopyOnWriteArrayList<() -> Unit>()

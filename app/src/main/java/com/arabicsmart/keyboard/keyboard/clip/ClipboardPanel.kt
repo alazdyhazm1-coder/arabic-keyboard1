@@ -56,6 +56,8 @@ class ClipboardPanel(
         fun onShare(id: Long)
         fun onLock(id: Long)
         fun onUnlock(id: Long)
+        fun onLockSettings() = Unit
+        fun onGlobalLock() = Unit
     }
 
     /** جذر اللوحة: يبطل نص البطاقة عند إخفائها خلف شاشة PIN ويعيد قراءة الحالة عند عودتها. */
@@ -410,9 +412,18 @@ class ClipboardPanel(
             adapter.notifyDataSetChanged()
         }
 
+        val globalLock = barIcon(R.drawable.ic_clip_lock, "قفل الحافظة") {
+            closeOptions()
+            callbacks.onGlobalLock()
+        }
+        val lockSettings = barIcon(android.R.drawable.ic_menu_manage, "إعدادات قفل الحافظة") {
+            closeOptions()
+            callbacks.onLockSettings()
+        }
         infoButton = barIcon(R.drawable.ic_clip_info, "معلومات الحافظة") { toggleInfo() }
 
-        for (button in listOf(back, create, manageButton, infoButton)) {
+        // تبقى الوظائف الأربع الأصلية، والزرّان الجديدان متجاوران في الشريط RTL.
+        for (button in listOf(back, create, globalLock, lockSettings, manageButton, infoButton)) {
             bar.addView(button, LinearLayout.LayoutParams(0, dp(BOTTOM_BAR_DP), 1f))
         }
 

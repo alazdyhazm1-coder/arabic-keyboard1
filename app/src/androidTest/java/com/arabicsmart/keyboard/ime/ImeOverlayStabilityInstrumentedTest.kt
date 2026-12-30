@@ -4,7 +4,10 @@ import android.view.View
 import android.view.ViewGroup
 import android.widget.FrameLayout
 import android.widget.LinearLayout
+import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import com.arabicsmart.keyboard.settings.SettingsActivity
+import android.view.WindowManager
 import androidx.test.platform.app.InstrumentationRegistry
 import com.arabicsmart.keyboard.clip.ClipManager
 import com.arabicsmart.keyboard.clip.ClipboardPanel
@@ -195,4 +198,25 @@ class ImeOverlayStabilityInstrumentedTest {
         }
         instrumentation.waitForIdleSync()
     }
+
+    @Test
+    fun actualAndroidWindowFlagTracksSensitiveClipboardSurfacePolicy() {
+        val scenario = ActivityScenario.launch(SettingsActivity::class.java)
+        try {
+            scenario.onActivity { activity ->
+                val window = activity.window
+                assertTrue(ImeWindowSecurityPolicy.applyToWindow(window, true, true, false))
+                assertTrue(window.attributes.flags and WindowManager.LayoutParams.FLAG_SECURE != 0)
+                assertTrue(ImeWindowSecurityPolicy.applyToWindow(window, true, true, true))
+                assertTrue(window.attributes.flags and WindowManager.LayoutParams.FLAG_SECURE != 0)
+                assertTrue(ImeWindowSecurityPolicy.applyToWindow(window, false, false, true))
+                assertTrue(window.attributes.flags and WindowManager.LayoutParams.FLAG_SECURE != 0)
+                assertFalse(ImeWindowSecurityPolicy.applyToWindow(window, false, false, false))
+                assertTrue(window.attributes.flags and WindowManager.LayoutParams.FLAG_SECURE == 0)
+            }
+        } finally {
+            scenario.close()
+        }
+    }
+
 }

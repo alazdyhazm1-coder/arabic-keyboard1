@@ -4,6 +4,7 @@ import android.content.Context
 import android.os.Handler
 import android.os.Looper
 import java.io.File
+import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executor
@@ -76,6 +77,9 @@ class VaultManager internal constructor(
     private val sessionLock = Any()
     private var session: VaultSession? = null
     private var sessionEpoch: Long = 0L
+    /** يحجب الوصول فور حدث قفل الشاشة حتى يكتمل مسار القفل الطبيعي. */
+    private var accessBlockedUntilLock: Boolean = false
+    private var preserveAccessBlockOnLockFailure: Boolean = true
     private var operationState: VaultOperationState = VaultOperationState.IDLE
     // يبقى currentSession متاحًا أثناء resetPin لأن VMK لا يتغير؛ يمنع فقط بدء قفل طبيعي متداخل.
     private var resetPinInProgress: Boolean = false
@@ -119,7 +123,41 @@ class VaultManager internal constructor(
 
     /** الجلسة المفتوحة الآن أو null. لا تُحفظ المرجعية خارج العملية الجارية؛ تُغلق بالقفل. */
     fun currentSession(): VaultSession? = synchronized(sessionLock) {
-        if (operationState != VaultOperationState.IDLE) null else session?.takeIf { it.isOpen }
+        if (operationState != VaultOperationState.IDLE || accessBlockedUntilLock) null else session?.takeIf { it.isOpen }
+    }
+
+    /** يبطل وصول IME فورًا ويُبقي الجلسة داخليًا كي يُحفظ المسودات قبل القفل. */
+    fun blockAccessUntilLock(preserveOnFailure: Boolean = true): Boolean = synchronized(sessionLock) {
+        val current = session?.takeIf { it.isOpen } ?: return@synchronized false
+        if (!accessBlockedUntilLock) {
+            accessBlockedUntilLock = true
+            sessionEpoch++
+        }
+        preserveAccessBlockOnLockFailure = preserveOnFailure
+        current.isOpen
+    }
+
+    fun shouldPreserveAccessBlockOnLockFailure(): Boolean = synchronized(sessionLock) {
+        accessBlockedUntilLock && preserveAccessBlockOnLockFailure && session?.isOpen == true
+    }
+
+    fun isAccessBlockedUntilLock(): Boolean = synchronized(sessionLock) {
+        accessBlockedUntilLock && session?.isOpen == true
+    }
+
+    /** للقفل اليدوي فقط عند رفض التحضير؛ لا تستعمل عند فشل قفل الشاشة. */
+    fun clearAccessBlockAfterRejectedManualLock(): Boolean = synchronized(sessionLock) {
+        if (!accessBlockedUntilLock) return@synchronized true
+        if ((operationState != VaultOperationState.IDLE &&
+                operationState != VaultOperationState.PREPARING_LOCK) ||
+            session?.isOpen != true
+        ) return@synchronized false
+        val preparationStillCompleting = operationState == VaultOperationState.PREPARING_LOCK
+        accessBlockedUntilLock = false
+        preserveAccessBlockOnLockFailure = true
+        // أثناء callback الرفض يبقى epoch الخاص بالـlease ثابتًا حتى يعيد lock() الحالة إلى IDLE.
+        if (!preparationStillCompleting) sessionEpoch++
+        true
     }
 
     fun registerLockPreparation(preparation: VaultLockPreparation) {
@@ -187,6 +225,34 @@ class VaultManager internal constructor(
 
     fun isUnlocked(): Boolean = currentSession() != null
 
+    /** يتحقق من PIN الحالي من دون إنشاء جلسة VMK ثانية أو استبدال الجلسة المفتوحة. */
+    fun verifyPinForCurrentSession(pin: CharArray, callback: (VaultOutcome) -> Unit) {
+        submit(callback) {
+            try {
+                val captured = synchronized(sessionLock) {
+                    if (accessBlockedUntilLock || operationState != VaultOperationState.IDLE ||
+                        pinRotationInProgress
+                    ) throw VaultException(VaultError.LOCK_PREPARATION_FAILED, "vault access is blocked")
+                    val active = session?.takeIf { it.isOpen }
+                        ?: throw VaultException(VaultError.SESSION_CLOSED, "no active vault session")
+                    active to sessionEpoch
+                }
+                var sameVault = false
+                withVerifiedPinWrapKey(pin) { vaultId, _ ->
+                    sameVault = MessageDigest.isEqual(vaultId, captured.first.vaultId)
+                }
+                val stillCurrent = synchronized(sessionLock) {
+                    !accessBlockedUntilLock && operationState == VaultOperationState.IDLE &&
+                        sessionEpoch == captured.second && session === captured.first && captured.first.isOpen
+                }
+                if (!stillCurrent) throw VaultException(VaultError.SESSION_CLOSED, "vault session changed during PIN proof")
+                if (!sameVault) throw VaultException(VaultError.WRONG_PIN, "PIN belongs to another vault")
+            } finally {
+                pin.fill('\u0000')
+            }
+        }
+    }
+
     /**
      * مسار متزامن داخلي لخدمة clip-io. لا ينشئ جلسة ولا يغير الجلسة الحالية؛
      * يثبت PIN بعد استرداد سجل التدوير ويمرر مادة التغليف المؤقتة إلى callback فقط.
@@ -198,7 +264,7 @@ class VaultManager internal constructor(
         var reserved = false
         try {
             synchronized(sessionLock) {
-                if (operationState != VaultOperationState.IDLE ||
+                if (accessBlockedUntilLock || operationState != VaultOperationState.IDLE ||
                     resetPinInProgress ||
                     pinRotationInProgress ||
                     pinProofInProgress ||
@@ -223,7 +289,7 @@ class VaultManager internal constructor(
     /** يحجز عمليات PIN التي قد تنشئ جلسة أو تبدّل غلافها كي لا تتداخل مع إثبات PIN. */
     private fun <T> withPinOperation(block: () -> T): T {
         synchronized(sessionLock) {
-            if (operationState != VaultOperationState.IDLE ||
+            if (accessBlockedUntilLock || operationState != VaultOperationState.IDLE ||
                 resetPinInProgress ||
                 pinRotationInProgress ||
                 pinProofInProgress ||
@@ -246,7 +312,7 @@ class VaultManager internal constructor(
      */
     internal fun captureClipAccessToken(expectedSession: VaultSession? = null): VaultSessionAccessToken =
         synchronized(sessionLock) {
-            if (operationState != VaultOperationState.IDLE || pinRotationInProgress) {
+            if (accessBlockedUntilLock || operationState != VaultOperationState.IDLE || pinRotationInProgress) {
                 throw VaultAccessTokenRejectedException("vault lock or PIN rotation is in progress")
             }
             val current = session?.takeIf { it.isOpen }
@@ -262,6 +328,7 @@ class VaultManager internal constructor(
      */
     internal fun matchesClipAccessToken(token: VaultSessionAccessToken): Boolean? =
         synchronized(sessionLock) {
+            if (accessBlockedUntilLock) return@synchronized false
             if (operationState != VaultOperationState.IDLE || pinRotationInProgress) return@synchronized null
             val current = session?.takeIf { it.isOpen }
             sessionEpoch == token.epoch && current?.accessIdentity === token.sessionIdentity
@@ -276,7 +343,7 @@ class VaultManager internal constructor(
         requireOpenSession: Boolean,
         block: () -> T
     ): T = synchronized(sessionLock) {
-        if (operationState != VaultOperationState.IDLE || pinRotationInProgress || sessionEpoch != token.epoch) {
+        if (accessBlockedUntilLock || operationState != VaultOperationState.IDLE || pinRotationInProgress || sessionEpoch != token.epoch) {
             throw VaultAccessTokenRejectedException("vault access generation changed")
         }
         val current = session?.takeIf { it.isOpen }
@@ -369,6 +436,8 @@ class VaultManager internal constructor(
                     ) false
                     else if (prepared && lease.isValid()) {
                         session = null
+                        accessBlockedUntilLock = false
+                        preserveAccessBlockOnLockFailure = true
                         sessionEpoch++
                         operationState = VaultOperationState.IDLE
                         captured.close()
@@ -436,6 +505,26 @@ class VaultManager internal constructor(
                 }
 
                 device.create()
+            }
+        }
+    }
+
+    /**
+     * يلغي خطوة تجهيز الخزنة قبل كتابة السجل: يحذف مفتاح الجهاز اليتيم فقط عندما تكون الخزنة
+     * ما زالت UNINITIALIZED. لا يحذف سجلًا أو غلافًا أو مفتاحًا لخزنة موجودة.
+     */
+    fun cancelSetup(callback: (VaultOutcome) -> Unit) {
+        submit(callback) {
+            withPinOperation {
+                ensurePinRotationRecovered()
+                val current = computeState()
+                if (current.phase != VaultPhase.UNINITIALIZED ||
+                    VaultPaths.vaultFile(vaultDir).exists() ||
+                    store.read() != null
+                ) {
+                    throw refusalFor(current, VaultError.ALREADY_INITIALIZED)
+                }
+                if (device.exists()) device.delete()
             }
         }
     }
@@ -712,6 +801,10 @@ class VaultManager internal constructor(
 
     private fun installSession(opened: VaultSession, expectedEpoch: Long? = null) {
         synchronized(sessionLock) {
+            if (accessBlockedUntilLock) {
+                opened.close()
+                throw VaultException(VaultError.SESSION_CLOSED, "vault access blocked until natural lock")
+            }
             if (expectedEpoch != null && sessionEpoch != expectedEpoch) {
                 opened.close()
                 throw VaultException(VaultError.SESSION_CLOSED, "vault epoch changed during open")
@@ -736,6 +829,8 @@ class VaultManager internal constructor(
         val hadSession = synchronized(sessionLock) {
             val old = session
             session = null
+            accessBlockedUntilLock = false
+            preserveAccessBlockOnLockFailure = true
             sessionEpoch++
             operationState = VaultOperationState.IDLE
             resetPinInProgress = false
@@ -758,6 +853,8 @@ class VaultManager internal constructor(
 
             session = null
             if (old != null) {
+                accessBlockedUntilLock = false
+                preserveAccessBlockOnLockFailure = true
                 sessionEpoch++
                 operationState = VaultOperationState.IDLE
                 old.close()

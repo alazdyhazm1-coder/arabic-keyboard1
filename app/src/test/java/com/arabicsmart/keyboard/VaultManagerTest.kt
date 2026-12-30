@@ -1858,4 +1858,110 @@ class VaultManagerTest {
     }
 
 
+    @Test
+    fun currentSessionPinVerificationUsesExistingEnvelopeWithoutReplacingSession() {
+        val env = Env()
+        val manager = env.manager()
+        assertTrue(env.setup(manager).ok)
+        val session = manager.currentSession()!!
+        val token = manager.captureClipAccessToken(session)
+
+        val goodPin = pin()
+        val good = callAsync { manager.verifyPinForCurrentSession(goodPin, it) }
+        assertTrue(good.ok)
+        assertWiped(goodPin)
+        assertSame(session, manager.currentSession())
+        assertEquals(true, manager.matchesClipAccessToken(token))
+
+        val wrongPin = pin("654321")
+        val wrong = callAsync { manager.verifyPinForCurrentSession(wrongPin, it) }
+        assertEquals(VaultError.WRONG_PIN, wrong.error)
+        assertWiped(wrongPin)
+        assertSame(session, manager.currentSession())
+        assertEquals(true, manager.matchesClipAccessToken(token))
+    }
+
+    @Test
+    fun screenLockBarrierSurvivesFailedPreparationUntilNaturalLockSucceeds() {
+        val env = Env()
+        val manager = env.manager(preparationSucceeds = false)
+        assertTrue(env.setup(manager).ok)
+        val session = manager.currentSession()!!
+        val token = manager.captureClipAccessToken(session)
+
+        assertTrue(manager.blockAccessUntilLock())
+        assertTrue(manager.isAccessBlockedUntilLock())
+        assertNull(manager.currentSession())
+        assertEquals(false, manager.matchesClipAccessToken(token))
+
+        val failed = callAsync { manager.lock(it) }
+        assertEquals(VaultError.LOCK_PREPARATION_FAILED, failed.error)
+        assertEquals(VaultPhase.UNLOCKED, failed.state.phase)
+        assertTrue(manager.isAccessBlockedUntilLock())
+        assertNull(manager.currentSession())
+
+        val blockedPin = pin()
+        val proof = callAsync { manager.verifyPinForCurrentSession(blockedPin, it) }
+        assertEquals(VaultError.LOCK_PREPARATION_FAILED, proof.error)
+        assertWiped(blockedPin)
+        assertTrue(manager.isAccessBlockedUntilLock())
+
+        manager.registerLockPreparation(object : VaultLockPreparation {
+            override fun prepareLock(lease: VaultLockLease, completed: (Boolean) -> Unit) {
+                completed(lease.isValid())
+            }
+        })
+        val locked = callAsync { manager.lock(it) }
+        assertTrue(locked.ok)
+        assertEquals(VaultPhase.LOCKED, locked.state.phase)
+        assertFalse(manager.isAccessBlockedUntilLock())
+        assertNull(manager.currentSession())
+    }
+
+    @Test
+    fun rejectedManualLockCanReleaseItsTemporaryAccessBarrier() {
+        val env = Env()
+        val manager = env.manager()
+        assertTrue(env.setup(manager).ok)
+        val session = manager.currentSession()!!
+        assertTrue(manager.blockAccessUntilLock())
+        assertNull(manager.currentSession())
+        assertTrue(manager.clearAccessBlockAfterRejectedManualLock())
+        assertFalse(manager.isAccessBlockedUntilLock())
+        assertSame(session, manager.currentSession())
+    }
+
+
+    @Test
+    fun cancelSetupRemovesOnlyTheOrphanDeviceKeyBeforeVaultRecordExists() {
+        val env = Env()
+        val manager = env.manager()
+        val begun = call { manager.beginSetup(it) }
+        assertTrue(begun.ok)
+        assertTrue(env.device.present)
+        assertFalse(env.vaultFile.exists())
+
+        val cancelled = call { manager.cancelSetup(it) }
+        assertTrue(cancelled.ok)
+        assertFalse(env.device.present)
+        assertFalse(env.vaultFile.exists())
+        assertFalse(manager.exists())
+    }
+
+    @Test
+    fun cancelSetupRefusesToDeleteKeysForAnInitializedVault() {
+        val env = Env()
+        val manager = env.manager()
+        assertTrue(env.setup(manager).ok)
+        val session = manager.currentSession()!!
+        val before = env.vaultFile.readBytes()
+
+        val cancelled = call { manager.cancelSetup(it) }
+        assertEquals(VaultError.ALREADY_INITIALIZED, cancelled.error)
+        assertTrue(env.device.present)
+        assertArrayEquals(before, env.vaultFile.readBytes())
+        assertSame(session, manager.currentSession())
+    }
+
+
 }
