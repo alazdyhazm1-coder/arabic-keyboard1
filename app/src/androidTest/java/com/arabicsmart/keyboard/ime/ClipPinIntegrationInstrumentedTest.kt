@@ -23,6 +23,7 @@ import com.arabicsmart.keyboard.clip.ClipPinAction
 import com.arabicsmart.keyboard.clip.ClipPinResult
 import com.arabicsmart.keyboard.clip.ClipRepository
 import com.arabicsmart.keyboard.clip.ClipPaths
+import com.arabicsmart.keyboard.clip.ClipPreview
 import com.arabicsmart.keyboard.clip.EncryptedBodyFiles
 import com.arabicsmart.keyboard.clip.SaveResult
 import com.arabicsmart.keyboard.clip.SecureClipRepository
@@ -73,10 +74,11 @@ import org.junit.runner.RunWith
 
 private const val TEST_PIN = "864209"
 private const val WRONG_PIN = "111111"
-private const val TEST_BODY =
+private val TEST_BODY =
     "PIN-INTEGRATION-PRIVATE-BODY::" +
         "This deliberately long fixture text verifies encrypted storage, hidden previews, " +
-        "and exact body recovery across multiple permanent lock transitions."
+        "and exact body recovery across multiple permanent lock transitions." +
+        " LOCKED-PREVIEW-TAIL::".repeat(8)
 private const val TIMEOUT_SECONDS = 30L
 
 private fun awaitVaultOutcome(operation: ((VaultOutcome) -> Unit) -> Unit): VaultOutcome {
@@ -97,6 +99,10 @@ class ClipPinIntegrationInstrumentedTest {
 
     @Test
     fun realClipboardAndPinUiRunThreeEncryptedLockUnlockCycles() {
+        assertTrue(
+            TEST_BODY.codePointCount(0, TEST_BODY.length) >
+                ClipPreview.PREVIEW_CODE_POINTS
+        )
         val activity = instrumentation.startActivitySync(
             Intent(instrumentation.targetContext, PinIntegrationHostActivity::class.java)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
