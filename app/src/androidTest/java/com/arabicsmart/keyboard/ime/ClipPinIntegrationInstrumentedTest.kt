@@ -313,7 +313,10 @@ class ClipPinIntegrationInstrumentedTest {
                 assertEquals(BodyFormat.ENCRYPTED_V1, openedMeta.formatVersion)
                 assertFalse(openedMeta.locked)
                 assertEncryptedBody(fixture, openedMeta)
-                val reopenedText = awaitManager(fixture.manager) { it.readText(clipId) }
+                val reopenedText = awaitManager(fixture.manager) {
+                    it.readText(clipId)
+                        ?: throw AssertionError("Expected clip body after successful unlock")
+                }
                 assertEquals(TEST_BODY, reopenedText)
             }
         } finally {
@@ -955,5 +958,4 @@ class ClipPinIntegrationInstrumentedTest {
         override fun onCursorMove(steps: Int) = Unit
         override fun onKeySizesChanged(sizes: KeySizes) = Unit
     }
-
-
+}
