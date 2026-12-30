@@ -714,7 +714,7 @@ class ClipPinIntegrationInstrumentedTest {
         val originalKeyboardChild: View,
         val originalOverlayChild: View,
         val originalHostVisibility: Int,
-        val activity: Activity? = null
+        val activity: PinIntegrationHostActivity? = null
     ) {
         fun activityFinish() {
             activity?.finish()
