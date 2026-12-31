@@ -1356,7 +1356,8 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
         val secureWindow = getWindow().window
         if (secureWindow != null) ImeWindowSecurityPolicy.applyToWindow(
             secureWindow, clipboardPanelVisible = false,
-            panelOpen = keyboard.isPanelOpen(), exclusiveOpen = true
+            panelOpen = keyboard.isPanelOpen(), exclusiveOpen = true,
+            allowClipboardCapture = applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0
         )
         keyboard.showExclusive(panel.view)
         panel.showState(initial.state)
@@ -1462,7 +1463,8 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
         clipboardPanel = panel
         val secureWindow = getWindow().window
         if (secureWindow != null) ImeWindowSecurityPolicy.applyToWindow(
-            secureWindow, clipboardPanelVisible = true, panelOpen = true, exclusiveOpen = false
+            secureWindow, clipboardPanelVisible = true, panelOpen = true, exclusiveOpen = false,
+            allowClipboardCapture = applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0
         )
         clipboardSectionActive = true
         pendingVaultAction = null
@@ -1534,7 +1536,8 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
         )
         val secureWindow = getWindow().window
         if (secureWindow != null) ImeWindowSecurityPolicy.applyToWindow(
-            secureWindow, clipboardPanelVisible = true, panelOpen = true, exclusiveOpen = true
+            secureWindow, clipboardPanelVisible = true, panelOpen = true, exclusiveOpen = true,
+            allowClipboardCapture = applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0
         )
         view.showExclusive(panel.view)
         syncClipboardWindowSecurity()
