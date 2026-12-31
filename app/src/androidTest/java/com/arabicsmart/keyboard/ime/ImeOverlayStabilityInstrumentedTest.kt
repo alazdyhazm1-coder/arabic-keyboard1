@@ -199,19 +199,43 @@ class ImeOverlayStabilityInstrumentedTest {
         instrumentation.waitForIdleSync()
     }
 
+    /**
+     * Exercises the policy helper against a SettingsActivity-owned Window.
+     * It does not exercise the actual InputMethodService Window or prove Recents rendering.
+     */
     @Test
-    fun actualAndroidWindowFlagTracksSensitiveClipboardSurfacePolicy() {
+    fun policyHelperAppliesDebugAndReleaseFlagsToProvidedAndroidWindow() {
         val scenario = ActivityScenario.launch(SettingsActivity::class.java)
         try {
             scenario.onActivity { activity ->
                 val window = activity.window
-                assertTrue(ImeWindowSecurityPolicy.applyToWindow(window, true, true, false))
+
+                // Debug clipboard list: capture is allowed.
+                assertFalse(ImeWindowSecurityPolicy.applyToWindow(
+                    window, true, true, false, allowClipboardCapture = true
+                ))
+                assertTrue(window.attributes.flags and WindowManager.LayoutParams.FLAG_SECURE == 0)
+
+                // Debug exclusive PIN/share and other sensitive panels remain secure.
+                assertTrue(ImeWindowSecurityPolicy.applyToWindow(
+                    window, true, true, true, allowClipboardCapture = true
+                ))
                 assertTrue(window.attributes.flags and WindowManager.LayoutParams.FLAG_SECURE != 0)
-                assertTrue(ImeWindowSecurityPolicy.applyToWindow(window, true, true, true))
+                assertTrue(ImeWindowSecurityPolicy.applyToWindow(
+                    window, false, true, false, allowClipboardCapture = true
+                ))
                 assertTrue(window.attributes.flags and WindowManager.LayoutParams.FLAG_SECURE != 0)
-                assertTrue(ImeWindowSecurityPolicy.applyToWindow(window, false, false, true))
+
+                // Release clipboard surfaces remain secure.
+                assertTrue(ImeWindowSecurityPolicy.applyToWindow(
+                    window, true, true, false, allowClipboardCapture = false
+                ))
                 assertTrue(window.attributes.flags and WindowManager.LayoutParams.FLAG_SECURE != 0)
-                assertFalse(ImeWindowSecurityPolicy.applyToWindow(window, false, false, false))
+
+                // No sensitive panel or exclusive surface: remove the flag.
+                assertFalse(ImeWindowSecurityPolicy.applyToWindow(
+                    window, false, false, false, allowClipboardCapture = false
+                ))
                 assertTrue(window.attributes.flags and WindowManager.LayoutParams.FLAG_SECURE == 0)
             }
         } finally {

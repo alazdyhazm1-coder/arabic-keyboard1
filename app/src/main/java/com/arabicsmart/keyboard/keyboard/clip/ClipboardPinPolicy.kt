@@ -1,5 +1,6 @@
 package com.arabicsmart.keyboard.clip
 
+import android.content.Context
 import com.arabicsmart.keyboard.vault.VaultPhase
 import java.io.File
 import java.io.IOException
@@ -57,7 +58,14 @@ class ClipboardPinPolicyStore(private val file: File) {
         }
     }
 
-    private companion object { const val KEY_POLICY = "pin_request_policy" }
+    companion object {
+        fun fromContext(context: Context): ClipboardPinPolicyStore =
+            ClipboardPinPolicyStore(
+                File(ClipPaths.root(context.applicationContext), "pin-policy.properties")
+            )
+
+        private const val KEY_POLICY = "pin_request_policy"
+    }
 }
 
 

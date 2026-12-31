@@ -5,6 +5,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.ApplicationInfo
 import android.content.res.Configuration
 import com.arabicsmart.keyboard.keyboard.KeySizes
 
@@ -70,17 +71,29 @@ internal object ImeWindowSecurityPolicy {
     fun requiresSecureFlag(
         clipboardPanelVisible: Boolean,
         panelOpen: Boolean,
-        exclusiveOpen: Boolean
-    ): Boolean = clipboardPanelVisible || panelOpen || exclusiveOpen
+        exclusiveOpen: Boolean,
+        allowClipboardCapture: Boolean
+    ): Boolean = exclusiveOpen ||
+        ((clipboardPanelVisible || panelOpen) &&
+            !(clipboardPanelVisible && panelOpen && allowClipboardCapture))
 
-    /** يضبط العلم على نافذة IME الفعلية قبل عرض أي سطح حساس. */
+    /**
+     * يضبط العلم على نافذة Android التي يمررها المستدعي.
+     * لا يثبت هذا المساعد وحده أن نافذة InputMethodService الفعلية محمية.
+     */
     fun applyToWindow(
         window: android.view.Window,
         clipboardPanelVisible: Boolean,
         panelOpen: Boolean,
-        exclusiveOpen: Boolean
+        exclusiveOpen: Boolean,
+        allowClipboardCapture: Boolean
     ): Boolean {
-        val secure = requiresSecureFlag(clipboardPanelVisible, panelOpen, exclusiveOpen)
+        val secure = requiresSecureFlag(
+            clipboardPanelVisible = clipboardPanelVisible,
+            panelOpen = panelOpen,
+            exclusiveOpen = exclusiveOpen,
+            allowClipboardCapture = allowClipboardCapture
+        )
         if (secure) window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         else window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
         return secure
@@ -307,10 +320,13 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
                 panel.view.parent === keyboard &&
                 panel.view.visibility == View.VISIBLE
         } == true
+        val allowClipboardCapture =
+            applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0
         val secure = ImeWindowSecurityPolicy.requiresSecureFlag(
             clipboardPanelVisible = clipboardPanelVisible,
             panelOpen = keyboard?.isPanelOpen() == true,
-            exclusiveOpen = keyboard?.isExclusiveOpen() == true
+            exclusiveOpen = keyboard?.isExclusiveOpen() == true,
+            allowClipboardCapture = allowClipboardCapture
         )
         if (secure) imeWindow.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         else imeWindow.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)

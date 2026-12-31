@@ -21,7 +21,6 @@ import android.widget.RadioGroup
 import android.widget.ScrollView
 import android.widget.Switch
 import android.widget.TextView
-import com.arabicsmart.keyboard.clip.ClipManager
 import com.arabicsmart.keyboard.clip.ClipboardPinPolicy
 import com.arabicsmart.keyboard.clip.ClipboardPinPolicyStore
 import com.arabicsmart.keyboard.vault.AuthOutcome
@@ -65,7 +64,7 @@ class ProtectionActivity : Activity() {
         super.onCreate(savedInstanceState)
         window.setFlags(WindowManager.LayoutParams.FLAG_SECURE, WindowManager.LayoutParams.FLAG_SECURE)
         manager = VaultManager.get(this)
-        policyStore = ClipManager.get(this).pinPolicyStore
+        policyStore = ClipboardPinPolicyStore.fromContext(this)
         imeResetHost = intent?.action == VaultImeBridge.ACTION_DEVICE_VERIFIED_RESET
         if (imeResetHost) {
             window.requestFeature(android.view.Window.FEATURE_NO_TITLE)

@@ -383,21 +383,34 @@ class ClipLiveRefreshTest {
         }
     }
     @Test
-    fun clipboardWindowCapturePolicyAllowsClipboardButProtectsPinShareAndOtherPanels() {
+    fun debugAllowsClipboardCaptureButReleaseAndExclusiveSurfacesRemainSecure() {
+        // Debug: القائمة والبطاقة وشريط الخيارات قابلة للتصوير.
         assertFalse(ImeWindowSecurityPolicy.requiresSecureFlag(
-            clipboardPanelVisible = true, panelOpen = true, exclusiveOpen = false
+            clipboardPanelVisible = true, panelOpen = true, exclusiveOpen = false,
+            allowClipboardCapture = true
+        ))
+        // Release: قائمة الحافظة محمية.
+        assertTrue(ImeWindowSecurityPolicy.requiresSecureFlag(
+            clipboardPanelVisible = true, panelOpen = true, exclusiveOpen = false,
+            allowClipboardCapture = false
+        ))
+        // تبقى شاشة PIN/المشاركة محمية في Debug لأن السطح الحصري سبب مستقل للحماية.
+        assertTrue(ImeWindowSecurityPolicy.requiresSecureFlag(
+            clipboardPanelVisible = true, panelOpen = true, exclusiveOpen = true,
+            allowClipboardCapture = true
         ))
         assertTrue(ImeWindowSecurityPolicy.requiresSecureFlag(
-            clipboardPanelVisible = false, panelOpen = true, exclusiveOpen = false
+            clipboardPanelVisible = false, panelOpen = false, exclusiveOpen = true,
+            allowClipboardCapture = true
         ))
+        // اللوحات الحساسة الأخرى لا تُعامل كقائمة الحافظة حتى في Debug.
         assertTrue(ImeWindowSecurityPolicy.requiresSecureFlag(
-            clipboardPanelVisible = true, panelOpen = true, exclusiveOpen = true
-        ))
-        assertTrue(ImeWindowSecurityPolicy.requiresSecureFlag(
-            clipboardPanelVisible = false, panelOpen = false, exclusiveOpen = true
+            clipboardPanelVisible = false, panelOpen = true, exclusiveOpen = false,
+            allowClipboardCapture = true
         ))
         assertFalse(ImeWindowSecurityPolicy.requiresSecureFlag(
-            clipboardPanelVisible = false, panelOpen = false, exclusiveOpen = false
+            clipboardPanelVisible = false, panelOpen = false, exclusiveOpen = false,
+            allowClipboardCapture = false
         ))
 
         val service = read("ime/ArabicImeService.kt")
