@@ -49,6 +49,9 @@ class ClipRecentsProtectionTest {
         val handler = service.substring(handlerStart, handlerEnd)
         assertTrue(handler.contains("clipManager.pinPolicyStore.load()"))
         assertTrue(handler.contains("clipboardSectionActive"))
+        assertTrue(handler.contains("VaultImeBridge.blockAccessUntilLock(this, preserveOnFailure = true)"))
+        assertTrue(handler.contains("VaultImeBridge.lock(this)"))
+        assertTrue(handler.contains("VaultImeBridge.isAccessBlockedUntilLock(this)"))
 
         assertTrue(ClipboardPinEntryPolicy.shouldRelockOnScreenOff(ClipboardPinPolicy.AFTER_SCREEN_LOCK, true))
         assertFalse(ClipboardPinEntryPolicy.shouldRelockOnScreenOff(ClipboardPinPolicy.AFTER_SCREEN_LOCK, false))
