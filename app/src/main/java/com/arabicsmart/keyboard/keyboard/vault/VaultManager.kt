@@ -132,8 +132,11 @@ class VaultManager internal constructor(
         if (!accessBlockedUntilLock) {
             accessBlockedUntilLock = true
             sessionEpoch++
+            preserveAccessBlockOnLockFailure = preserveOnFailure
+        } else if (preserveOnFailure) {
+            // حاجز الشاشة يرقّي حاجزًا يدويًا، ولا يستطيع طلب يدوي لاحق تخفيضه.
+            preserveAccessBlockOnLockFailure = true
         }
-        preserveAccessBlockOnLockFailure = preserveOnFailure
         current.isOpen
     }
 
@@ -148,13 +151,14 @@ class VaultManager internal constructor(
     /** للقفل اليدوي فقط عند رفض التحضير؛ لا تستعمل عند فشل قفل الشاشة. */
     fun clearAccessBlockAfterRejectedManualLock(): Boolean = synchronized(sessionLock) {
         if (!accessBlockedUntilLock) return@synchronized true
+        if (preserveAccessBlockOnLockFailure) return@synchronized false
         if ((operationState != VaultOperationState.IDLE &&
                 operationState != VaultOperationState.PREPARING_LOCK) ||
             session?.isOpen != true
         ) return@synchronized false
         val preparationStillCompleting = operationState == VaultOperationState.PREPARING_LOCK
         accessBlockedUntilLock = false
-        preserveAccessBlockOnLockFailure = true
+        preserveAccessBlockOnLockFailure = false
         // أثناء callback الرفض يبقى epoch الخاص بالـlease ثابتًا حتى يعيد lock() الحالة إلى IDLE.
         if (!preparationStillCompleting) sessionEpoch++
         true

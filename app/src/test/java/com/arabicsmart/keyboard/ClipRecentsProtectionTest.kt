@@ -38,26 +38,35 @@ class ClipRecentsProtectionTest {
     }
 
     @Test
-    fun screenOffReceiverUsesThePolicyModelAndItsActiveClipboardState() {
+    fun screenOffReceiverUsesThePolicyModelWithoutDependingOnVisibleClipboardUi() {
         assertTrue(service.contains("Intent.ACTION_SCREEN_OFF"))
         assertTrue(service.contains("registerReceiver(screenOffReceiver, filter, Context.RECEIVER_NOT_EXPORTED)"))
         assertTrue(service.contains("unregisterReceiver(screenOffReceiver)"))
         assertTrue(service.contains("ClipboardPinEntryPolicy.shouldRelockOnScreenOff("))
+
         val handlerStart = service.indexOf("private fun handleSystemScreenOff()")
         val handlerEnd = service.indexOf("private fun closeExclusiveAndSync()", handlerStart)
         assertTrue(handlerStart >= 0 && handlerEnd > handlerStart)
         val handler = service.substring(handlerStart, handlerEnd)
+
         assertTrue(handler.contains("clipManager.pinPolicyStore.load()"))
-        assertTrue(handler.contains("clipboardSectionActive"))
+        assertFalse(handler.contains("clipboardSectionActive"))
         assertTrue(handler.contains("VaultImeBridge.blockAccessUntilLock(this, preserveOnFailure = true)"))
+        assertTrue(handler.contains("hideClipboardForLock()"))
         assertTrue(handler.contains("VaultImeBridge.lock(this)"))
         assertTrue(handler.contains("VaultImeBridge.isAccessBlockedUntilLock(this)"))
 
-        assertTrue(ClipboardPinEntryPolicy.shouldRelockOnScreenOff(ClipboardPinPolicy.AFTER_SCREEN_LOCK, true))
-        assertFalse(ClipboardPinEntryPolicy.shouldRelockOnScreenOff(ClipboardPinPolicy.AFTER_SCREEN_LOCK, false))
-        assertFalse(ClipboardPinEntryPolicy.shouldRelockOnScreenOff(ClipboardPinPolicy.ONE_TIME, true))
-        assertFalse(ClipboardPinEntryPolicy.shouldRelockOnScreenOff(ClipboardPinPolicy.EVERY_ENTRY, true))
-        assertFalse(ClipboardPinEntryPolicy.shouldRelockOnScreenOff(null, true))
+        val barrierIndex = handler.indexOf("VaultImeBridge.blockAccessUntilLock(this, preserveOnFailure = true)")
+        val hideIndex = handler.indexOf("hideClipboardForLock()")
+        val lockIndex = handler.indexOf("VaultImeBridge.lock(this)")
+        assertTrue(barrierIndex >= 0)
+        assertTrue(hideIndex > barrierIndex)
+        assertTrue(lockIndex > hideIndex)
+
+        assertTrue(ClipboardPinEntryPolicy.shouldRelockOnScreenOff(ClipboardPinPolicy.AFTER_SCREEN_LOCK))
+        assertFalse(ClipboardPinEntryPolicy.shouldRelockOnScreenOff(ClipboardPinPolicy.ONE_TIME))
+        assertFalse(ClipboardPinEntryPolicy.shouldRelockOnScreenOff(ClipboardPinPolicy.EVERY_ENTRY))
+        assertFalse(ClipboardPinEntryPolicy.shouldRelockOnScreenOff(null))
     }
 
     @Test

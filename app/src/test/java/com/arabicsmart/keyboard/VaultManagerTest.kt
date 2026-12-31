@@ -1924,12 +1924,34 @@ class VaultManagerTest {
         val manager = env.manager()
         assertTrue(env.setup(manager).ok)
         val session = manager.currentSession()!!
-        assertTrue(manager.blockAccessUntilLock())
+        assertTrue(manager.blockAccessUntilLock(preserveOnFailure = false))
         assertNull(manager.currentSession())
         assertTrue(manager.clearAccessBlockAfterRejectedManualLock())
         assertFalse(manager.isAccessBlockedUntilLock())
         assertSame(session, manager.currentSession())
     }
+
+
+    @Test
+    fun screenLockBarrierUpgradeCannotBeClearedByManualLockRejection() {
+        val env = Env()
+        val manager = env.manager()
+        assertTrue(env.setup(manager).ok)
+        val session = manager.currentSession()!!
+        assertTrue(manager.blockAccessUntilLock(preserveOnFailure = false))
+        assertTrue(manager.isAccessBlockedUntilLock())
+        assertNull(manager.currentSession())
+
+        // حدث قفل الشاشة يرقّي حاجز القفل اليدوي إلى حاجز لا يجوز تحريره عند الفشل.
+        assertTrue(manager.blockAccessUntilLock(preserveOnFailure = true))
+        // لا يستطيع طلب يدوي لاحق تخفيض حماية حاجز الشاشة.
+        assertTrue(manager.blockAccessUntilLock(preserveOnFailure = false))
+        assertFalse(manager.clearAccessBlockAfterRejectedManualLock())
+        assertTrue(manager.isAccessBlockedUntilLock())
+        assertNull(manager.currentSession())
+        assertTrue(session.isOpen)
+    }
+
 
 
     @Test

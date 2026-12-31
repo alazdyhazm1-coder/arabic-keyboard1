@@ -89,6 +89,6 @@ object ClipboardPinEntryPolicy {
         VaultPhase.FAULT -> ClipboardPinEntryAction.DENY
     }
 
-    fun shouldRelockOnScreenOff(policy: ClipboardPinPolicy?, clipboardSectionActive: Boolean): Boolean =
-        clipboardSectionActive && policy == ClipboardPinPolicy.AFTER_SCREEN_LOCK
+    fun shouldRelockOnScreenOff(policy: ClipboardPinPolicy?): Boolean =
+        policy == ClipboardPinPolicy.AFTER_SCREEN_LOCK
 }

@@ -61,21 +61,10 @@ class ClipboardPinEntryPolicyTest {
     }
 
     @Test
-    fun screenOffRelocksOnlyWhenTheScreenLockPolicyAndClipboardSessionAreActive() {
-        assertEquals(false, ClipboardPinEntryPolicy.shouldRelockOnScreenOff(ClipboardPinPolicy.ONE_TIME, true))
-        assertEquals(false, ClipboardPinEntryPolicy.shouldRelockOnScreenOff(ClipboardPinPolicy.EVERY_ENTRY, true))
-        assertEquals(false, ClipboardPinEntryPolicy.shouldRelockOnScreenOff(ClipboardPinPolicy.AFTER_SCREEN_LOCK, false))
-        assertEquals(true, ClipboardPinEntryPolicy.shouldRelockOnScreenOff(ClipboardPinPolicy.AFTER_SCREEN_LOCK, true))
-        assertEquals(false, ClipboardPinEntryPolicy.shouldRelockOnScreenOff(null, true))
+    fun screenOffRelocksOnlyForAfterScreenLockPolicy() {
+        assertEquals(true, ClipboardPinEntryPolicy.shouldRelockOnScreenOff(ClipboardPinPolicy.AFTER_SCREEN_LOCK))
+        assertEquals(false, ClipboardPinEntryPolicy.shouldRelockOnScreenOff(ClipboardPinPolicy.ONE_TIME))
+        assertEquals(false, ClipboardPinEntryPolicy.shouldRelockOnScreenOff(ClipboardPinPolicy.EVERY_ENTRY))
+        assertEquals(false, ClipboardPinEntryPolicy.shouldRelockOnScreenOff(null))
     }
-
-    @Test
-    fun screenOffRelocksOnlyWhenPolicyAndClipboardSectionAreActive() {
-        assertEquals(false, ClipboardPinEntryPolicy.shouldRelockOnScreenOff(ClipboardPinPolicy.ONE_TIME, true))
-        assertEquals(false, ClipboardPinEntryPolicy.shouldRelockOnScreenOff(ClipboardPinPolicy.EVERY_ENTRY, true))
-        assertEquals(false, ClipboardPinEntryPolicy.shouldRelockOnScreenOff(ClipboardPinPolicy.AFTER_SCREEN_LOCK, false))
-        assertEquals(true, ClipboardPinEntryPolicy.shouldRelockOnScreenOff(ClipboardPinPolicy.AFTER_SCREEN_LOCK, true))
-        assertEquals(false, ClipboardPinEntryPolicy.shouldRelockOnScreenOff(null, true))
-    }
-
 }

@@ -384,11 +384,7 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
 
     private fun handleSystemScreenOff() {
         if (serviceDestroyed) return
-        if (!ClipboardPinEntryPolicy.shouldRelockOnScreenOff(
-                clipManager.pinPolicyStore.load(),
-                clipboardSectionActive
-            )
-        ) return
+        if (!ClipboardPinEntryPolicy.shouldRelockOnScreenOff(clipManager.pinPolicyStore.load())) return
         if (!VaultImeBridge.blockAccessUntilLock(this, preserveOnFailure = true)) return
 
         entryPinSatisfiedForRequest = false
