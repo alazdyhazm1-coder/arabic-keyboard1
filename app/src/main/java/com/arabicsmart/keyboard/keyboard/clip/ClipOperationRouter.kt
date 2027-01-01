@@ -412,7 +412,10 @@ internal class ClipOperationRouter(
         val meta = storage.get(id) ?: return
 
         if (meta.storageState != StorageState.PENDING) {
-            secure.delete(id, gate.session())
+            val session = if (gate.encryptionStarted()) {
+                gate.session() ?: throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NO_SESSION)
+            } else gate.session()
+            secure.delete(id, session)
         }
     }
 
@@ -423,8 +426,10 @@ internal class ClipOperationRouter(
 
         // PENDING تتولاه المصالحة وحدها: لا يدخل في أي حذف عادي أو جماعي.
         val eligible = ids.distinct().filter { storage.get(it)?.storageState != StorageState.PENDING }
-
-        return secure.deleteMany(eligible, gate.session())
+        val session = if (gate.encryptionStarted()) {
+            gate.session() ?: throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NO_SESSION)
+        } else gate.session()
+        return secure.deleteMany(eligible, session)
     }
 
     override fun deleteManyIds(ids: Collection<Long>): List<Long> = deleteManyReport(ids).deleted
@@ -447,7 +452,10 @@ internal class ClipOperationRouter(
         }
 
         // تُقرأ الصفوف وتحذف داخل حد السلطة نفسه، ولا تُفقد صفوف أُنشئت بالتزامن.
-        secure.clearAll(gate.session())
+        val session = if (gate.encryptionStarted()) {
+            gate.session() ?: throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NO_SESSION)
+        } else gate.session()
+        secure.clearAll(session)
     }
 
     // ---------------- الصيانة ----------------
