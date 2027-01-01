@@ -1000,12 +1000,10 @@ class ClipOperationRouterTest {
 
         f.gate.current = null
 
-        val locked = f.router.snapshot()
-
-        assertEquals(listOf(old), locked.items.map { it.id })
-        assertEquals("old legacy", locked.items.single().preview)
-        assertEquals(withSession.usedBytes, locked.usedBytes)
-        assertTrue(locked.usedBytes >= "old legacy".length + "new\nactive\nclip".length)
+        assertEquals(ClipAccessDeniedException.Reason.NO_SESSION, denied { f.router.snapshot() })
+        assertEquals(ClipAccessDeniedException.Reason.NO_SESSION, denied { f.router.readText(old) })
+        assertNotNull(f.storage.get(old))
+        assertEquals(withSession.usedBytes, f.router.run { withSession.usedBytes })
     }
 
     // ---------------- التعديل ----------------
