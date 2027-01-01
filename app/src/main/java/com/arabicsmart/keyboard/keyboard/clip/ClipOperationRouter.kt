@@ -61,7 +61,7 @@ internal class ClipOperationRouter(
             gate.session() ?: throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NO_SESSION)
         } else gate.session()
         val firstLegacy = storage.allIncludingHidden().firstOrNull {
-            it.storageState == StorageState.LEGACY_PLAINTEXT
+            it.storageState == StorageState.LEGACY_PLAINTEXT && !it.locked
         }
         val readSnapshot = {
             val shown = ArrayList<ClipMeta>()
@@ -505,5 +505,12 @@ internal class ClipOperationRouter(
     override fun compactAfterMigration(): ClipMigrationCompactionReport? =
         secure.compactAfterMigration()
 
-    override fun backfillPreviewTails(): Int = legacy.backfillPreviewTails()
+    override fun backfillPreviewTails(): Int {
+        if (!gate.encryptionStarted()) return legacy.backfillPreviewTails()
+        val session = gate.session() ?: return 0
+        val candidate = storage.allIncludingHidden().firstOrNull {
+            it.storageState == StorageState.LEGACY_PLAINTEXT && !it.locked && it.previewTail == null
+        } ?: return 0
+        return secure.withAccess(candidate, session) { legacy.backfillPreviewTails() }
+    }
 }
