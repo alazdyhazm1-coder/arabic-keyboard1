@@ -35,7 +35,10 @@ internal class ClipOperationRouter(
         clipId: Long,
         operation: ClipAccessOperation
     ): ClipOperationStart {
-        return secure.beginAuthorizedOperation(clipId, operation, gate.session())
+        val session = if (gate.encryptionStarted()) {
+            gate.session() ?: throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NO_SESSION)
+        } else null
+        return secure.beginAuthorizedOperation(clipId, operation, session)
     }
 
     override fun <T> withAuthorizedEffect(
@@ -46,49 +49,52 @@ internal class ClipOperationRouter(
     ): T = secure.withAuthorizedEffect(context, clipId, operation, block)
 
     /** true ما لم يوجد أي صف بحالة أو تنسيق غير «قديم صريح»: يبقى السلوك السابق حرفيًا. */
-    private fun legacyOnly(): Boolean = !ClipReconcilerV3.hasV3Rows(storage.allIncludingHidden())
+    private fun legacyOnly(): Boolean =
+        !gate.encryptionStarted() && !ClipReconcilerV3.hasV3Rows(storage.allIncludingHidden())
 
     // ---------------- العرض ----------------
 
     override fun snapshot(): ClipSnapshot {
-        if (legacyOnly()) {
-            return legacy.snapshot()
+        if (legacyOnly()) return legacy.snapshot()
+
+        val session = if (gate.encryptionStarted()) {
+            gate.session() ?: throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NO_SESSION)
+        } else gate.session()
+        val firstLegacy = storage.allIncludingHidden().firstOrNull {
+            it.storageState == StorageState.LEGACY_PLAINTEXT
         }
-
-        val session = gate.session()
-        val shown = ArrayList<ClipMeta>()
-
-        for (view in secure.list(session)) {
-            val meta = view.meta
-
-            if (meta.storageState == StorageState.PENDING) {
-                continue
-            }
-
-            when (view.status) {
-                SecureClipView.Status.VISIBLE -> shown.add(withPlain(view.meta, view.content))
-                SecureClipView.Status.HIDDEN_LOCKED -> shown.add(
-                    meta.copy(
-                        locked = true,
-                        preview = "",
-                        previewTail = "",
-                        lineCount = 0,
-                        charCount = 0,
-                        byteCount = 0L
+        val readSnapshot = {
+            val shown = ArrayList<ClipMeta>()
+            for (view in secure.list(session)) {
+                val meta = view.meta
+                if (meta.storageState == StorageState.PENDING) continue
+                when (view.status) {
+                    SecureClipView.Status.VISIBLE -> shown.add(withPlain(view.meta, view.content))
+                    SecureClipView.Status.HIDDEN_LOCKED -> shown.add(
+                        meta.copy(
+                            locked = true,
+                            preview = "",
+                            previewTail = "",
+                            lineCount = 0,
+                            charCount = 0,
+                            byteCount = 0L
+                        )
                     )
-                )
-                SecureClipView.Status.HIDDEN_NO_SESSION,
-                SecureClipView.Status.UNREADABLE -> Unit
+                    SecureClipView.Status.HIDDEN_NO_SESSION,
+                    SecureClipView.Status.UNREADABLE -> Unit
+                }
             }
+            ClipSnapshot(
+                items = ClipOrdering.display(shown),
+                pinnedCount = shown.count { it.pinned },
+                usedBytes = secure.usedBytesTotal(),
+                extraBytes = legacyBodies.extraBytes(),
+                recentId = ClipOrdering.recentId(shown)
+            )
         }
-
-        return ClipSnapshot(
-            items = ClipOrdering.display(shown),
-            pinnedCount = shown.count { it.pinned },
-            usedBytes = secure.usedBytesTotal(),
-            extraBytes = legacyBodies.extraBytes(),
-            recentId = ClipOrdering.recentId(shown)
-        )
+        return if (gate.encryptionStarted() && firstLegacy != null) {
+            secure.withAccess(firstLegacy, session, readSnapshot)
+        } else readSnapshot()
     }
 
     /** ACTIVE: البيانات المفكوكة مكان الأعمدة الصريحة المفرَّغة؛ غير ذلك كما هو. */
@@ -110,7 +116,13 @@ internal class ClipOperationRouter(
         val meta = storage.get(id) ?: return null
 
         return when (meta.storageState) {
-            StorageState.LEGACY_PLAINTEXT -> meta
+            StorageState.LEGACY_PLAINTEXT -> {
+                if (!gate.encryptionStarted()) meta else {
+                    val session = gate.session()
+                        ?: throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NO_SESSION)
+                    secure.withAccess(meta, session) { meta }
+                }
+            }
 
             StorageState.ACTIVE -> {
                 val view = secure.view(id, gate.session()) ?: return null
@@ -137,7 +149,13 @@ internal class ClipOperationRouter(
         val meta = storage.get(id) ?: return null
 
         return when (meta.storageState) {
-            StorageState.LEGACY_PLAINTEXT -> legacy.readText(id)
+            StorageState.LEGACY_PLAINTEXT -> {
+                if (!gate.encryptionStarted()) legacy.readText(id) else {
+                    val session = gate.session()
+                        ?: throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NO_SESSION)
+                    secure.withAccess(meta, session) { legacy.readText(id) }
+                }
+            }
             StorageState.ACTIVE -> secure.readText(id, gate.session())
             StorageState.PENDING ->
                 throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NOT_READY)
@@ -149,7 +167,20 @@ internal class ClipOperationRouter(
         val meta = storage.get(id) ?: return null
 
         return when (meta.storageState) {
-            StorageState.LEGACY_PLAINTEXT -> legacy.openBody(id)
+            StorageState.LEGACY_PLAINTEXT -> {
+                if (!gate.encryptionStarted()) legacy.openBody(id) else {
+                    val session = gate.session()
+                        ?: throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NO_SESSION)
+                    val source = secure.withAccess(meta, session) { legacy.openBody(id) } ?: return null
+                    object : ClipByteSource {
+                        override val length: Long
+                            get() = secure.withAccess(meta, session) { source.length }
+                        override fun read(position: Long, buffer: ByteArray, offset: Int, count: Int): Int =
+                            secure.withAccess(meta, session) { source.read(position, buffer, offset, count) }
+                        override fun close() = source.close()
+                    }
+                }
+            }
             StorageState.ACTIVE -> secure.openBody(id, gate.session())
             StorageState.PENDING ->
                 throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NOT_READY)
@@ -193,7 +224,7 @@ internal class ClipOperationRouter(
 
         return when (meta.storageState) {
             StorageState.LEGACY_PLAINTEXT ->
-                if (gate.encryptionStarted()) updateLegacyAfterStart(id, text) else legacy.updateText(id, text)
+                if (gate.encryptionStarted()) updateLegacyAfterStart(meta, text) else legacy.updateText(id, text)
 
             StorageState.ACTIVE -> updateActive(id, text)
 
@@ -202,37 +233,23 @@ internal class ClipOperationRouter(
     }
 
     /** مقطع قديم بعد تهيئة الخزنة: لا تعديل نصي؛ يُرحَّل هذا المقطع وحده ثم يُعدَّل مشفرًا. */
-    private fun updateLegacyAfterStart(id: Long, text: String): UpdateResult {
+    private fun updateLegacyAfterStart(meta: ClipMeta, text: String): UpdateResult {
         val stats = ClipLimits.statsOf(text)
-
-        ClipLimits.checkPerClip(stats)?.let {
-            return UpdateResult.Rejected(it)
+        ClipLimits.checkPerClip(stats)?.let { return UpdateResult.Rejected(it) }
+        val session = gate.session()
+            ?: throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NO_SESSION)
+        return secure.withAccess(meta, session) {
+            val stored = legacy.readText(meta.id) ?: return@withAccess UpdateResult.Failed
+            if (stored == text) return@withAccess UpdateResult.Updated(meta.id)
+            when (val migrated = secure.migrateOne(meta.id, session)) {
+                is MigrateResult.Migrated -> Unit
+                is MigrateResult.Rejected -> return@withAccess UpdateResult.Rejected(migrated.violation)
+                is MigrateResult.Denied -> return@withAccess UpdateResult.Denied(migrated.reason)
+                is MigrateResult.NotMigratable -> return@withAccess UpdateResult.Failed
+                is MigrateResult.Failed -> return@withAccess UpdateResult.Failed
+            }
+            updateActive(meta.id, text)
         }
-
-        val stored: String? = try {
-            legacy.readText(id)
-        } catch (e: Exception) {
-            null
-        }
-
-        if (stored == null) {
-            return UpdateResult.Failed
-        }
-
-        if (stored == text) {
-            // مطابق للمحفوظ: لا ترحيل ولا كتابة ولا تسجيل إجراء (دلالة ClipRepository.updateText).
-            return UpdateResult.Updated(id)
-        }
-
-        when (val migrated = secure.migrateOne(id, gate.session())) {
-            is MigrateResult.Migrated -> Unit
-            is MigrateResult.Rejected -> return UpdateResult.Rejected(migrated.violation)
-            is MigrateResult.Denied -> return UpdateResult.Denied(migrated.reason)
-            is MigrateResult.NotMigratable -> return UpdateResult.Failed
-            is MigrateResult.Failed -> return UpdateResult.Failed
-        }
-
-        return updateActive(id, text)
     }
 
     private fun updateActive(id: Long, text: String): UpdateResult =
@@ -355,7 +372,14 @@ internal class ClipOperationRouter(
             } catch (e: ClipAccessDeniedException) {
                 false
             }
-            else -> operation() // LEGACY يبقى قابلًا للإدارة وفق تفويضه الفردي القديم.
+            StorageState.LEGACY_PLAINTEXT -> if (!gate.encryptionStarted()) operation() else try {
+                val session = gate.session()
+                    ?: throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NO_SESSION)
+                secure.withAccess(meta, session, operation)
+            } catch (_: ClipAccessDeniedException) {
+                false
+            }
+            else -> false
         }
     }
 

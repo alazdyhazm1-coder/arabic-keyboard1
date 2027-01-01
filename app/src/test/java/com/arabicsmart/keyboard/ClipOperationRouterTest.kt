@@ -1710,4 +1710,82 @@ class ClipOperationRouterTest {
         assertEquals(StorageState.ACTIVE, f.storage.get(id)!!.storageState)
         assertEquals("interrupted create", f.router.readText(id))
     }
+
+    @Test
+    fun initializedVaultHidesLegacySnapshotAndRejectsLegacyReadsWithoutSession() {
+        val f = Fixture()
+        val id = f.legacyClip("legacy-session-secret")
+        f.start(withSession = false)
+        assertEquals(ClipAccessDeniedException.Reason.NO_SESSION, denied { f.router.snapshot() })
+        assertEquals(ClipAccessDeniedException.Reason.NO_SESSION, denied { f.router.meta(id) })
+        assertEquals(ClipAccessDeniedException.Reason.NO_SESSION, denied { f.router.readText(id) })
+        assertEquals(StorageState.LEGACY_PLAINTEXT, f.storage.get(id)!!.storageState)
+    }
+
+    @Test
+    fun mixedSnapshotDoesNotExposeLegacyRowsWhenVaultSessionIsGone() {
+        val f = Fixture()
+        val legacyId = f.legacyClip("legacy-mixed-secret")
+        f.start()
+        saved(f.router.saveFromEditor("active-mixed-secret"))
+        f.gate.current = null
+        assertEquals(ClipAccessDeniedException.Reason.NO_SESSION, denied { f.router.snapshot() })
+        assertNotNull(f.storage.get(legacyId))
+    }
+
+    @Test
+    fun legacyBodySourceRechecksTheOriginalSessionBeforeEveryRead() {
+        val f = Fixture()
+        val id = f.legacyClip("legacy-body-secret")
+        f.start()
+        val source = f.router.openBody(id)!!
+        val buffer = ByteArray(4)
+        assertTrue(source.length > 0L)
+        f.gate.current = null
+        assertEquals(ClipAccessDeniedException.Reason.NO_SESSION, denied {
+            source.read(0L, buffer, 0, buffer.size)
+        })
+        source.close()
+    }
+
+    @Test
+    fun legacyMutationsAndDeletesAreRejectedWithoutSessionAndRecoverWithANewSession() {
+        val f = Fixture()
+        val id = f.legacyClip("legacy-mutation-secret")
+        f.start()
+        val original = f.storage.get(id)!!
+        f.gate.current = null
+        assertFalse(f.router.setPinned(id, true))
+        assertFalse(f.router.setPinned(id, false))
+        assertFalse(f.router.recordAction(id, ClipAction.SHARE))
+        assertEquals(ClipAccessDeniedException.Reason.NO_SESSION, denied { f.router.delete(id) })
+        assertTrue(f.router.deleteManyIds(listOf(id)).isEmpty())
+        assertTrue(f.router.deleteUnpinnedIds().isEmpty())
+        f.router.clearAll()
+        val unchanged = f.storage.get(id)!!
+        assertEquals(original.pinned, unchanged.pinned)
+        assertEquals(original.pinPos, unchanged.pinPos)
+        assertEquals(original.lastAction, unchanged.lastAction)
+        assertEquals(original.lastActionAt, unchanged.lastActionAt)
+        assertNotNull(f.storage.get(id))
+        f.gate.current = session
+        assertEquals("legacy-mutation-secret", f.router.readText(id))
+        assertTrue(f.router.setPinned(id, true))
+        assertTrue(f.router.recordAction(id, ClipAction.SHARE))
+    }
+
+    @Test
+    fun legacyPasteTicketCannotRunAfterItsVaultSessionIsReplaced() {
+        val f = Fixture()
+        val id = f.legacyClip("legacy-ticket-secret")
+        f.start()
+        val issued = issued(f.router.beginAuthorizedOperation(id, ClipAccessOperation.PASTE))
+        var effects = 0
+        f.gate.current = null
+        assertEquals(ClipAccessDeniedException.Reason.NO_SESSION, denied {
+            f.router.withAuthorizedEffect(issued.context, id, ClipAccessOperation.PASTE) { effects++ }
+        })
+        assertEquals(0, effects)
+    }
+
 }

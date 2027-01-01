@@ -58,6 +58,7 @@ class ClipboardPanel(
         fun onUnlock(id: Long)
         fun onLockSettings() = Unit
         fun onGlobalLock() = Unit
+        fun isClipboardAccessValid(): Boolean = true
     }
 
     /** جذر اللوحة: يبطل نص البطاقة عند إخفائها خلف شاشة PIN ويعيد قراءة الحالة عند عودتها. */
@@ -126,20 +127,7 @@ class ClipboardPanel(
     }
 
     /** لا تبقى بطاقة/معاينة/تحديد قديم ظاهرًا بعد القفل، حتى قبل اكتمال إعادة تحميل القائمة. */
-    private val vaultLockListener: () -> Unit = {
-        reloadGate.next()
-        reloadRequested = false
-
-        closeOptions()
-        closeConfirm()
-        selected.clear()
-        for (index in 0 until listView.childCount) {
-            clearRenderedText(listView.getChildAt(index))
-        }
-        items = emptyList()
-        adapter.notifyDataSetChanged()
-        refreshChrome()
-    }
+    private val vaultLockListener: () -> Unit = { clearClipboardProjection() }
 
     private lateinit var manageButton: ImageView
     private lateinit var infoButton: ImageView
@@ -193,6 +181,22 @@ class ClipboardPanel(
         cardBody?.text = ""
         cardHint?.text = ""
         cardHint?.visibility = View.GONE
+    }
+
+    /** Clears all rendered clipboard data and invalidates pending reload/body callbacks. */
+    private fun clearClipboardProjection() {
+        reloadGate.next()
+        reloadRequested = false
+        closeOptions()
+        closeConfirm()
+        selected.clear()
+        invalidateCardText()
+        recentId = null
+        items = emptyList()
+        for (index in 0 until listView.childCount) clearRenderedText(listView.getChildAt(index))
+        applySnapshot(ClipSnapshot(emptyList(), 0, 0L, 0L, null))
+        adapter.notifyDataSetChanged()
+        refreshChrome()
     }
 
     /** يفصل المستمعات والطبقات عند انتقال الخدمة من القائمة إلى شاشة أخرى. */
@@ -625,29 +629,38 @@ class ClipboardPanel(
 
     private fun scheduleReload() {
         if (disposed || reloadDispatchPending || reloadInFlight || !reloadRequested) return
+        if (!callbacks.isClipboardAccessValid()) {
+            clearClipboardProjection()
+            return
+        }
         reloadDispatchPending = true
         main.post {
             reloadDispatchPending = false
             if (disposed || !reloadRequested) return@post
-
+            if (!callbacks.isClipboardAccessValid()) {
+                clearClipboardProjection()
+                return@post
+            }
             reloadRequested = false
             reloadInFlight = true
             val token = reloadGate.next()
             manager.run({ it.snapshot() }) { snapshot ->
                 reloadInFlight = false
-                if (!disposed && reloadGate.isCurrent(token) && snapshot != null) {
-                    val first = listView.getChildAt(0)
-                    val atTop = listView.firstVisiblePosition == 0 &&
-                        (first == null || first.top >= listView.paddingTop)
-
-                    items = snapshot.items
-                    selected.retainAll(items.filterNot { isAccessProtected(it) }.map { it.id }.toSet())
-                    applySnapshot(snapshot)
-                    refreshChrome()
-                    adapter.notifyDataSetChanged()
-
-                    if (atTop) listView.setSelection(0)
-                    refreshOptionsState()
+                if (!disposed && reloadGate.isCurrent(token)) {
+                    if (!callbacks.isClipboardAccessValid()) {
+                        clearClipboardProjection()
+                    } else if (snapshot != null) {
+                        val first = listView.getChildAt(0)
+                        val atTop = listView.firstVisiblePosition == 0 &&
+                            (first == null || first.top >= listView.paddingTop)
+                        items = snapshot.items
+                        selected.retainAll(items.filterNot { isAccessProtected(it) }.map { it.id }.toSet())
+                        applySnapshot(snapshot)
+                        refreshChrome()
+                        adapter.notifyDataSetChanged()
+                        if (atTop) listView.setSelection(0)
+                        refreshOptionsState()
+                    }
                 }
                 if (!disposed && reloadRequested) scheduleReload()
             }

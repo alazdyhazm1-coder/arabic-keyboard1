@@ -392,10 +392,15 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
     private fun handleSystemScreenOff() {
         if (serviceDestroyed) return
         if (!ClipboardPinEntryPolicy.shouldRelockOnScreenOff(clipManager.pinPolicyStore.load())) return
-        if (!VaultImeBridge.blockAccessUntilLock(this, preserveOnFailure = true)) return
 
+        val accessBlocked = VaultImeBridge.blockAccessUntilLock(this, preserveOnFailure = true)
         entryPinSatisfiedForRequest = false
+        invalidateClipboardAccessRequest()
         hideClipboardForLock()
+        if (!accessBlocked) {
+            setStatus("تعذر إنشاء حاجز الوصول بعد قفل الشاشة؛ بقيت الحافظة مخفية ولم يبدأ القفل.", true)
+            return
+        }
         if (lockRetryInProgress) return
         lockRetryInProgress = true
         VaultImeBridge.lock(this) { outcome ->
@@ -1437,6 +1442,10 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
             { view.currentTheme() },
             clipManager,
             object : ClipboardPanel.Callbacks {
+                override fun isClipboardAccessValid(): Boolean =
+                    VaultImeBridge.isUnlocked(this@ArabicImeService) &&
+                        !VaultImeBridge.isAccessBlockedUntilLock(this@ArabicImeService)
+
                 override fun onBack() {
                     closeClipPanels()
                 }

@@ -440,4 +440,54 @@ class ClipAccessAuthorityTest {
     }
 
 
+
+    @Test
+    fun legacyTicketWithoutSessionKeepsPreInitializationCompatibility() {
+        val rows = HashMap<Long, ClipMeta>()
+        val authority = ClipAccessAuthority({ 1_000L }, null) { rows[it] }
+        val ticket = issue(rows, authority, meta(state = StorageState.LEGACY_PLAINTEXT), ClipAccessOperation.PASTE)
+        var effects = 0
+        authority.withAuthorizedEffect(ticket, 7L, ClipAccessOperation.PASTE) { effects++ }
+        assertEquals(1, effects)
+        assertEquals(null, ticket.vaultToken)
+    }
+
+    @Test
+    fun legacyTicketCapturesOnlySessionTokenAndRejectsClosedOrReplacedSessionBeforeEffect() {
+        val guard = FakeVaultGuard()
+        val rows = HashMap<Long, ClipMeta>()
+        val authority = ClipAccessAuthority({ 1_000L }, guard) { rows[it] }
+        val first = session()
+        guard.install(first)
+        val ticket = issue(rows, authority, meta(state = StorageState.LEGACY_PLAINTEXT), ClipAccessOperation.PASTE, first)
+        assertNotNull(ticket.vaultToken)
+        assertFalse(ticket.javaClass.declaredFields.any { VaultSession::class.java.isAssignableFrom(it.type) })
+        var effects = 0
+        first.close()
+        denied { authority.withAuthorizedEffect(ticket, 7L, ClipAccessOperation.PASTE) { effects++ } }
+        assertEquals(0, effects)
+        val replacement = session()
+        guard.install(replacement)
+        denied { authority.withAuthorizedEffect(ticket, 7L, ClipAccessOperation.PASTE) { effects++ } }
+        assertEquals(0, effects)
+        replacement.close()
+    }
+
+    @Test
+    fun withAccessProtectsLegacyOnlyCollectionsWhenASessionIsSupplied() {
+        val guard = FakeVaultGuard()
+        val rows = HashMap<Long, ClipMeta>()
+        val authority = ClipAccessAuthority({ 1_000L }, guard) { rows[it] }
+        val active = session()
+        guard.install(active)
+        val legacy = meta(state = StorageState.LEGACY_PLAINTEXT)
+        rows[legacy.id] = legacy
+        var effects = 0
+        authority.withAccess(listOf(legacy), active) { effects++ }
+        assertEquals(1, effects)
+        guard.install(null)
+        denied { authority.withAccess(listOf(legacy), active) { effects++ } }
+        assertEquals(1, effects)
+    }
+
 }

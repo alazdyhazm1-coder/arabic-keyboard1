@@ -273,7 +273,9 @@ class ClipAccessAuthority internal constructor(
     ): ClipAccessTicket? {
         val meta = metadataLookup?.invoke(clipId) ?: return null
         requireAccess(meta, session)
-        val token = if (meta.storageState == StorageState.ACTIVE) {
+        val token = if (meta.storageState == StorageState.ACTIVE ||
+            (meta.storageState == StorageState.LEGACY_PLAINTEXT && session != null)
+        ) {
             captureCurrent(session ?: throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NO_SESSION))
         } else null
         return IssuedTicket(identity, meta.id, operation, meta.storageState, meta.locked, token, generationOf(meta.id))
@@ -301,7 +303,15 @@ class ClipAccessAuthority internal constructor(
                 (vaultGuard ?: throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NO_SESSION))
                     .withCurrent(token, requireOpenSession = true, block = block)
             }
-            StorageState.LEGACY_PLAINTEXT -> block()
+            StorageState.LEGACY_PLAINTEXT -> {
+                val token = issued.vaultToken
+                if (token == null) {
+                    block() // Unbound legacy tickets are retained only for the pre-vault path.
+                } else {
+                    (vaultGuard ?: throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NO_SESSION))
+                        .withCurrent(token, requireOpenSession = true, block = block)
+                }
+            }
             else -> throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NOT_READY)
         }
     }
@@ -319,6 +329,7 @@ class ClipAccessAuthority internal constructor(
                 if (meta.locked) {
                     throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NO_GRANT, "locked legacy clip is unavailable")
                 }
+                if (session != null) captureCurrent(session)
             }
             else -> throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NOT_READY)
         }
@@ -331,7 +342,9 @@ class ClipAccessAuthority internal constructor(
     fun <T> withAccess(metas: Collection<ClipMeta>, session: VaultSession?, block: () -> T): T =
         synchronized(this) {
             metas.forEach { requireAccess(it, session) }
-            if (metas.any { it.storageState == StorageState.ACTIVE }) {
+            if (metas.any { it.storageState == StorageState.ACTIVE } ||
+                (session != null && metas.any { it.storageState == StorageState.LEGACY_PLAINTEXT })
+            ) {
                 val current = session ?: throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NO_SESSION)
                 val token = captureCurrent(current)
                 (vaultGuard ?: throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NO_SESSION))
