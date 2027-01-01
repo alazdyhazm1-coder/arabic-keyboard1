@@ -1759,9 +1759,15 @@ class ClipOperationRouterTest {
         assertFalse(f.router.setPinned(id, false))
         assertFalse(f.router.recordAction(id, ClipAction.SHARE))
         assertEquals(ClipAccessDeniedException.Reason.NO_SESSION, denied { f.router.delete(id) })
-        assertTrue(f.router.deleteManyIds(listOf(id)).isEmpty())
-        assertTrue(f.router.deleteUnpinnedIds().isEmpty())
-        f.router.clearAll()
+        assertEquals(ClipAccessDeniedException.Reason.NO_SESSION, denied {
+            f.router.deleteManyIds(listOf(id))
+        })
+        assertEquals(ClipAccessDeniedException.Reason.NO_SESSION, denied {
+            f.router.deleteUnpinnedIds()
+        })
+        assertEquals(ClipAccessDeniedException.Reason.NO_SESSION, denied {
+            f.router.clearAll()
+        })
         val unchanged = f.storage.get(id)!!
         assertEquals(original.pinned, unchanged.pinned)
         assertEquals(original.pinPos, unchanged.pinPos)
