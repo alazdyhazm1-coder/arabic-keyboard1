@@ -51,6 +51,9 @@ object VaultImeBridge {
     fun isAccessBlockedUntilLock(context: Context): Boolean =
         VaultManager.get(context.applicationContext).isAccessBlockedUntilLock()
 
+    fun isUnlocked(context: Context): Boolean =
+        VaultManager.get(context.applicationContext).isUnlocked()
+
     fun clearAccessBlockAfterRejectedManualLock(context: Context): Boolean =
         VaultManager.get(context.applicationContext).clearAccessBlockAfterRejectedManualLock()
 

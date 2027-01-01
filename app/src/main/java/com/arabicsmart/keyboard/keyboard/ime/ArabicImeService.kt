@@ -126,11 +126,12 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
     private var vaultPinPanel: VaultPinPanel? = null
     private var deviceAuthInProgress = false
     private sealed class PendingVaultAction {
-        object OpenClipboard : PendingVaultAction()
+        data class OpenClipboard(val token: ClipboardAccessRequestGate.Token) : PendingVaultAction()
     }
+    private val clipboardAccessRequestGate = ClipboardAccessRequestGate()
     private var pendingVaultAction: PendingVaultAction? = null
     private var entryPinSatisfiedForRequest = false
-    private var clipboardAccessCheckInFlight = false
+    private var clipboardAccessCheckInFlightFor: ClipboardAccessRequestGate.Token? = null
     private var clipboardSectionActive = false
     private var protectionActivityInFlight = false
     private var awaitingPolicySelection = false
@@ -175,9 +176,9 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
         }
         shareFlow.reset()
         shareReturn.cancel()
+        invalidateClipboardAccessRequest()
         vaultPinPanel?.dispose()
         vaultPinPanel = null
-        pendingVaultAction = null
         pendingClipPinAction = null
         clipboardSectionActive = false
         clipboardPanel?.dispose()
@@ -362,6 +363,13 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
         }
     }
 
+    private fun invalidateClipboardAccessRequest() {
+        clipboardAccessRequestGate.invalidate()
+        clipboardAccessCheckInFlightFor = null
+        pendingVaultAction = null
+        entryPinSatisfiedForRequest = false
+    }
+
     /** يُبطل محتويات الحافظة وعملياتها قبل انتظار تحضير المسودات. */
     private fun hideClipboardForLock() {
         inputToken++
@@ -371,9 +379,8 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
         shareReturn.cancel()
         vaultPinPanel?.dispose()
         vaultPinPanel = null
-        pendingVaultAction = null
+        invalidateClipboardAccessRequest()
         pendingClipPinAction = null
-        clipboardAccessCheckInFlight = false
         clipboardPanel?.dispose()
         clipboardPanel = null
         keyboardView?.closeExclusive()
@@ -470,7 +477,7 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
                 val pendingPinPanel = vaultPinPanel
                 pendingPinPanel?.dispose()
                 if (vaultPinPanel === pendingPinPanel) vaultPinPanel = null
-                pendingVaultAction = null
+                invalidateClipboardAccessRequest()
                 if (pendingPinPanel != null) closeExclusiveAndSync(pendingPinPanel.view)
                 else syncClipboardWindowSecurity()
             }
@@ -996,7 +1003,7 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
             if (activePinPanel != null) {
                 activePinPanel.dispose()
                 if (vaultPinPanel === activePinPanel) vaultPinPanel = null
-                pendingVaultAction = null
+                invalidateClipboardAccessRequest()
                 VaultImeBridge.cancelPendingReset()
                 closeExclusiveAndSync(activePinPanel.view)
             }
@@ -1028,7 +1035,7 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
         if (activePinPanel != null) keyboardView?.closeExclusive(activePinPanel.view)
         clipManager.removeDenialListener(clipDenialListener)
         clipManager.removeVaultLockListener(vaultLockListener)
-        pendingVaultAction = null
+        invalidateClipboardAccessRequest()
         pendingClipPinAction = null
         clipboardSectionActive = false
         deviceAuthInProgress = false
@@ -1072,7 +1079,7 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
             return
         }
         val keyboard = keyboardView ?: return
-        pendingVaultAction = null
+        invalidateClipboardAccessRequest()
 
         val optionsSessionToken = clipboardPanel?.optionsSessionTokenForPin(id)
         if (optionsSessionToken == null) {
@@ -1195,18 +1202,29 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
     /** لا تظهر القائمة المشفرة قبل وجود جلسة خزنة مفتوحة. العملية المعلقة هنا هي فتح الحافظة فقط. */
     private fun requestClipboardAccess() {
         pendingClipPinAction = null
-        pendingVaultAction = PendingVaultAction.OpenClipboard
+        val token = clipboardAccessRequestGate.begin()
+        pendingVaultAction = PendingVaultAction.OpenClipboard(token)
         entryPinSatisfiedForRequest = false
         continuePendingClipboardAccess()
     }
 
     private fun continuePendingClipboardAccess() {
-        if (serviceDestroyed || pendingVaultAction == null || clipboardAccessCheckInFlight || lockRetryInProgress) return
+        val request = pendingVaultAction as? PendingVaultAction.OpenClipboard ?: return
+        val token = request.token
+        if (serviceDestroyed ||
+            !clipboardAccessRequestGate.isCurrent(token) ||
+            clipboardAccessCheckInFlightFor === token ||
+            lockRetryInProgress
+        ) return
+
         if (VaultImeBridge.isAccessBlockedUntilLock(this)) {
             lockRetryInProgress = true
             VaultImeBridge.lock(this) { outcome ->
                 lockRetryInProgress = false
-                if (serviceDestroyed) return@lock
+                if (serviceDestroyed ||
+                    !clipboardAccessRequestGate.isCurrent(token) ||
+                    pendingVaultAction !== request
+                ) return@lock
                 if (outcome.ok && outcome.state.phase == VaultPhase.LOCKED &&
                     !VaultImeBridge.isAccessBlockedUntilLock(this)
                 ) continuePendingClipboardAccess()
@@ -1214,10 +1232,18 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
             }
             return
         }
-        clipboardAccessCheckInFlight = true
+
+        clipboardAccessCheckInFlightFor = token
         VaultImeBridge.refresh(this) { outcome ->
-            clipboardAccessCheckInFlight = false
-            if (serviceDestroyed || pendingVaultAction == null) return@refresh
+            if (serviceDestroyed ||
+                !clipboardAccessRequestGate.isCurrent(token) ||
+                pendingVaultAction !== request ||
+                clipboardAccessCheckInFlightFor !== token
+            ) return@refresh
+
+            if (clipboardAccessCheckInFlightFor === token) {
+                clipboardAccessCheckInFlightFor = null
+            }
             when (ClipboardPinEntryPolicy.decide(
                 outcome.state.phase,
                 clipManager.pinPolicyStore.load(),
@@ -1230,7 +1256,7 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
                 ClipboardPinEntryAction.DENY -> {
                     if (outcome.state.fault.recoverableByDeviceReset) showVaultPin(outcome, verifyCurrentSession = false)
                     else {
-                        pendingVaultAction = null
+                        invalidateClipboardAccessRequest()
                         setStatus("تعذر فتح الحافظة المحمية. راجع إعدادات الحماية.", true)
                     }
                 }
@@ -1240,7 +1266,8 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
 
     /** يبقي الإجراء معلقًا حتى اجتياز سياسة الدخول، ولا يعرض القائمة مباشرة. */
     private fun resumePendingVaultAction() {
-        if (pendingVaultAction == null) return
+        val request = pendingVaultAction as? PendingVaultAction.OpenClipboard ?: return
+        if (!clipboardAccessRequestGate.isCurrent(request.token)) return
         entryPinSatisfiedForRequest = true
         continuePendingClipboardAccess()
     }
@@ -1330,7 +1357,7 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
                     pendingClipPinAction = null
                     panel.dispose()
                     vaultPinPanel = null
-                    pendingVaultAction = null
+                    invalidateClipboardAccessRequest()
                     closeExclusiveAndSync(panel.view)
                 }
 
@@ -1398,8 +1425,9 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
     }
 
     private fun showClipList() {
-        val view = keyboardView ?: return
         if (VaultImeBridge.isAccessBlockedUntilLock(this)) return
+        if (!VaultImeBridge.isUnlocked(this)) return
+        val view = keyboardView ?: return
 
         clipboardPanel?.dispose()
         clipboardPanel = null
@@ -1463,17 +1491,15 @@ class ArabicImeService : InputMethodService(), KeyboardView.Listener {
             allowClipboardCapture = applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0
         )
         clipboardSectionActive = true
-        pendingVaultAction = null
-        clipboardAccessCheckInFlight = false
         view.showPanel(panel.view)
         syncClipboardWindowSecurity()
+        invalidateClipboardAccessRequest()
     }
 
     /** يُغلق أي لوحة حافظة (قائمة أو عارض) ويُلغي عمليات العارض الجارية. */
     private fun closeClipPanels() {
         clipboardSectionActive = false
-        pendingVaultAction = null
-        clipboardAccessCheckInFlight = false
+        invalidateClipboardAccessRequest()
         clipboardPanel?.dispose()
         clipboardPanel = null
         pendingClipPinAction = null
