@@ -1725,10 +1725,12 @@ class ClipOperationRouterTest {
         val f = Fixture()
         val id = f.legacyClip("legacy-session-secret")
         f.start(withSession = false)
-        assertEquals(ClipAccessDeniedException.Reason.NO_SESSION, denied { f.router.snapshot() })
+        val snapshot = f.router.snapshot()
+        assertTrue(snapshot.items.isEmpty())
         assertEquals(ClipAccessDeniedException.Reason.NO_SESSION, denied { f.router.meta(id) })
         assertEquals(ClipAccessDeniedException.Reason.NO_SESSION, denied { f.router.readText(id) })
         assertEquals(StorageState.LEGACY_PLAINTEXT, f.storage.get(id)!!.storageState)
+        assertEquals(listOf(f.storage.get(id)!!.bodyFile), f.legacyBodyNames())
     }
 
     @Test
@@ -1738,8 +1740,10 @@ class ClipOperationRouterTest {
         f.start()
         saved(f.router.saveFromEditor("active-mixed-secret"))
         f.gate.current = null
-        assertEquals(ClipAccessDeniedException.Reason.NO_SESSION, denied { f.router.snapshot() })
+        val snapshot = f.router.snapshot()
+        assertTrue(snapshot.items.isEmpty())
         assertNotNull(f.storage.get(legacyId))
+        assertEquals(listOf(f.storage.get(legacyId)!!.bodyFile), f.legacyBodyNames())
     }
 
     @Test
