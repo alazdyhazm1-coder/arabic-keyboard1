@@ -619,7 +619,7 @@ class ClipPanelStructureTest {
         val projectionClear = section(panel, "private fun clearClipboardProjection()", "fun dispose()")
         assertTrue(vaultLock.contains("clearClipboardProjection()"))
         assertTrue(projectionClear.contains("closeOptions()"))
-        assertTrue(projectionClear.contains("optionsSession.close()"))
+        assertTrue(close.contains("optionsSession.close()"))
     }
     @Test
     fun imeRootKeepsKeyboardOverlayHostAndOverlayLayerAttachedOnce() {
