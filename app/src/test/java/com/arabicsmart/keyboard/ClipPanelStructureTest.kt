@@ -117,7 +117,12 @@ class ClipPanelStructureTest {
         assertTrue(close.contains("invalidateCardText()"))
         assertTrue(dispose.contains("closeOptions()"))
         assertTrue(detached.contains("closeOptions()"))
-        assertTrue(locked.contains("closeOptions()"))
+        val projectionClear = section(panel, "private fun clearClipboardProjection()", "fun dispose()")
+        assertTrue(locked.contains("clearClipboardProjection()"))
+        assertTrue(projectionClear.contains("closeOptions()"))
+        assertTrue(projectionClear.contains("closeConfirm()"))
+        assertTrue(projectionClear.contains("invalidateCardText()"))
+        assertTrue(projectionClear.contains("reloadGate.next()"))
         assertTrue(visibility.contains("override fun onVisibilityChanged"))
         assertTrue(visibility.contains("if (visibility != View.VISIBLE)"))
         assertTrue(visibility.contains("invalidateCardText()"))
@@ -611,7 +616,10 @@ class ClipPanelStructureTest {
         assertTrue(anchorCheck.contains(
             "return position >= 0 && items.getOrNull(position)?.id == clipId"
         ))
-        assertTrue(vaultLock.contains("closeOptions()"))
+        val projectionClear = section(panel, "private fun clearClipboardProjection()", "fun dispose()")
+        assertTrue(vaultLock.contains("clearClipboardProjection()"))
+        assertTrue(projectionClear.contains("closeOptions()"))
+        assertTrue(projectionClear.contains("optionsSession.close()"))
     }
     @Test
     fun imeRootKeepsKeyboardOverlayHostAndOverlayLayerAttachedOnce() {

@@ -57,9 +57,10 @@ internal class ClipOperationRouter(
     override fun snapshot(): ClipSnapshot {
         if (legacyOnly()) return legacy.snapshot()
 
-        val session = if (gate.encryptionStarted()) {
-            gate.session() ?: throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NO_SESSION)
-        } else gate.session()
+        // Individually locked ACTIVE clips remain visible as protected metadata without
+        // opening the vault. Unlocked ACTIVE clips and all LEGACY rows remain hidden then.
+        val session = gate.session()
+        val vaultInitialized = gate.encryptionStarted()
         val firstLegacy = storage.allIncludingHidden().firstOrNull {
             it.storageState == StorageState.LEGACY_PLAINTEXT && !it.locked
         }
@@ -68,18 +69,26 @@ internal class ClipOperationRouter(
             for (view in secure.list(session)) {
                 val meta = view.meta
                 if (meta.storageState == StorageState.PENDING) continue
+                if (vaultInitialized && session == null &&
+                    meta.storageState == StorageState.LEGACY_PLAINTEXT
+                ) continue
+
                 when (view.status) {
                     SecureClipView.Status.VISIBLE -> shown.add(withPlain(view.meta, view.content))
-                    SecureClipView.Status.HIDDEN_LOCKED -> shown.add(
-                        meta.copy(
-                            locked = true,
-                            preview = "",
-                            previewTail = "",
-                            lineCount = 0,
-                            charCount = 0,
-                            byteCount = 0L
-                        )
-                    )
+                    SecureClipView.Status.HIDDEN_LOCKED -> {
+                        if (meta.storageState == StorageState.ACTIVE) {
+                            shown.add(
+                                meta.copy(
+                                    locked = true,
+                                    preview = "",
+                                    previewTail = "",
+                                    lineCount = 0,
+                                    charCount = 0,
+                                    byteCount = 0L
+                                )
+                            )
+                        }
+                    }
                     SecureClipView.Status.HIDDEN_NO_SESSION,
                     SecureClipView.Status.UNREADABLE -> Unit
                 }
@@ -92,7 +101,7 @@ internal class ClipOperationRouter(
                 recentId = ClipOrdering.recentId(shown)
             )
         }
-        return if (gate.encryptionStarted() && firstLegacy != null) {
+        return if (vaultInitialized && session != null && firstLegacy != null) {
             secure.withAccess(firstLegacy, session, readSnapshot)
         } else readSnapshot()
     }
@@ -237,18 +246,29 @@ internal class ClipOperationRouter(
         val stats = ClipLimits.statsOf(text)
         ClipLimits.checkPerClip(stats)?.let { return UpdateResult.Rejected(it) }
         val session = gate.session()
-            ?: throw ClipAccessDeniedException(ClipAccessDeniedException.Reason.NO_SESSION)
-        return secure.withAccess(meta, session) {
-            val stored = legacy.readText(meta.id) ?: return@withAccess UpdateResult.Failed
-            if (stored == text) return@withAccess UpdateResult.Updated(meta.id)
-            when (val migrated = secure.migrateOne(meta.id, session)) {
-                is MigrateResult.Migrated -> Unit
-                is MigrateResult.Rejected -> return@withAccess UpdateResult.Rejected(migrated.violation)
-                is MigrateResult.Denied -> return@withAccess UpdateResult.Denied(migrated.reason)
-                is MigrateResult.NotMigratable -> return@withAccess UpdateResult.Failed
-                is MigrateResult.Failed -> return@withAccess UpdateResult.Failed
+            ?: return UpdateResult.Denied(ClipAccessDeniedException.Reason.NO_SESSION)
+
+        return try {
+            secure.withAccess(meta, session) {
+                val stored = legacy.readText(meta.id) ?: return@withAccess UpdateResult.Failed
+                if (stored == text) return@withAccess UpdateResult.Updated(meta.id)
+                when (val migrated = secure.migrateOne(meta.id, session)) {
+                    is MigrateResult.Migrated -> Unit
+                    is MigrateResult.Rejected -> return@withAccess UpdateResult.Rejected(migrated.violation)
+                    is MigrateResult.Denied -> return@withAccess UpdateResult.Denied(migrated.reason)
+                    is MigrateResult.NotMigratable -> return@withAccess UpdateResult.Failed
+                    is MigrateResult.Failed -> return@withAccess UpdateResult.Failed
+                }
+                updateActive(meta.id, text)
             }
-            updateActive(meta.id, text)
+        } catch (error: ClipAccessDeniedException) {
+            UpdateResult.Denied(error.reason)
+        } catch (error: VaultException) {
+            if (error.error == VaultError.SESSION_CLOSED) {
+                UpdateResult.Denied(ClipAccessDeniedException.Reason.NO_SESSION)
+            } else {
+                UpdateResult.Failed
+            }
         }
     }
 

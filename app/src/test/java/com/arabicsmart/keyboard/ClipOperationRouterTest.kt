@@ -431,16 +431,21 @@ class ClipOperationRouterTest {
         val f = Fixture()
         f.start()
         val id = saved(f.router.saveFromEditor("locked active clip"))
+        val original = f.storage.get(id)!!
         val session = f.gate.current
 
         f.gate.current = null
 
         assertFalse(f.router.setPinned(id, true))
         assertFalse(f.router.recordAction(id, ClipAction.SHARE))
-        assertTrue(f.router.deleteManyIds(listOf(id)).isEmpty())
+        assertEquals(ClipAccessDeniedException.Reason.NO_SESSION, denied { f.router.deleteManyIds(listOf(id)) })
+        assertEquals(ClipAccessDeniedException.Reason.NO_SESSION, denied { f.router.deleteUnpinnedIds() })
+        assertEquals(ClipAccessDeniedException.Reason.NO_SESSION, denied { f.router.clearAll() })
+        assertEquals(ClipAccessDeniedException.Reason.NO_SESSION, denied { f.router.delete(id) })
+        assertEquals(original, f.storage.get(id))
         assertEquals(1, f.storage.all().size)
         assertEquals(1, f.encFiles().size)
-        assertEquals(ClipAccessDeniedException.Reason.NO_SESSION, denied { f.router.delete(id) })
+        assertTrue(f.enc.exists(original.bodyFile))
 
         f.gate.current = session
         assertEquals("locked active clip", f.router.readText(id))
@@ -1000,10 +1005,12 @@ class ClipOperationRouterTest {
 
         f.gate.current = null
 
-        assertEquals(ClipAccessDeniedException.Reason.NO_SESSION, denied { f.router.snapshot() })
+        val withoutSession = f.router.snapshot()
+        assertTrue(withoutSession.items.isEmpty())
+        assertEquals(withSession.usedBytes, withoutSession.usedBytes)
         assertEquals(ClipAccessDeniedException.Reason.NO_SESSION, denied { f.router.readText(old) })
         assertNotNull(f.storage.get(old))
-        assertEquals(withSession.usedBytes, f.router.run { withSession.usedBytes })
+        assertEquals(listOf(f.storage.get(old)!!.bodyFile), f.legacyBodyNames())
     }
 
     // ---------------- التعديل ----------------
@@ -1079,6 +1086,7 @@ class ClipOperationRouterTest {
     fun lockingDuringSingleLegacyMigrationRestoresTheOriginalLegacyClip() {
         val f = Fixture(closeSessionHook(SecurePoints.MIG_AFTER_VERIFY))
         val id = f.legacyClip("legacy source remains")
+        val original = f.storage.get(id)!!
         f.start()
 
         assertEquals(
@@ -1086,9 +1094,11 @@ class ClipOperationRouterTest {
             f.router.updateText(id, "edited while locking")
         )
 
-        assertEquals(StorageState.LEGACY_PLAINTEXT, f.storage.get(id)!!.storageState)
-        assertEquals("legacy source remains", f.router.readText(id))
-        assertEquals(1, f.legacyBodyNames().size)
+        val after = f.storage.get(id)!!
+        assertEquals(StorageState.LEGACY_PLAINTEXT, after.storageState)
+        assertEquals(original.bodyFile, after.bodyFile)
+        assertEquals(ClipAccessDeniedException.Reason.NO_SESSION, denied { f.router.readText(id) })
+        assertEquals(listOf(original.bodyFile), f.legacyBodyNames())
         assertTrue(f.encFiles().isEmpty())
         assertTrue(f.tmpFiles().isEmpty())
     }
@@ -1224,7 +1234,8 @@ class ClipOperationRouterTest {
 
         assertEquals(StorageState.LEGACY_PLAINTEXT, f.storage.get(one)!!.storageState)
         assertEquals(body, f.storage.get(one)!!.bodyFile)
-        assertEquals("one", f.router.readText(one))
+        assertEquals(ClipAccessDeniedException.Reason.NO_SESSION, denied { f.router.readText(one) })
+        assertEquals(listOf(body), f.legacyBodyNames())
         assertTrue(f.encFiles().isEmpty())
         assertTrue(f.storage.allIncludingHidden().all { it.storageState == StorageState.LEGACY_PLAINTEXT })
     }
