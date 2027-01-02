@@ -61,36 +61,53 @@ internal class ClipOperationRouter(
         // opening the vault. Unlocked ACTIVE clips and all LEGACY rows remain hidden then.
         val session = gate.session()
         val vaultInitialized = gate.encryptionStarted()
-        val firstLegacy = storage.allIncludingHidden().firstOrNull {
-            it.storageState == StorageState.LEGACY_PLAINTEXT && !it.locked
-        }
+        val firstLegacy = if (vaultInitialized && session != null) {
+            storage.allIncludingHidden().firstOrNull {
+                it.storageState == StorageState.LEGACY_PLAINTEXT && !it.locked
+            }
+        } else null
         val readSnapshot = {
             val shown = ArrayList<ClipMeta>()
-            for (view in secure.list(session)) {
-                val meta = view.meta
-                if (meta.storageState == StorageState.PENDING) continue
-                if (vaultInitialized && session == null &&
-                    meta.storageState == StorageState.LEGACY_PLAINTEXT
-                ) continue
-
-                when (view.status) {
-                    SecureClipView.Status.VISIBLE -> shown.add(withPlain(view.meta, view.content))
-                    SecureClipView.Status.HIDDEN_LOCKED -> {
-                        if (meta.storageState == StorageState.ACTIVE) {
-                            shown.add(
-                                meta.copy(
-                                    locked = true,
-                                    preview = "",
-                                    previewTail = "",
-                                    lineCount = 0,
-                                    charCount = 0,
-                                    byteCount = 0L
-                                )
+            if (vaultInitialized && session == null) {
+                // Do not even request LEGACY projections without a current session.
+                // Locked ACTIVE rows contribute metadata only; no preview/body is opened.
+                for (meta in storage.all()) {
+                    if (meta.storageState == StorageState.ACTIVE && meta.locked) {
+                        shown.add(
+                            meta.copy(
+                                locked = true,
+                                preview = "",
+                                previewTail = "",
+                                lineCount = 0,
+                                charCount = 0,
+                                byteCount = 0L
                             )
-                        }
+                        )
                     }
-                    SecureClipView.Status.HIDDEN_NO_SESSION,
-                    SecureClipView.Status.UNREADABLE -> Unit
+                }
+            } else {
+                for (view in secure.list(session)) {
+                    val meta = view.meta
+                    if (meta.storageState == StorageState.PENDING) continue
+                    when (view.status) {
+                        SecureClipView.Status.VISIBLE -> shown.add(withPlain(view.meta, view.content))
+                        SecureClipView.Status.HIDDEN_LOCKED -> {
+                            if (meta.storageState == StorageState.ACTIVE) {
+                                shown.add(
+                                    meta.copy(
+                                        locked = true,
+                                        preview = "",
+                                        previewTail = "",
+                                        lineCount = 0,
+                                        charCount = 0,
+                                        byteCount = 0L
+                                    )
+                                )
+                            }
+                        }
+                        SecureClipView.Status.HIDDEN_NO_SESSION,
+                        SecureClipView.Status.UNREADABLE -> Unit
+                    }
                 }
             }
             ClipSnapshot(
@@ -101,7 +118,7 @@ internal class ClipOperationRouter(
                 recentId = ClipOrdering.recentId(shown)
             )
         }
-        return if (vaultInitialized && session != null && firstLegacy != null) {
+        return if (firstLegacy != null && session != null) {
             secure.withAccess(firstLegacy, session, readSnapshot)
         } else readSnapshot()
     }
